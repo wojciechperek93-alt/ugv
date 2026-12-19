@@ -141,7 +141,7 @@ def test_ros_adapter_map_trajectory_diagnostics():
     st = adapter.status()
     assert st["map"]["width"] <= 160 and 100 in st["map"]["data"]
     assert st["map"]["source"] == "/ugv/map"
-    assert len(st["trajectory"]) == 3, st["trajectory"]
+    assert st["trajectory"] == [] and st["position_known"] is False  # brak TF odom->map: ukryte
     assert st["diagnostics"]["lidar"]["level"] == 1
     assert st["freshness"]["map_age_s"] is not None
     print("q1 ros adapter map/trajectory/diagnostics: OK")

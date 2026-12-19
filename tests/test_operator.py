@@ -77,7 +77,7 @@ def test_real_fake_adapter(tmp):
     adapter = RosAdapter(node=node)
     # kontrakt subskrypcji/publikacji
     assert set(node.subs) == {"/ugv/status", "/odom", "/battery_state",
-                              "/ugv/mission_status", "/ugv/events"}, node.subs
+                              "/ugv/mission_status", "/ugv/events", "/ugv/detection_status"}, node.subs
     assert set(node.pubs) == {"/cmd_vel_teleop", "/ugv/mission_cmd",
                               "/ugv/stop_cmd"}, node.pubs
     app = op_server.App(real=True, adapter=adapter, token="sekret-test",
@@ -104,6 +104,21 @@ def test_real_fake_adapter(tmp):
         code, _ = call(base, "/api/mission",
                        {"action": "waypoints", "waypoints": [[1, 2]]}, tok)
         assert code == 403, code
+        node.send("/ugv/status", {"state": "ARMED", "source": "stop",
+                                  "stop_reason": "brak świeżego /cmd_vel",
+                                  "telemetry_valid": True,
+                                  "armed": True, "auto": True, "rc_ok": True})
+        # restart panelu REAL: zatrzask STOP; jawny reset po neutralnym
+        # stanie (świeży status stop + prędkość 0 + misja paused)
+        node.subs["/odom"](odom_msg(0.0, 0.0, 0.0, 0.0))
+        node.send("/ugv/mission_status", {"state": "paused"})
+        node.send("/ugv/status", {"state": "ESTOP", "source": "stop",
+                                  "stop_reason": "STOP operatora",
+                                  "telemetry_valid": True,
+                                  "armed": True, "auto": True,
+                                  "rc_ok": True})
+        code, r = call(base, "/api/stop/reset", {}, tok)
+        assert code == 200 and not r["stop_latch"], (code, r)
         node.send("/ugv/status", {"state": "ARMED", "source": "stop",
                                   "stop_reason": "brak świeżego /cmd_vel",
                                   "telemetry_valid": True,

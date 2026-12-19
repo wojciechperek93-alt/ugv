@@ -234,6 +234,13 @@ class App:
             state_path=events_path or Path(__file__).parent / "events.db")
         self.ros_events = None
         if real:
+            # Restart panelu REAL: zatrzask STOP od startu, bez
+            # samowznowienia misji; ruch dopiero po jawnym resecie
+            # (potwierdzony neutralny stan) i aktywnym RC.
+            try:
+                self.adapter.stop_latch = True
+            except Exception:
+                pass
             try:
                 from ros_events import RosEventAdapter
                 self.ros_events = RosEventAdapter(
@@ -630,6 +637,30 @@ def make_handler(app):
                 self.send_json(app.diagnostics())
             elif path == "/api/cameras":
                 self.send_json({"cameras": app.cameras_status()})
+            elif path.startswith("/api/evidence/"):
+                # Prywatny dowód alarmu: tylko nazwa pliku (bez ścieżek),
+                # katalog z UGV_EVIDENCE_DIR, autoryzacja jak całe /api/*.
+                name = path[len("/api/evidence/"):]
+                ev_dir = Path(os.environ.get(
+                    "UGV_EVIDENCE_DIR",
+                    Path.home() / ".local" / "share" / "ugv" / "evidence"))
+                if not name or "/" in name or "\\" in name \
+                        or name in (".", ".."):
+                    return self.send_json(
+                        {"ok": False, "error": "zła nazwa dowodu"}, 400)
+                fpath = (ev_dir / name).resolve()
+                if ev_dir.resolve() not in fpath.parents \
+                        or not fpath.is_file():
+                    return self.send_json(
+                        {"ok": False, "error": "dowód niedostępny"}, 404)
+                body = fpath.read_bytes()
+                ctype = {".jpg": "image/jpeg", ".png": "image/png"}.get(
+                    fpath.suffix.lower(), "application/octet-stream")
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "private, no-store")
+                self.end_headers(); self.wfile.write(body)
             elif path == "/api/ptz/status":
                 self.send_json({"ptz": ptz_mod.ptz_status(
                     app.store["settings"])})

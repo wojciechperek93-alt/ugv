@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 
 UNKNOWN = "brak danych"
+STALE_S = 10.0  # starsze źródło diagnostyki = nieaktualne, nigdy OK
 
 
 def _item(id_, label, state, value, hint="", age_s=None, source=None):
@@ -60,6 +61,9 @@ def _entry_state_value(entry):
             state = "ok"
         else:
             state = "unknown"
+        # Wygasanie: stary wpis nie potwierdza stanu (LiDAR age 120 s).
+        if isinstance(age, (int, float)) and age > STALE_S:
+            return "unknown", f"nieaktualne ({age:.0f} s)", age
         values = entry.get("values") or {}
         value = entry.get("value", entry.get("message"))
         if value is None and values:
@@ -133,6 +137,32 @@ def build_diagnostics(status, settings=None, cameras=None, disk_path=None):
             "zasilanie/PoE kamery." if state != "ok" else "",
             age, "probe" if probe else None))
 
+    # Model detekcji: osobno od dostępności obrazu kamery (probe wyżej).
+    det = _diag_entry(diag, "detection")
+    if isinstance(det, dict) and det:
+        d_age = det.get("age_s")
+        d_state_raw = str(det.get("detection") or "unavailable")
+        if isinstance(d_age, (int, float)) and d_age > STALE_S:
+            d_state, d_value = "unknown", f"nieaktualne ({d_age:.0f} s)"
+        elif d_state_raw == "ready":
+            d_state = "ok"
+            d_value = f"gotowy · {det.get('reason') or ''}".strip(" ·")
+        elif d_state_raw == "mock":
+            d_state, d_value = "warn", "mock (symulacja, nie model)"
+        else:
+            d_state = "error"
+            d_value = f"niedostępny: {det.get('reason') or 'brak powodu'}"
+        items.append(_item("detection", "Model detekcji", d_state, d_value,
+                           "Sprawdź model_path/wagi YOLO i węzeł detekcji; "
+                           "dostępność obrazu kamery to osobna pozycja."
+                           if d_state != "ok" else "", d_age,
+                           "/ugv/detection_status"))
+    else:
+        items.append(_item("detection", "Model detekcji", "unknown",
+                           UNKNOWN,
+                           "Brak /ugv/detection_status — węzeł detekcji "
+                           "nie działa; obraz kamery może działać osobno."))
+
     specs = [
         ("lidar", "LiDAR", ("lidar",), "Sprawdź zasilanie i USB/UART LiDARa oraz węzeł sterownika."),
         ("imu", "IMU", ("imu",), "Sprawdź magistralę I2C i węzeł IMU."),
@@ -142,8 +172,13 @@ def build_diagnostics(status, settings=None, cameras=None, disk_path=None):
         ("router", "Router", ("router", "network", "lte"),
          "Sprawdź zasilanie routera, kartę SIM/LTE i WireGuard."),
     ]
+    diag_age = status.get("diagnostics_age_s")
     for id_, label, names, hint in specs:
         state, value, age = _entry_state_value(_diag_entry(diag, *names))
+        eff_age = age if age is not None else diag_age
+        if state == "ok" and isinstance(eff_age, (int, float)) \
+                and eff_age > STALE_S:
+            state, value, age = "unknown", f"nieaktualne ({eff_age:.0f} s)", eff_age
         items.append(_item(id_, label, state, value,
                            hint if state != "ok" else "", age))
 
@@ -180,8 +215,14 @@ def build_diagnostics(status, settings=None, cameras=None, disk_path=None):
     if isinstance(bms, dict):
         current = bms.get("current_a", (bms.get("values") or {}).get("current_a"))
     if batt is not None:
-        b_state = "error" if batt < 15 else "warn" if batt < 30 else "ok"
-        b_value = f"{batt}%"
+        soc_state = "error" if batt < 15 else "warn" if batt < 30 else "ok"
+        # Błąd BMS (level>=2) zostaje mimo dobrego SOC.
+        order = {"ok": 0, "unknown": 1, "warn": 2, "error": 3}
+        if order.get(b_state, 1) < order[soc_state] or b_state == "unknown":
+            b_state = soc_state
+        b_value = f"{batt}%" + (f" · {b_value}" if b_state == "error"
+                                and b_value not in (UNKNOWN, f"{batt}%")
+                                else "")
         if current is not None:
             b_value += f" · prąd {current} A"
     items.append(_item("bms", "BMS / bateria / prąd", b_state, b_value,

@@ -20,3 +20,9 @@ przełączenie zakładki podczas trzymania i utratę połączenia
   STOP widoczny.
 - `q1-diagnostyka.png` — diagnostyka podzespołów („brak danych").
 - `q1-telefon.png` — telefon 390×844, duży przyklejony STOP.
+
+Binarny push PNG bywa niedostępny w integracji GitHub, dlatego każdy
+`q1-*.png` ma jawny odpowiednik `q1-*.png.base64`. Odtworzenie:
+`base64 -d q1-pulpit-desktop.png.base64 > q1-pulpit-desktop.png`
+(analogicznie pozostałe). Zrzuty pulpit/telefon odświeżone 2026-12-19
+Chromium headless z działającego panelu demo.

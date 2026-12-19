@@ -44,22 +44,38 @@ case "$ACTION" in
     if command -v g++ >/dev/null; then g++ -std=c++17 tests/test_control_logic.cpp -o /tmp/ugv_tcl && /tmp/ugv_tcl; fi;;
   backup)
     [ -n "$ARG" ] || { echo "Podaj katalog kopii: --backup DIR" >&2; exit 2; }
-    mkdir -p "$ARG"; cp config/ugv.yaml "$ARG/" 2>/dev/null || true
-    cp operator/operator_data.json "$ARG/" 2>/dev/null || true
-    cp operator/events.db "$ARG/" 2>/dev/null || true
+    # Rzeczywiste ścieżki App: operator/data.json (UGV_OPERATOR_DATA),
+    # zdarzenia operator/events.db (UGV_OPERATOR_EVENTS_DB).
+    DATA_FILE="${UGV_OPERATOR_DATA:-operator/data.json}"
+    EVENTS_FILE="${UGV_OPERATOR_EVENTS_DB:-operator/events.db}"
+    mkdir -p "$ARG" || { echo "BŁĄD: nie mogę utworzyć $ARG" >&2; exit 1; }
+    cp config/ugv.yaml "$ARG/" || { echo "BŁĄD: kopia config/ugv.yaml" >&2; exit 1; }
+    [ -f "$DATA_FILE" ] || { echo "BŁĄD: brak danych panelu $DATA_FILE — kopia byłaby pusta" >&2; exit 1; }
+    cp "$DATA_FILE" "$ARG/data.json" || { echo "BŁĄD: kopia $DATA_FILE" >&2; exit 1; }
+    if [ -f "$EVENTS_FILE" ]; then
+      cp "$EVENTS_FILE" "$ARG/events.db" || { echo "BŁĄD: kopia $EVENTS_FILE" >&2; exit 1; }
+    else echo "UWAGA: brak $EVENTS_FILE (zdarzenia nie skopiowane)" >&2; fi
     echo "$(cat VERSION)" > "$ARG/VERSION"; echo "Kopia zapisana w $ARG";;
   rollback)
     [ -n "$ARG" ] && [ -d "$ARG" ] || { echo "Podaj istniejący katalog kopii: --rollback DIR" >&2; exit 2; }
-    cp "$ARG/ugv.yaml" config/ 2>/dev/null || true
-    cp "$ARG/operator_data.json" operator/ 2>/dev/null || true
-    cp "$ARG/events.db" operator/ 2>/dev/null || true
+    DATA_FILE="${UGV_OPERATOR_DATA:-operator/data.json}"
+    EVENTS_FILE="${UGV_OPERATOR_EVENTS_DB:-operator/events.db}"
+    [ -f "$ARG/data.json" ] || { echo "BŁĄD: w kopii brak data.json — nie odtwarzam pustej kopii" >&2; exit 1; }
+    cp "$ARG/ugv.yaml" config/ || { echo "BŁĄD: odtworzenie ugv.yaml" >&2; exit 1; }
+    mkdir -p "$(dirname "$DATA_FILE")" "$(dirname "$EVENTS_FILE")"
+    cp "$ARG/data.json" "$DATA_FILE" || { echo "BŁĄD: odtworzenie $DATA_FILE" >&2; exit 1; }
+    if [ -f "$ARG/events.db" ]; then
+      cp "$ARG/events.db" "$EVENTS_FILE" || { echo "BŁĄD: odtworzenie $EVENTS_FILE" >&2; exit 1; }
+    fi
     echo "Przywrócono kopię z $ARG. Panel startuje z zatrzaskiem STOP — ruch wymaga jawnego resetu i RC.";;
   systemd)
     echo "Instalacja usług systemd/udev (wymaga sudo, wykonujesz świadomie):"
     sudo cp ros2_ws/src/ugv_bringup/systemd/ugv.service /etc/systemd/system/
+    sudo cp ros2_ws/src/ugv_bringup/systemd/ugv-panel.service /etc/systemd/system/
     sudo cp ros2_ws/src/ugv_bringup/systemd/99-ugv-esp32.rules /etc/udev/rules.d/
     sudo systemctl daemon-reload && sudo udevadm control --reload
-    echo "Włącz autostart: sudo systemctl enable --now ugv.service"
+    echo "Włącz autostart: sudo systemctl enable --now ugv.service ugv-panel.service"
+    echo "Panel REAL: sekrety/bind w /etc/ugv/panel.env (EnvironmentFile, chmod 600), nie w repo."
     echo "Restart usługi nie powoduje ruchu: panel/most startują z zatrzaskiem STOP.";;
   install)
     if [ "$MODE" = ros2 ]; then

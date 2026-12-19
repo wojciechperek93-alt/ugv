@@ -26,9 +26,9 @@ Pakiet: `vizanti_server` z gałęzi `ros2` repo
 https://github.com/MoffKalast/vizanti (Humble/22.04, Jazzy/24.04).
 Instalacja do tego samego workspace co UGV:
 
-    cd ~/ugv_ws/src
+    cd ~/ugv/ros2_ws/src
     git clone -b ros2 https://github.com/MoffKalast/vizanti.git
-    cd ~/ugv_ws
+    cd ~/ugv/ros2_ws
     rosdep install -i --from-path src/vizanti -y
     colcon build --symlink-install
     source install/setup.bash

@@ -14,8 +14,8 @@ docs.ros.org (ros-base + narzędzia). Pakiety systemowe:
 
 ## 2. Workspace
 
-    mkdir -p ~/ugv_ws/src && cp -r ros2_ws/src/* ~/ugv_ws/src/
-    cd ~/ugv_ws && colcon build --symlink-install
+    # Jedna procedura: repo w ~/ugv, workspace w ~/ugv/ros2_ws
+    cd ~/ugv && ./install.sh --ros2   # buduje ros2_ws w miejscu
     source install/setup.bash
 
 ## 3. ESP32 jako /dev/ugv_esp32 (udev)
@@ -29,7 +29,7 @@ Sprawdź VID/PID: `lsusb` (TBD — wpisać do
 ## 4. Start ręczny
 
     source /opt/ros/$ROS_DISTRO/setup.bash
-    source ~/ugv_ws/install/setup.bash
+    source ~/ugv/ros2_ws/install/setup.bash
     ros2 launch ugv_bringup ugv.launch.py
     # opcjonalnie: battery_profile:=12S, geometria/czujniki, np. lidar_z:=0.42
     ros2 topic echo /ugv/status
@@ -38,18 +38,17 @@ Sprawdź VID/PID: `lsusb` (TBD — wpisać do
 
 Jednorazowo utwórz użytkownika usługi i daj mu dostęp do portu szeregowego:
 
-    sudo useradd -m -s /bin/bash ugv   # jeśli nie istnieje; workspace w /home/ugv/ugv_ws
+    sudo useradd -m -s /bin/bash ugv   # jeśli nie istnieje; repo w /home/ugv/ugv, workspace /home/ugv/ugv/ros2_ws
     sudo usermod -aG dialout ugv
 
 W unitach (`src/ugv_bringup/systemd/ugv.service`,
 `ugv-vizanti.service`) ustaw `Environment=ROS_DISTRO=` zgodnie z systemem
 (Ubuntu 22.04 -> `humble`, 24.04 -> `jazzy`) oraz `User`/ścieżki, jeśli
-workspace nie jest w `/home/ugv/ugv_ws`. Potem zainstaluj unity:
+repo nie jest w `/home/ugv/ugv`. Potem zainstaluj unity:
 
-    sudo cp src/ugv_bringup/systemd/ugv.service \
-            src/ugv_bringup/systemd/ugv-vizanti.service /etc/systemd/system/
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now ugv.service
+    cd ~/ugv && ./install.sh --systemd   # ugv.service + ugv-panel.service + udev
+    # sekrety panelu REAL: /etc/ugv/panel.env (chmod 600), patrz ugv-panel.service
+    sudo systemctl enable --now ugv.service ugv-panel.service
     sudo systemctl enable --now ugv-vizanti.service   # po instalacji Vizanti, pkt 6
     systemctl status ugv ugv-vizanti
 

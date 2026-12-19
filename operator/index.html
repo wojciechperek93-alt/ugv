@@ -482,9 +482,10 @@ async function loadEvents(){
   showError(e)}}
 function drawMap(){const cv=$("#map");if(!cv)return;const c=cv.getContext("2d");
  const W=cv.width,H=cv.height,wps=(ST.mission||{}).waypoints||[];
- const px=ST.x??0,py=ST.y??0,g=MAP&&MAP.map;
+ const known=ST.position_known!==false&&Number.isFinite(ST.x)&&Number.isFinite(ST.y);
+ const px=known?ST.x:null,py=known?ST.y:null,g=MAP&&MAP.map;
  const traj=(MAP&&MAP.trajectory)||ST.trajectory||[];
- const pts=[[0,0],[px,py],...wps.map(w=>[w[0],w[1]]),...traj];
+ const pts=[[0,0],...(known?[[px,py]]:[]),...wps.map(w=>[w[0],w[1]]),...traj];
  if(g){pts.push([g.origin[0],g.origin[1]],
   [g.origin[0]+g.width*g.resolution,g.origin[1]+g.height*g.resolution])}
  let minX=Math.min(...pts.map(p=>p[0]))-1,maxX=Math.max(...pts.map(p=>p[0]))+1;
@@ -514,10 +515,12 @@ function drawMap(){const cv=$("#map");if(!cv)return;const c=cv.getContext("2d");
   wps.forEach((w,i)=>i?c.lineTo(X(w[0]),Y(w[1])):c.moveTo(X(w[0]),Y(w[1])));c.stroke();
   c.fillStyle="#f39c12";wps.forEach((w,i)=>{c.beginPath();
    c.arc(X(w[0]),Y(w[1]),7,0,7);c.fill();c.fillText(String(i+1),X(w[0])+9,Y(w[1]))})}
- c.save();c.translate(X(px),Y(py));c.rotate(-(ST.yaw||0));
- c.fillStyle="#2f81f7";c.beginPath();c.moveTo(16,0);c.lineTo(-11,-9);
- c.lineTo(-11,9);c.closePath();c.fill();c.restore();
- c.fillStyle=dark?"#e6edf3":"#10161d";c.fillText(`(${px}, ${py})`,X(px)+12,Y(py)-10)}
+ if(known){c.save();c.translate(X(px),Y(py));c.rotate(-(ST.yaw||0));
+  c.fillStyle="#2f81f7";c.beginPath();c.moveTo(16,0);c.lineTo(-11,-9);
+  c.lineTo(-11,9);c.closePath();c.fill();c.restore();
+  c.fillStyle=dark?"#e6edf3":"#10161d";c.fillText(`(${px}, ${py})`,X(px)+12,Y(py)-10)}
+ else{c.fillStyle=dark?"#e6edf3":"#10161d";c.font="13px system-ui";
+  c.fillText("Pozycja pojazdu nieznana (brak TF odom→map lub telemetrii)",20,22)}}
 function parseWaypoints(text){const out=[];
  text.split(/\r?\n/).forEach((line,i)=>{const s=line.trim();if(!s)return;
   const parts=s.split(/[,\s]+/).filter(Boolean).map(Number);
