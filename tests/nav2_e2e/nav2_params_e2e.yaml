@@ -61,7 +61,14 @@ local_costmap:
         scan: {topic: /scan, max_obstacle_height: 1.0, clearing: true, marking: true}
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        inflation_radius: 0.35
+        # Margines planowania > zasieg naroznika PolygonStop
+        # (hypot(0.5,0.4)=0.64 m): przy 0.35 m sciezka/RPP prowadzily
+        # srodek na ~0.35 m od przeszkody, skan wchodzil w strefe STOP
+        # i pojazd zakleszczal sie (E2E #8 static_obstacle). 0.75 m
+        # zostawia przejezdny tor: przeszkoda y=0.45 -> srodek y=1.20,
+        # do keepout y=2.0 zostaje 0.80 m. Strefa STOP bez zmian.
+        inflation_radius: 0.75
+        cost_scaling_factor: 2.5
 global_costmap:
   global_costmap:
     ros__parameters:
@@ -83,7 +90,14 @@ global_costmap:
         scan: {topic: /scan, clearing: true, marking: true}
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        inflation_radius: 0.35
+        # Margines planowania > zasieg naroznika PolygonStop
+        # (hypot(0.5,0.4)=0.64 m): przy 0.35 m sciezka/RPP prowadzily
+        # srodek na ~0.35 m od przeszkody, skan wchodzil w strefe STOP
+        # i pojazd zakleszczal sie (E2E #8 static_obstacle). 0.75 m
+        # zostawia przejezdny tor: przeszkoda y=0.45 -> srodek y=1.20,
+        # do keepout y=2.0 zostaje 0.80 m. Strefa STOP bez zmian.
+        inflation_radius: 0.75
+        cost_scaling_factor: 2.5
 planner_server:
   ros__parameters:
     planner_plugins: ["GridBased"]

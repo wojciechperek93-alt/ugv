@@ -203,3 +203,29 @@ def test_sudden_geometry_inside_stop_polygon():
     assert circle_rect_clearance(x, 0.0, rect) > 0.0
     # Nawet przy przeskoku triggera o krok 20 Hz przy 0.5 m/s.
     assert circle_rect_clearance(x + 0.025, 0.0, rect) > 0.0
+
+
+def test_planning_margin_covers_stop_polygon():
+    # Regresja E2E #8 static_obstacle: inflation 0.35 m < zasieg
+    # naroznika PolygonStop 0.64 m, wiec planowany tor wprowadzal
+    # skan przeszkody w strefe STOP i pojazd zakleszczal sie bez
+    # kolizji. Margines planowania ma przekraczac ten zasieg, a
+    # przejazd miedzy przeszkoda a keepout ma pozostac przejezdny.
+    import re
+    params = (ROOT / "tests" / "nav2_e2e" /
+              "nav2_params_e2e.yaml").read_text(encoding="utf-8")
+    infl = [float(v) for v in
+            re.findall(r"inflation_radius:\s*([0-9.]+)", params)]
+    assert len(infl) == 2, infl  # local + global costmap
+    corner = max(math.hypot(px, py) for px, py in STOP_POLYGON)
+    assert abs(corner - math.hypot(0.5, 0.4)) < 1e-9
+    rect = SCENARIOS["static_obstacle"]["static_obstacles"][0]
+    for radius in infl:
+        assert radius > corner, (radius, corner)
+        # Tor srodka w odleglosci radius od krawedzi przeszkody
+        # miesci sie przed keepout z zapasem co najmniej radius.
+        centre_y = rect[3] + radius
+        assert centre_y + radius <= 2.0, centre_y
+        # Na takim torze zaden punkt przeszkody nie moze wejsc do
+        # PolygonStop niezaleznie od yaw (odleglosc > naroznik).
+        assert circle_rect_clearance(2.0, centre_y, rect) + 0.3 > corner
