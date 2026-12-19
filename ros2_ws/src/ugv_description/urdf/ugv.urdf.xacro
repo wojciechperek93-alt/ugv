@@ -4,13 +4,26 @@
   <xacro:arg name="wheel_radius" default="0.0825"/>
   <xacro:arg name="track_width" default="0.55"/>
   <xacro:arg name="wheelbase" default="0.45"/>
+  <!-- Pozycje czujników względem base_link [m], TBD pomiar po montażu.
+       Przekazywane z launch (ugv.launch.py -> description.launch.py). -->
+  <xacro:arg name="lidar_x" default="0.30"/><xacro:arg name="lidar_y" default="0.0"/><xacro:arg name="lidar_z" default="0.35"/>
+  <xacro:arg name="imu_x" default="0.0"/><xacro:arg name="imu_y" default="0.0"/><xacro:arg name="imu_z" default="0.10"/>
+  <xacro:arg name="gps_x" default="-0.25"/><xacro:arg name="gps_y" default="0.0"/><xacro:arg name="gps_z" default="0.35"/>
+  <xacro:arg name="camera_x" default="0.32"/><xacro:arg name="camera_y" default="0.0"/><xacro:arg name="camera_z" default="0.30"/>
+  <xacro:arg name="radar_x" default="0.33"/><xacro:arg name="radar_y" default="0.0"/><xacro:arg name="radar_z" default="0.15"/>
+  <xacro:arg name="thermal_x" default="0.32"/><xacro:arg name="thermal_y" default="0.10"/><xacro:arg name="thermal_z" default="0.30"/>
   <xacro:property name="wr" value="$(arg wheel_radius)"/>
   <xacro:property name="tw" value="$(arg track_width)"/>
   <xacro:property name="wb" value="$(arg wheelbase)"/>
+  <!-- base_footprint leży NA GRUNCIE (z=0). Oś kół jest wheel_radius nad
+       gruntem, więc środek koła ma z=wr, a dół opony z=0. base_link
+       (środek pudła podwozia 0,25 m) siedzi wr nad osią: z=2*wr, dół
+       pudła 2*wr-0,125 = 0,04 m nad gruntem. TBD: zmierzyć realną
+       wysokość podwozia i poprawić, zachowując oś kół na z=wr. -->
   <link name="base_footprint"/>
   <joint name="base_joint" type="fixed">
     <parent link="base_footprint"/><child link="base_link"/>
-    <origin xyz="0 0 ${wr}" rpy="0 0 0"/>
+    <origin xyz="0 0 ${2*wr}" rpy="0 0 0"/>
   </joint>
   <link name="base_link">
     <visual><geometry><box size="0.65 0.50 0.25"/></geometry></visual>
@@ -27,6 +40,7 @@
     </link>
     <joint name="${name}_joint" type="continuous">
       <parent link="base_link"/><child link="${name}"/>
+      <!-- z=-wr względem base_link (z=2*wr) => oś koła wr nad gruntem -->
       <origin xyz="${x} ${y} ${-wr}" rpy="0 0 0"/><axis xyz="0 1 0"/>
     </joint>
   </xacro:macro>
@@ -42,10 +56,10 @@
       <origin xyz="${x} ${y} ${z}" rpy="0 0 0"/>
     </joint>
   </xacro:macro>
-  <xacro:sensor name="lidar_link" x="0.30" y="0" z="0.35"/>
-  <xacro:sensor name="imu_link" x="0" y="0" z="0.10"/>
-  <xacro:sensor name="gps_link" x="-0.25" y="0" z="0.35"/>
-  <xacro:sensor name="camera_link" x="0.32" y="0" z="0.30"/>
-  <xacro:sensor name="radar_link" x="0.33" y="0" z="0.15"/>
-  <xacro:sensor name="thermal_link" x="0.32" y="0.10" z="0.30"/>
+  <xacro:sensor name="lidar_link" x="$(arg lidar_x)" y="$(arg lidar_y)" z="$(arg lidar_z)"/>
+  <xacro:sensor name="imu_link" x="$(arg imu_x)" y="$(arg imu_y)" z="$(arg imu_z)"/>
+  <xacro:sensor name="gps_link" x="$(arg gps_x)" y="$(arg gps_y)" z="$(arg gps_z)"/>
+  <xacro:sensor name="camera_link" x="$(arg camera_x)" y="$(arg camera_y)" z="$(arg camera_z)"/>
+  <xacro:sensor name="radar_link" x="$(arg radar_x)" y="$(arg radar_y)" z="$(arg radar_z)"/>
+  <xacro:sensor name="thermal_link" x="$(arg thermal_x)" y="$(arg thermal_y)" z="$(arg thermal_z)"/>
 </robot>

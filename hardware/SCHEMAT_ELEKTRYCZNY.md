@@ -81,3 +81,55 @@ przy pomiarze prądu i interfejsach zewnętrznych.
 
 Kandydat: bocznik/Hall na szynie głównej + ADC/I2C do ESP32 lub SBC (TBD).
 Dziś telemetria ma vbat/RPM z płyt EFeru; prąd całego pojazdu = brak, TBD.
+
+## Schemat połączeń — osobno 10S (stanowisko) i 12S2P (docelowy)
+
+> Żadne z poniższych połączeń nie jest zatwierdzone do jazdy. Dobór
+> zabezpieczeń, łączenie pakietów i tor E-stop wymagają walidacji fizycznej
+> (tabela TBD). 12S2P nie podłączać przed sprawdzeniem kondensatorów szyny.
+
+### Wariant A: stanowisko 10S (dwa oryginalne pakiety — topologia TBD)
+
+Dwa pakiety 10S **nie są** domyślnie łączone równolegle. Wariant bezpieczny
+do testów: **jeden pakiet na jedną płytę EFeru** (jak w hoverboardzie),
+wspólna masa sygnałowa ESP32. Łączenie równoległe pakietów o różnym stanie
+naładowania grozi prądami wyrównawczymi — wymaga decyzji i pomiarów (TBD),
+nie jest zatwierdzone.
+
+```
+Pakiet 10S #1 [XT60 TBD] -> bezpiecznik gałęzi TBD -> płyta EFeru F -> FL/FR
+Pakiet 10S #2 [XT60 TBD] -> bezpiecznik gałęzi TBD -> płyta EFeru R -> RL/RR
+Masa wspólna: pakiety(-) -- ESP32 GND -- odbiornik RC GND (gwiazda)
+5V: DC/DC z pakietu #1 (bezpiecznik) -> F-06A, ESP32 VIN (TBD)
+Ładowanie: osobno każdy pakiet, ładowarka 42V, poza pojazdem (stanowisko)
+E-stop: styk1 -> GPIO ESP32; styk2 -> cewka stycznika (jeśli stycznik jest)
+Pomiar prądu: czujnik Hall na przewodzie każdej gałęzi (TBD) lub suma TBD
+Precharge: przy podłączaniu pakietu rezystor szeregowo do naładowania
+kondensatorów płyt, potem zwarcie stycznikiem/rozłącznikiem (procedura TBD)
+```
+
+### Wariant B: docelowy 12S2P (jeden pakiet, wspólna szyna)
+
+```
+Ogniwa 12S2P -> BMS 12S -> bezpiecznik główny DC>60V przy pakiecie
+ -> precharge (rezystor + stycznik DC, cewka przez E-stop styk2)
+ -> szyna DC -> bezpiecznik gałęzi -> płyta EFeru F -> FL/FR
+              -> bezpiecznik gałęzi -> płyta EFeru R -> RL/RR
+              -> pomiar prądu całego pojazdu (Hall/bocznik, TBD)
+              -> DC/DC 5V (bezp.) -> RC + ESP32
+              -> DC/DC SBC (bezp.) -> SBC
+              -> DC/DC/PoE (bezp.) -> router/kamery
+Ładowanie: złącze ładowania -> BMS (port charge) -> pakiet; ładowarka
+50,4V TBD; blokada jazdy podczas ładowania: TBD (niezatwierdzona)
+E-stop: styk1 GPIO ESP32 (stop programowy, zatrzask), styk2 cewka
+stycznika (odcięcie szyny) — tor do walidacji, rekuperacja po odcięciu TBD
+Złącza: XT90/Anderson TBD wg prądu szczytowego; złącza sygnałowe JST TBD
+```
+
+### Stan po STOP i ponowne zasilenie
+
+Po E-stop/FAULT napęd stoi do pełnej sekwencji re-arm (CH5 dół, neutral,
+CH5 góra) — samo zwolnienie grzybka ani powrót zasilania nie uzbraja.
+Po odcięciu stycznika ponowne załączenie wymaga precharge; blokada
+ponownego zasilenia do czasu walidacji toru E-stop: **obowiązuje**
+(bez testów stanowiskowych nie deklarujemy bezpiecznego zatrzymania).

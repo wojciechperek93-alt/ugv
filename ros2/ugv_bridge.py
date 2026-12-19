@@ -25,9 +25,9 @@ import rclpy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from geometry_msgs.msg import TransformStamped
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from sensor_msgs.msg import BatteryState
-from tf2_ros import TransformBroadcaster
+from std_msgs.msg import String
 
 try:
     import serial
@@ -35,22 +35,60 @@ except ImportError:
     serial = None
 
 
+# Stany maszyny ESP32 (firmware: state = ESTOP/FAULT/ARMED/DISARMED).
+TELEMETRY_STATES = ("ESTOP", "FAULT", "ARMED", "DISARMED")
+# Pola 0/1 wysyłane przez firmware jako int; bool/float/str = zła ramka.
+TELEMETRY_FLAGS = ("armed", "auto", "rc_ok", "fault", "estop", "fs_guard",
+                   "fb_f", "fb_r")
+
+
 def valid_telemetry(tel):
+    """Pełna walidacja ramki telemetrii ESP32: pola, typy, zakresy, spójność.
+
+    Ramka niepełna albo sprzeczna (np. state=FAULT przy fault=0, albo
+    armed=1 przy fault=1) jest odrzucana w całości — status nigdy nie
+    pokazuje napędu jako dostępnego na podstawie takich danych.
+    """
     if not isinstance(tel, dict):
         return False
+    if tel.get("state") not in TELEMETRY_STATES:
+        return False
+    for key in TELEMETRY_FLAGS:
+        v = tel.get(key)
+        if isinstance(v, bool) or not isinstance(v, int) or v not in (0, 1):
+            return False
     for key in ("rpm_fl", "rpm_fr", "rpm_rl", "rpm_rr"):
         v = tel.get(key)
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return False
-        if not (-32768 <= v <= 32767):  # int16; też odrzuca 10**400
+        if not math.isfinite(v) or not (-32768 <= v <= 32767):
             return False
     for key in ("vbat_f", "vbat_r"):
         v = tel.get(key)
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return False
-        if not (0 <= v <= 60):
+        if not math.isfinite(v) or not (0 <= v <= 60):
             return False
-    return tel.get("fb_f") in (0, 1) and tel.get("fb_r") in (0, 1)
+    # Spójność ze smStep()/telemetrią firmware:
+    # estop ma priorytet stanu, potem fault, potem armed.
+    state = tel["state"]
+    if tel["estop"]:
+        if state != "ESTOP" or tel["armed"]:
+            return False
+    elif tel["fault"]:
+        if state != "FAULT" or tel["armed"]:
+            return False
+    elif state in ("ESTOP", "FAULT"):
+        return False  # FAULT/ESTOP bez flagi = sprzeczność
+    if tel["armed"]:
+        # armed = armedLatch && rc_ok; fault/estop/brak RC kasują armed.
+        if state != "ARMED" or not tel["rc_ok"] or tel["fs_guard"]:
+            return False
+    elif state == "ARMED":
+        return False
+    if tel["auto"] and not tel["rc_ok"]:
+        return False  # auto = rc_ok && CH4
+    return True
 
 
 def twist_to_cmd(linear_x, angular_z, max_speed, track_width):
@@ -67,6 +105,102 @@ def twist_to_cmd(linear_x, angular_z, max_speed, track_width):
     return (max(-1.0, min(1.0, throttle)), max(-1.0, min(1.0, steer)))
 
 
+def _fresh(now, t, timeout):
+    return t is not None and 0.0 <= now - t <= timeout
+
+
+def arbitrate(now, teleop, teleop_t, nav, nav_t,
+              teleop_timeout=0.5, cmd_timeout=0.4, teleop_stop=False):
+    """Arbitraż /cmd_vel z zatrzaskiem STOP po teleopie.
+
+    Zwraca ((throttle, steer), stop, zrodlo):
+    - świeży teleop ma priorytet ("teleop");
+    - teleop, który był aktywny i zniknął (jest zapamiętany, ale
+      nieświeży), albo jawny STOP z teleopa (NaN, teleop_stop=True)
+      zatrzaskuje STOP ("stop_teleop_latch") — NIE ma powrotu do Nav2,
+      nawet gdy Nav2 nadal publikuje świeże komendy. Zatrzask zdejmuje
+      dopiero jawne nowe polecenie/przejście po stronie wywołującego:
+      nowa wiadomość teleop albo wyczyszczenie teleopa (None) po tym,
+      jak także Nav2 przestał publikować (nowa sesja Nav2);
+    - bez teleopa: świeży Nav2 ("nav"), inaczej jawny STOP ("stop").
+    """
+    if teleop_stop:
+        return (0.0, 0.0), 1, "stop_teleop_latch"
+    if teleop is not None:
+        if _fresh(now, teleop_t, teleop_timeout):
+            return teleop, 0, "teleop"
+        return (0.0, 0.0), 1, "stop_teleop_latch"
+    if nav is not None and _fresh(now, nav_t, cmd_timeout):
+        return nav, 0, "nav"
+    return (0.0, 0.0), 1, "stop"
+
+
+def stop_reason(tel, tel_age, source):
+    """Przyczyna blokady napędu do /ugv/status (None = napęd dostępny).
+
+    Nigdy nie zwraca None dla FAULT/ESTOP ani dla niepełnej, sprzecznej
+    lub nieświeżej telemetrii.
+    """
+    if tel is None or tel_age is None or not math.isfinite(tel_age) \
+            or tel_age < 0 or tel_age > 1.0:
+        return "brak telemetrii ESP32"
+    if not valid_telemetry(tel):
+        return "niepełna lub sprzeczna telemetria ESP32"
+    if tel["estop"] or tel["state"] == "ESTOP":
+        return "E-STOP"
+    if tel["fault"] or tel["state"] == "FAULT":
+        return "FAULT (re-arm wymagany)"
+    if tel["fs_guard"]:
+        return "failsafe RC (fs_guard)"
+    if not tel["rc_ok"]:
+        return "brak RC"
+    if not tel["armed"] or tel["state"] != "ARMED":
+        return "rozbrojony (CH5)"
+    if not tel["auto"]:
+        return "tryb MANUAL (CH4) - AUTO zablokowane bramką RC"
+    if not (tel["fb_f"] and tel["fb_r"]):
+        return "brak feedbacku płyty EFeru"
+    if source == "stop_teleop_latch":
+        return "STOP po teleopie (zatrzask; wymagane nowe polecenie)"
+    if source not in ("nav", "teleop"):
+        return "brak świeżego /cmd_vel"
+    return None
+
+
+def auto_ready(tel, tel_age, source):
+    """Gotowość AUTO wg bramek mostu (telemetria ESP32 nie niesie zatrzasku
+    autoReady firmware — ten nadal wymaga świeżej zerowej ramki po
+    żądaniu AUTO i jest egzekwowany przez ESP32)."""
+    return stop_reason(tel, tel_age, source) is None
+
+
+# Profile pakietu: (napięcie puste, pełne, wiarygodne min, wiarygodne max).
+# 10S = obecne pakiety hoverboard, 12S = docelowy pakiet. Procent tylko
+# dla znanego profilu i wiarygodnego napięcia; inaczej None (brak danych,
+# nie zgadujemy). Wartości orientacyjne, bez obciążenia.
+BATTERY_PROFILES = {
+    "10S": (30.0, 42.0, 28.0, 42.6),
+    "12S": (36.0, 50.4, 33.6, 51.0),
+}
+
+
+def battery_percentage(voltage, profile):
+    """Procent naładowania 0..1 albo None, gdy profil nieznany albo
+    napięcie nieświeże/niewiarygodne dla profilu (np. 50 V przy 10S)."""
+    prof = BATTERY_PROFILES.get(str(profile).strip().upper()) \
+        if profile is not None else None
+    if prof is None or voltage is None:
+        return None
+    if isinstance(voltage, bool) or not isinstance(voltage, (int, float)):
+        return None
+    if not math.isfinite(voltage):
+        return None
+    empty, full, plausible_min, plausible_max = prof
+    if not (plausible_min <= voltage <= plausible_max):
+        return None
+    return max(0.0, min(1.0, (voltage - empty) / (full - empty)))
+
+
 class UgvBridge(Node):
     def __init__(self):
         super().__init__("ugv_bridge")
@@ -75,6 +209,12 @@ class UgvBridge(Node):
         self.declare_parameter("wheel_radius", 0.0825)  # koło 6,5"
         self.declare_parameter("track_width", 0.55)     # ZMIERZ
         self.declare_parameter("max_speed", 5.5)        # m/s ~20 km/h
+        self.declare_parameter("cmd_timeout", 0.4)
+        self.declare_parameter("teleop_timeout", 0.5)
+        # Profil pakietu: "10S" (obecne hoverboard), "12S" (docelowy)
+        # albo "unknown" = nie publikuj procentu. Bez configu bezpiecznie
+        # "unknown"; bridge.yaml ustawia profil zamontowanego pakietu.
+        self.declare_parameter("battery_profile", "unknown")
         for w in ("fl", "fr", "rl", "rr"):
             self.declare_parameter(f"sign_{w}", 1)  # kalibracja znaku RPM koła
         
@@ -93,18 +233,29 @@ class UgvBridge(Node):
             timeout=0.1, write_timeout=0.2,
         )
 
-        self.cmd = (0.0, 0.0)
-        self.cmd_time = time.monotonic()
+        self.cmd = None; self.cmd_time = 0.0
+        self.teleop = None; self.teleop_time = 0.0
+        self.teleop_stop = False  # jawny STOP z teleopa (np. NaN)
+        self.last_tel = None; self.last_tel_time = 0.0
+        self.source = "stop"
         self.x = self.y = self.yaw = 0.0
         self.last_odom_t = time.monotonic()
 
         self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10)
+        self.create_subscription(Twist, "/cmd_vel_teleop",
+                                 self.on_teleop, 10)
+        self.status_pub = self.create_publisher(String, "/ugv/status", 10)
+        self.diag_pub = self.create_publisher(
+            DiagnosticArray, "/diagnostics", 10)
+        self.create_timer(0.5, self.publish_status)
         self.odom_pub = self.create_publisher(Odometry, "/odom", 10)
         self.bat_pub = self.create_publisher(BatteryState, "/battery_state", 10)
         self.create_timer(0.05, self.send_cmd)  # 20 Hz, failsafe ESP32 = 500 ms
 
         self.ser_lock = threading.Lock()
-        self.tf_broadcaster = TransformBroadcaster(self)
+        # TF odom->base_footprint publikuje WYŁĄCZNIE EKF
+        # (robot_localization, ekf.yaml publish_tf=true). Most publikuje
+        # tylko /odom (child base_footprint) — jeden właściciel TF.
         threading.Thread(target=self.read_telemetry, daemon=True).start()
         self.get_logger().info("UGV bridge gotowy")
 
@@ -115,20 +266,83 @@ class UgvBridge(Node):
         if cmd is None:  # NaN/inf: STOP od razu, nie kontynuuj poprzedniej
             self.get_logger().warn("cmd_vel: NaN/inf, stop",
                                    throttle_duration_sec=5.0)
-            self.cmd = (0.0, 0.0)
-            self.cmd_time = time.monotonic()
+            self.cmd = None
+            self.cmd_time = 0.0
             return
         self.cmd = cmd
         self.cmd_time = time.monotonic()
 
+    def on_teleop(self, msg: Twist):
+        cmd = twist_to_cmd(msg.linear.x, msg.angular.z,
+                           self.max_speed, self.track)
+        if cmd is None:
+            # NaN/inf z teleopa = jawny STOP z zatrzaskiem, nie zerowa
+            # komenda stop=0 i nie powrót do Nav2.
+            self.get_logger().warn("cmd_vel_teleop: NaN/inf, STOP",
+                                   throttle_duration_sec=5.0)
+            self.teleop = (0.0, 0.0)
+            self.teleop_stop = True
+        else:
+            self.teleop = cmd
+            self.teleop_stop = False
+        self.teleop_time = time.monotonic()
+
+    def publish_status(self):
+        age = time.monotonic() - self.last_tel_time if self.last_tel else 999
+        tel = self.last_tel
+        fresh_valid = tel is not None and age <= 1.0 and valid_telemetry(tel)
+        reason = stop_reason(tel, age, self.source)
+        ready = auto_ready(tel, age, self.source)
+        # Przy nieświeżej/niepełnej telemetrii nie pokazujemy starych
+        # flag jako bieżących: wszystko False, stan jawnie nieznany.
+        status = {
+            "state": tel["state"] if fresh_valid else
+                     ("STALE_TELEMETRY" if tel else "NO_TELEMETRY"),
+            "source": self.source, "stop_reason": reason,
+            "telemetry_age_s": round(age, 2),
+            "telemetry_valid": bool(fresh_valid),
+            "armed": bool(fresh_valid and tel["armed"]),
+            "auto": bool(fresh_valid and tel["auto"]),
+            "rc_ok": bool(fresh_valid and tel["rc_ok"]),
+            "fault": bool(fresh_valid and tel["fault"]),
+            "estop": bool(fresh_valid and tel["estop"]),
+            "fs_guard": bool(fresh_valid and tel["fs_guard"]),
+            "auto_ready": bool(ready),
+            "drive_available": bool(ready),
+            "battery_profile": str(
+                self.get_parameter("battery_profile").value),
+        }
+        msg = String(); msg.data = json.dumps(status)
+        self.status_pub.publish(msg)
+        diag = DiagnosticArray()
+        diag.header.stamp = self.get_clock().now().to_msg()
+        st = DiagnosticStatus()
+        st.name = "ugv_bridge"
+        st.level = DiagnosticStatus.OK if reason is None else DiagnosticStatus.WARN
+        st.message = reason or "napęd dostępny"
+        st.values = [KeyValue(key=k, value=str(v)) for k, v in status.items()]
+        diag.status = [st]
+        self.diag_pub.publish(diag)
+
     def send_cmd(self):
-        # brak świeżego /cmd_vel przez 0,4 s -> wyślij stop
-        throttle, steer = self.cmd
-        stop = 0
-        if time.monotonic() - self.cmd_time > 0.4:
-            # Brak /cmd_vel = jawny STOP, nie ciche zero-heartbeat:
-            # ESP32 kasuje gotowość AUTO, wymaga nowej zerowej ramki.
-            throttle, steer, stop = 0.0, 0.0, 1
+        now = time.monotonic()
+        # Zatrzask STOP po teleopie zdejmuje dopiero jawne przejście:
+        # nowa wiadomość teleop (on_teleop) albo koniec sesji Nav2
+        # (Nav2 też przestał publikować) — następna świeża komenda Nav2
+        # jest wtedy nowym poleceniem, a nie kontynuacją sprzed teleopa.
+        if (self.teleop is not None or self.teleop_stop) and \
+                not _fresh(now, self.cmd_time,
+                           self.get_parameter("cmd_timeout").value) and \
+                not _fresh(now, self.teleop_time,
+                           self.get_parameter("teleop_timeout").value):
+            self.teleop = None
+            self.teleop_stop = False
+        (throttle, steer), stop, self.source = arbitrate(
+            now, self.teleop, self.teleop_time,
+            self.cmd, self.cmd_time,
+            self.get_parameter("teleop_timeout").value,
+            self.get_parameter("cmd_timeout").value,
+            teleop_stop=self.teleop_stop)
         line = json.dumps({"throttle": throttle, "steer": steer,
                            "stop": stop}, separators=(",", ":")) + "\n"
         try:
@@ -184,6 +398,8 @@ class UgvBridge(Node):
                 self.get_logger().warn("Telemetria: zły schemat/wartości",
                                        throttle_duration_sec=5.0)
                 continue
+            self.last_tel = tel
+            self.last_tel_time = time.monotonic()
             try:
                 self.publish_odom(tel)
                 self.publish_battery(tel)
@@ -219,7 +435,9 @@ class UgvBridge(Node):
         msg = Odometry()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = "odom"
-        msg.child_frame_id = "base_link"
+        # base_footprint = rzut na grunt; base_link jest nad nim (URDF).
+        # TF odom->base_footprint należy wyłącznie do EKF.
+        msg.child_frame_id = "base_footprint"
         msg.pose.pose.position.x = self.x
         msg.pose.pose.position.y = self.y
         msg.pose.pose.orientation.z = math.sin(self.yaw / 2)
@@ -233,30 +451,26 @@ class UgvBridge(Node):
         msg.twist.covariance[0] = 0.05
         msg.twist.covariance[35] = 0.2
         self.odom_pub.publish(msg)
-        tf = TransformStamped()
-        tf.header = msg.header
-        tf.child_frame_id = "base_link"
-        tf.transform.translation.x = self.x
-        tf.transform.translation.y = self.y
-        tf.transform.rotation.z = msg.pose.pose.orientation.z
-        tf.transform.rotation.w = msg.pose.pose.orientation.w
-        self.tf_broadcaster.sendTransform(tf)
 
     def publish_battery(self, tel):
         msg = BatteryState()
         msg.header.stamp = self.get_clock().now().to_msg()
-        # Napięcie tylko ze świeżej płyty; stara wartość udawałaby stan pakietu.
-        if tel.get("fb_f"):
-            msg.voltage = float(tel.get("vbat_f", 0.0))
-        elif tel.get("fb_r"):
-            msg.voltage = float(tel.get("vbat_r", 0.0))
+        # Napięcie tylko ze świeżej płyty; stara wartość udawałaby stan
+        # pakietu. Dwa pakiety: raportujemy niższe napięcie (ostrożnie).
+        fresh = [float(tel[k]) for k, fb in
+                 (("vbat_f", "fb_f"), ("vbat_r", "fb_r")) if tel.get(fb)]
+        profile = self.get_parameter("battery_profile").value
+        if not fresh:
+            msg.voltage = float("nan")
+            msg.percentage = float("nan")  # brak danych, nie 0%
+            msg.present = False
         else:
-            msg.voltage = 0.0
-        # 12S: 36 V = pusto, 50,4 V = pełno (orientacyjnie, bez obciążenia)
-        msg.percentage = max(0.0, min(1.0, (msg.voltage - 36.0) / 14.4))
-        msg.present = msg.voltage > 1.0
+            msg.voltage = min(fresh)
+            pct = battery_percentage(msg.voltage, profile)
+            # Nieznany profil / niewiarygodne napięcie = brak procentu.
+            msg.percentage = pct if pct is not None else float("nan")
+            msg.present = msg.voltage > 1.0
         self.bat_pub.publish(msg)
-
 
 def main():
     rclpy.init()

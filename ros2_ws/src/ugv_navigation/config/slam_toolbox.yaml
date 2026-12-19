@@ -5,7 +5,10 @@ slam_toolbox:
     map_frame: map
     base_frame: base_footprint
     scan_topic: /scan
+    # mode/map_file_name/use_sim_time nadpisuje navigation.launch.py
+    # (mode:=mapping|localization, map_file:=...); tu wartości domyślne.
     mode: mapping
+    map_file_name: ""
     max_laser_range: 12.0            # TBD wg wybranego LiDARa
     resolution: 0.05
     min_laser_range: 0.15            # TBD wg LiDARa
@@ -29,4 +32,5 @@ slam_toolbox:
     loop_match_maximum_variance_coarse: 3.0
     loop_match_minimum_response_coarse: 0.35
     loop_match_minimum_response_fine: 0.45
-    # Tryb lokalizacji po zmapowaniu: mode: localization + map_file_name TBD
+    # Po zmapowaniu: navigation.launch.py mode:=localization
+    # map_file:=<posegraph bez rozszerzenia> (TBD ścieżka na SBC).

@@ -2,6 +2,9 @@ ekf_filter_node:
   ros__parameters:
     frequency: 30.0
     two_d_mode: true
+    # EKF jest JEDYNYM właścicielem TF odom->base_footprint.
+    # ugv_bridge publikuje tylko /odom (child base_footprint), bez TF —
+    # dwóch nadawców tego samego TF dawało skaczącą pozycję w Nav2/Vizanti.
     publish_tf: true
     map_frame: map
     odom_frame: odom

@@ -49,3 +49,17 @@ NIEWYKONANO bez sprzętu/ROS 2 oznaczane wprost, bez deklaracji sukcesu.
 Pełna lista: hardware/PYTANIA_I_POMIARY_TBD.md (rewizja płyt, kondensatory,
 failsafe HOTRC, kierunki/znaki RPM, promień/rozstaw, ogniwa 12S2P, masa,
 modele czujników/routera/kamery, wagi YOLO, waypointy po mapowaniu).
+
+
+## Backup i rollback
+
+- Backup przed aktualizacją: `tar czf ugv-backup-$(date +%F).tgz config operator/data.json hardware/PYTANIA_I_POMIARY_TBD.md`
+  oraz kopia firmware ESP32/EFeru i konfiguracji routera (poza repo).
+- Dane zdarzeń/harmonogramów: plik SQLite panelu kopiować przy zatrzymanym
+  serwerze; sekrety (tokeny) tylko w zmiennych środowiskowych, nie w backupie repo.
+- Rollback: przywróć katalog z backupu albo `git checkout <poprzedni SHA>`
+  na gałęzi roboczej; firmware ESP32 wgraj poprzednią wersję PlatformIO
+  (`pio run -e esp32-s3 -t upload`) przy kołach uniesionych.
+- Po rollbacku: testy hosta (`./install.sh --demo`) i karta pierwszego
+  uruchomienia od nowa. Rollback nie cofa zmian sprzętowych (okablowanie,
+  konfiguracja EFeru) — te zapisuj w dzienniku warsztatu.

@@ -24,3 +24,14 @@ dalej na wartościach parametrycznych.
 | 16 | Radar mmWave: model i interfejs | M3 | TBD |
 | 17 | Posiadane czujniki: MPU6050/NEO-M8N/AMG8833? | BOM status | TBD |
 | 18 | Kamera/router: finalny wybór, PoE czy WiFi | sieć, zasilanie | TBD |
+
+## Dopisane po audycie M1 (mechanika/zasilanie)
+
+| # | Pomiar/decyzja | Dlaczego |
+|---|---|---|
+| M-1 | Rozstaw kół i osi, wymiary ramy, prześwit | rysunek parametryczny, URDF, costmapa |
+| M-2 | Masa pojazdu i pakietów, środek masy | nośność, stabilność, prądy |
+| M-3 | Topologia pakietów 10S (osobno vs równolegle) | prądy wyrównawcze, zabezpieczenia |
+| M-4 | Prądy szczytowe gałęzi i szyny | bezpieczniki, stycznik, złącza |
+| M-5 | Pozycje czujników i E-stop | pole widzenia, dostęp |
+| M-6 | Blokada jazdy podczas ładowania 12S | bezpieczeństwo |

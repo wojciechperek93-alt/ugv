@@ -1,79 +1,232 @@
 """Czysta logika misji patrolowej (bez ROS) — testowana na hoście.
 
-Zasady bezpieczeństwa: brak samoczynnego wznowienia po utracie łączności,
-przeszkodzie lub awarii; wznowienie tylko jawną komendą operatora.
+Zasady bezpieczeństwa:
+- start/resume/restart tylko jawną komendą operatora;
+- przeszkoda lub utrata łączności => PAUSED + akcje cancel_goal i stop
+  (węzeł anuluje cel Nav2 i publikuje STOP); po ustąpieniu przeszkody /
+  powrocie łączności NIE ma samoczynnego wznowienia;
+- resume odrzucone, dopóki trwa utrata łączności albo przeszkoda;
+- wynik Nav2 ABORTED/REJECTED => FAULT + stop, bez automatycznych ponowień;
+  nieoczekiwany CANCELED w trakcie jazdy => PAUSED + stop;
+- wyniki nieaktualnych celów (stary indeks po cancel/resume) są ignorowane.
 Etap fizyczny wymaga RC i operatora (bramka ESP32 działa niezależnie).
+
+Węzeł ROS wykonuje akcje z drain_actions():
+  {"action": "send_goal", "index": i, "waypoint": (x, y, yaw)}
+  {"action": "cancel_goal", "reason": str}
+  {"action": "stop", "reason": str}          # zerowy cmd_vel + zdarzenie
+  {"action": "event", "kind": str, "msg": str}
 """
+import math
 from enum import Enum
+
 
 class State(Enum):
     IDLE = "idle"; RUNNING = "running"; PAUSED = "paused"
     STOPPED = "stopped"; FAULT = "fault"; COMPLETED = "completed"
 
+
+class NavResult(Enum):
+    """Wynik akcji Nav2 NavigateToPose (mapowanie GoalStatus w węźle)."""
+    SUCCEEDED = "succeeded"; ABORTED = "aborted"
+    CANCELED = "canceled"; REJECTED = "rejected"; UNKNOWN = "unknown"
+
+
+def normalize_waypoint(wp):
+    """(x, y) albo (x, y, yaw) -> (x, y, yaw) float; ValueError gdy złe."""
+    try:
+        vals = [float(v) for v in wp]
+    except (TypeError, ValueError):
+        raise ValueError(f"zły waypoint: {wp!r}")
+    if len(vals) == 2:
+        vals.append(0.0)
+    if len(vals) != 3 or not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"zły waypoint: {wp!r}")
+    return tuple(vals)
+
+
+def yaw_to_quaternion(yaw):
+    """Yaw [rad] -> (x, y, z, w) dla PoseStamped (obrót tylko wokół Z)."""
+    return (0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
+
+
 class Mission:
     def __init__(self, waypoints):
-        self.waypoints = list(waypoints)  # [(x, y, yaw), ...] w mapie
+        self.waypoints = [normalize_waypoint(w) for w in waypoints]
         self.index = 0
         self.state = State.IDLE
         self.log = []  # (zdarzenie, szczegoly) — log zdarzeń misji
+        self.link_ok = True
+        self.obstacle_present = False
+        self.blocked_reason = None  # "link_lost" | "obstacle" | "paused" | ...
+        self.goal_active = False    # cel Nav2 wysłany i bez wyniku
+        self.goal_index = None      # indeks waypointu aktywnego celu
+        self.last_feedback = None   # np. distance_remaining z Nav2
+        self._actions = []
 
     def _log(self, event, detail=""):
         self.log.append((event, detail))
+
+    def _act(self, action, **kw):
+        self._actions.append({"action": action, **kw})
+
+    def drain_actions(self):
+        """Akcje dla węzła ROS od ostatniego wywołania (i wyczyść kolejkę)."""
+        out, self._actions = self._actions, []
+        return out
 
     @property
     def current(self):
         return self.waypoints[self.index] if self.index < len(self.waypoints) else None
 
+    def _send_current_goal(self):
+        self.goal_active = True
+        self.goal_index = self.index
+        self._act("send_goal", index=self.index, waypoint=self.current)
+
+    def _cancel_and_stop(self, reason):
+        if self.goal_active:
+            self._act("cancel_goal", reason=reason)
+        self.goal_active = False
+        self.goal_index = None
+        self._act("stop", reason=reason)
+
     def start(self, operator=False):
+        """Start (też restart po STOPPED/FAULT/COMPLETED) tylko operator."""
         if not operator:
             self._log("start_rejected", "wymagany operator"); return False
-        if self.state not in (State.IDLE, State.STOPPED) or not self.waypoints:
-            return False
+        if self.state in (State.RUNNING, State.PAUSED) or not self.waypoints:
+            self._log("start_rejected", self.state.value); return False
+        if not self.link_ok or self.obstacle_present:
+            self._log("start_rejected", "brak łączności/przeszkoda"); return False
         self.index = 0; self.state = State.RUNNING
-        self._log("started", f"waypoints={len(self.waypoints)}"); return True
+        self.blocked_reason = None
+        self._log("started", f"waypoints={len(self.waypoints)}")
+        self._act("event", kind="mission_started",
+                  msg=f"Patrol start: {len(self.waypoints)} waypointów")
+        self._send_current_goal()
+        return True
 
     def pause(self):
         if self.state is State.RUNNING:
-            self.state = State.PAUSED; self._log("paused"); return True
+            self.state = State.PAUSED; self.blocked_reason = "paused"
+            self._log("paused"); self._cancel_and_stop("pause"); return True
         return False
 
     def resume(self, operator=False):
-        # Tylko jawna komenda operatora; po FAULT wymagany restart misji.
+        # Tylko jawna komenda operatora i tylko gdy nic nie blokuje;
+        # po FAULT wymagany restart misji (start), nie resume.
         if not operator or self.state is not State.PAUSED:
             self._log("resume_rejected", self.state.value); return False
-        self.state = State.RUNNING; self._log("resumed"); return True
+        if not self.link_ok:
+            self._log("resume_rejected", "brak łączności"); return False
+        if self.obstacle_present:
+            self._log("resume_rejected", "przeszkoda"); return False
+        self.state = State.RUNNING; self.blocked_reason = None
+        self._log("resumed"); self._send_current_goal(); return True
 
     def stop(self):
         if self.state in (State.RUNNING, State.PAUSED):
-            self.state = State.STOPPED; self._log("stopped"); return True
+            self.state = State.STOPPED; self.blocked_reason = None
+            self._log("stopped"); self._cancel_and_stop("operator_stop")
+            return True
         return False
 
     def link_lost(self):
+        self.link_ok = False
         if self.state in (State.RUNNING, State.PAUSED):
-            self.state = State.PAUSED; self._log("link_lost_pause")
+            self.state = State.PAUSED; self.blocked_reason = "link_lost"
+            self._log("link_lost_pause"); self._cancel_and_stop("link_lost")
+            self._act("event", kind="link_lost",
+                      msg="Utrata łączności: misja wstrzymana, cel anulowany")
         return self.state
 
     def link_restored(self):
+        self.link_ok = True
         self._log("link_restored_no_auto_resume")  # bez samoczynnego wznowienia
         return self.state
 
     def obstacle(self):
+        self.obstacle_present = True
         if self.state is State.RUNNING:
-            self.state = State.PAUSED; self._log("obstacle_pause")
+            self.state = State.PAUSED; self.blocked_reason = "obstacle"
+            self._log("obstacle_pause"); self._cancel_and_stop("obstacle")
+            self._act("event", kind="obstacle",
+                      msg="Przeszkoda: misja wstrzymana, cel anulowany")
+        elif self.state is State.PAUSED and self.blocked_reason is None:
+            self.blocked_reason = "obstacle"
         return self.state
 
     def obstacle_cleared(self):
+        self.obstacle_present = False
         self._log("obstacle_cleared_no_auto_resume")
         return self.state
 
     def fault(self, reason=""):
-        self.state = State.FAULT; self._log("fault", reason); return self.state
+        was = self.state
+        self.state = State.FAULT; self.blocked_reason = None
+        self._log("fault", reason)
+        if was in (State.RUNNING, State.PAUSED):
+            self._cancel_and_stop(f"fault: {reason}")
+        self._act("event", kind="fault", msg=f"Misja FAULT: {reason}")
+        return self.state
 
     def waypoint_reached(self):
+        """Waypoint osiągnięty (też ścieżka NavResult.SUCCEEDED)."""
         if self.state is not State.RUNNING:
             return self.state
+        self.goal_active = False; self.goal_index = None
         self._log("waypoint_reached", str(self.index))
         self.index += 1
         if self.index >= len(self.waypoints):
-            self.state = State.COMPLETED; self._log("completed")
+            self.state = State.COMPLETED
+            self._log("completed")
+            self._act("stop", reason="completed")
+            self._act("event", kind="mission_done", msg="Patrol zakończony")
+        else:
+            self._send_current_goal()
+        return self.state
+
+    def nav_feedback(self, distance_remaining=None):
+        if distance_remaining is not None and math.isfinite(distance_remaining):
+            self.last_feedback = float(distance_remaining)
+        return self.last_feedback
+
+    def nav_result(self, result, index=None, detail=""):
+        """Wynik akcji Nav2. index = indeks celu, którego dotyczy wynik;
+        wynik nieaktualnego celu (po cancel/resume) jest ignorowany."""
+        if isinstance(result, str):
+            try:
+                result = NavResult(result)
+            except ValueError:
+                result = NavResult.UNKNOWN
+        if index is not None and self.goal_index is not None \
+                and index != self.goal_index:
+            self._log("nav_result_stale_ignored",
+                      f"{result.value} idx={index} active={self.goal_index}")
+            return self.state
+        if self.state is not State.RUNNING:
+            # np. CANCELED po naszym cancel przy pause/obstacle — oczekiwane.
+            self._log("nav_result_ignored", f"{result.value} {self.state.value}")
+            return self.state
+        if result is NavResult.SUCCEEDED:
+            return self.waypoint_reached()
+        if result is NavResult.CANCELED:
+            # Anulowanie spoza misji: stop i pauza, bez samowznowienia.
+            self.state = State.PAUSED; self.blocked_reason = "nav_canceled"
+            self._log("nav_canceled_pause", detail)
+            self._cancel_and_stop("nav_canceled")
+            return self.state
+        # ABORTED / REJECTED / UNKNOWN: FAULT, bez automatycznych ponowień.
+        return self.fault(f"Nav2 {result.value}" + (f": {detail}" if detail else ""))
+
+    def nav_unavailable(self, detail="serwer akcji Nav2 niedostępny"):
+        """Nav2 nie odpowiada na starcie celu (po limicie oczekiwania)."""
+        if self.state is State.RUNNING:
+            return self.fault(detail)
+        return self.state
+
+    def goal_timed_out(self):
+        if self.state is State.RUNNING and self.goal_active:
+            return self.fault("timeout celu Nav2")
         return self.state

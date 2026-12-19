@@ -5,97 +5,305 @@
 header{display:flex;gap:12px;align-items:center;padding:10px 14px;background:#161d24;flex-wrap:wrap}
 header b{font-size:20px}.badge{padding:3px 10px;border-radius:12px;background:#22303d}
 #stop{background:#c0392b;color:#fff;border:0;border-radius:10px;padding:14px 26px;font-size:20px;font-weight:700;margin-left:auto;cursor:pointer}
+#msg{display:none;margin:10px 14px 0;padding:11px 14px;border-radius:10px;white-space:pre-wrap}
+#msg.err{display:block;background:#5a1f1a;color:#ffd7d2}#msg.ok{display:block;background:#17452b;color:#c9f2d8}
+#msg.warn{display:block;background:#5a4517;color:#ffe9b8}
 nav{display:flex;gap:6px;padding:8px 14px;flex-wrap:wrap}nav button{background:#22303d;color:#e6edf3;border:0;border-radius:8px;padding:10px 16px;cursor:pointer}
 nav button.on{background:#2f81f7}main{padding:12px 14px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
 .card{background:#161d24;border-radius:12px;padding:14px}.big{font-size:34px;font-weight:700}
 canvas{background:#0a0e12;border-radius:10px;width:100%;max-width:640px}
 .pad{display:grid;grid-template-columns:repeat(3,84px);gap:8px;justify-content:center}
-.pad button{height:72px;font-size:26px;border-radius:12px;border:0;background:#22303d;color:#fff;touch-action:none;cursor:pointer}
-.pad button:active{background:#2f81f7}input,select{background:#0a0e12;color:#e6edf3;border:1px solid #33404d;border-radius:8px;padding:9px;width:100%;margin:4px 0}
+.pad button{height:72px;font-size:26px;border-radius:12px;border:0;background:#22303d;color:#fff;touch-action:none;cursor:pointer;user-select:none;-webkit-user-select:none}
+.pad button:active{background:#2f81f7}input,select,textarea{background:#0a0e12;color:#e6edf3;border:1px solid #33404d;border-radius:8px;padding:9px;width:100%;margin:4px 0;font:inherit}
+label{display:block;margin-top:8px}.days{display:flex;gap:10px;flex-wrap:wrap}.days label{display:flex;gap:4px;align-items:center;margin:4px 0}.days input{width:auto}
 .btn{background:#2f81f7;color:#fff;border:0;border-radius:8px;padding:11px 18px;cursor:pointer;margin:3px}
-img.cam{width:100%;border-radius:10px;background:#000;min-height:180px;object-fit:cover}
-li{margin:3px 0}.warn{color:#f39c12}.hidden{display:none}
+.btn.danger{background:#c0392b}img.cam{width:100%;border-radius:10px;background:#000;min-height:180px;object-fit:cover}
+li{margin:3px 0}.warn{color:#f39c12}.hint{color:#9fb0c0;font-size:14px}pre{white-space:pre-wrap}
 </style></head><body>
 <header><b id="name">UGV</b><span class="badge" id="state">…</span>
 <span class="badge" id="mode">…</span><span class="badge" id="batt">🔋 …</span>
 <span class="badge warn" id="reason"></span>
 <button id="stop">⛔ STOP</button></header>
+<div id="msg" role="alert" aria-live="polite"></div>
 <nav id="tabs"></nav><main id="view"></main>
 <script>
-const $=s=>document.querySelector(s);let ST={},CFG={schedules:[],settings:{}};
+"use strict";
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let ST={},CFG={schedules:[],settings:{}};
 const TABS=["Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zdarzenia","Ustawienia"];
-let tab="Status";
+// Zakładki z formularzami/przyciskami deadman NIE są przebudowywane przy
+// odświeżeniu co 1 s — inaczej wpisywany tekst i przytrzymany przycisk
+// znikałyby spod palca, a interval teleopu żyłby bez przycisku.
+const PRESERVE=new Set(["Kamery","Sterowanie","Misje","Harmonogramy","Ustawienia"]);
+let tab="Status",renderedTab=null,lastMsg="";
+function showMsg(text,kind="ok"){if(text===lastMsg&&kind==="err")return;lastMsg=text;
+ const m=$("#msg");m.textContent=text;m.className=kind}
+function showError(e,prefix="Błąd: "){const code=e&&e.status?`HTTP ${e.status}: `:"";
+ showMsg(prefix+code+((e&&e.message)||e),"err")}
+async function api(p,m="GET",body){
+ const headers={"Content-Type":"application/json"};
+ const token=sessionStorage.getItem("ugv_token");
+ if(token)headers["X-UGV-Token"]=token;
+ let r;
+ try{r=await fetch(p,{method:m,headers,keepalive:true,
+  body:body!==undefined?JSON.stringify(body):undefined})}
+ catch(e){throw new Error("brak połączenia z panelem ("+e.message+")")}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok){const e=new Error(data.error||("żądanie odrzucone ("+r.status+")"));
+  e.status=r.status;throw e}  // 403/501/503 itd. = błąd, nigdy sukces
+ return data}
+// DEADMAN-BEGIN
+function createDeadman(opts){
+ let timer=null,active=false,generation=0,inFlight=false;
+ const si=opts.setInterval||setInterval,ci=opts.clearInterval||clearInterval;
+ function clearTimer(){if(timer!==null){ci(timer);timer=null}}
+ function sendZero(){try{Promise.resolve(opts.send(0,0)).catch(()=>{})}catch(e){}}
+ function stop(sendZeroFirst=true){const was=active;active=false;generation++;
+  clearTimer();if(was&&sendZeroFirst)sendZero()}
+ function tick(gen,t,s){if(gen!==generation||!active||inFlight)return;inFlight=true;
+  Promise.resolve().then(()=>opts.send(t,s)).then(()=>{inFlight=false}).catch(e=>{
+   inFlight=false;
+   if(gen===generation&&active){active=false;clearTimer();
+    if(opts.onError)opts.onError(e);sendZero()}})}
+ function start(t,s){stop(false);active=true;const gen=++generation;
+  tick(gen,t,s);timer=si(()=>tick(gen,t,s),opts.intervalMs||150)}
+ return{start,stop,isActive:()=>active,hasTimer:()=>timer!==null}}
+// DEADMAN-END
+// Jeden globalny timer deadman na cały panel; każda przebudowa DOM,
+// zmiana zakładki, ukrycie strony i błąd fetch go czyszczą i wysyłają zero.
+const deadman=createDeadman({intervalMs:150,
+ send:(t,s)=>api("/api/teleop","POST",{throttle:t,steer:s}),
+ onError:e=>showError(e,"Teleop zatrzymany: ")});
+document.addEventListener("visibilitychange",()=>{
+ if(document.visibilityState==="hidden")deadman.stop()});
+window.addEventListener("beforeunload",()=>deadman.stop());
+window.addEventListener("pagehide",()=>deadman.stop());
+window.addEventListener("blur",()=>deadman.stop());
+document.addEventListener("pointerup",()=>{if(deadman.isActive())deadman.stop()});
+document.addEventListener("pointercancel",()=>deadman.stop());
 TABS.forEach(t=>{let b=document.createElement("button");b.textContent=t;
- b.onclick=()=>{tab=t;render()};b.id="tab-"+t;$("#tabs").appendChild(b)});
-async function api(p,m="GET",body){let r=await fetch(p,{method:m,headers:{"Content-Type":"application/json"},
- body:body?JSON.stringify(body):undefined});return r.json().catch(()=>({}))}
-async function refresh(){ST=await api("/api/status");
- $("#state").textContent=(ST.demo?"DEMO · ":"")+(ST.state||(ST.available?"":"NIEDOSTĘPNY"));
- $("#mode").textContent=ST.mode||"";$("#batt").textContent="🔋 "+(ST.battery_pct??"—")+"%";
- $("#reason").textContent=ST.stop_reason||"";render()}
-function card(t,inner){return `<div class="card"><h3>${t}</h3>${inner}</div>`}
-function render(){TABS.forEach(t=>$("#tab-"+t).className=t==tab?"on":"");
+ b.onclick=()=>{deadman.stop();tab=t;render(true)};b.id="tab-"+t;
+ $("#tabs").appendChild(b)});
+async function refresh(){
+ try{ST=await api("/api/status")}
+ catch(e){deadman.stop();showError(e,"Utracono połączenie: ");
+  $("#state").textContent="BRAK POŁĄCZENIA";return}
+ $("#state").textContent=(ST.demo?"DEMO · ":"")+
+  (ST.state||(ST.available?"":"NIEDOSTĘPNY"));
+ $("#mode").textContent=ST.mode||"";
+ $("#batt").textContent="🔋 "+(ST.battery_pct??"—")+"%";
+ $("#reason").textContent=ST.stop_latch
+  ?("STOP operatora"+(ST.stop_confirmed?" (potwierdzony)":" (oczekiwanie na potwierdzenie)"))
+  :(ST.stop_reason||"");
+ render()}
+function card(t,inner){return `<div class="card"><h3>${esc(t)}</h3>${inner}</div>`}
+function missionText(){const m=ST.mission||{};
+ return `Stan: <b>${esc(m.state||"—")}</b>, waypoint `+
+  `${m.waypoints&&m.waypoints.length?((m.idx||0)+1):0}/${m.total??(m.waypoints||[]).length||0}`}
+function updateDynamic(){
+ if(tab==="Misje"){const el=$("#mission-state");if(el)el.innerHTML=missionText();
+  const cur=$("#mission-current");
+  if(cur)cur.textContent=((ST.mission||{}).waypoints||[])
+   .map((w,i)=>`${i+1}. x=${w[0]}, y=${w[1]}`).join("\n")||"brak trasy"}
+ if(tab==="Sterowanie"){const el=$("#teleop-state");
+  if(el)el.textContent=ST.stop_latch?"STOP aktywny — teleop zablokowany"
+   :ST.rc_ok?"RC aktywne — teleop dostępny":"BRAK RC — teleop zablokowany"}}
+function render(force=false){
+ TABS.forEach(t=>$("#tab-"+t).className=t==tab?"on":"");
+ if(!force&&renderedTab===tab&&PRESERVE.has(tab)){updateDynamic();return}
+ deadman.stop();  // przebudowa DOM zawsze zabija interval teleopu
+ renderedTab=tab;
  const v=$("#view");
  if(tab=="Status")v.innerHTML=`<div class="grid">
-  ${card("Stan",`<div class="big">${ST.state||"—"}</div>RC: ${ST.rc_ok?"aktywne":"BRAK"} · uzbrojony: ${ST.armed?"tak":"nie"}`)}
+  ${card("Stan",`<div class="big">${esc(ST.state||"—")}</div>RC: ${ST.rc_ok?"aktywne":"BRAK"} · uzbrojony: ${ST.armed?"tak":"nie"} · źródło: ${esc(ST.source||"—")}`)}
   ${card("Bateria",`<div class="big">${ST.battery_pct??"—"}%</div>`)}
   ${card("Prędkość",`<div class="big">${ST.speed_ms??"—"} m/s</div>`)}
-  ${card("Pozycja",`x=${ST.x??"—"} y=${ST.y??"—"} yaw=${ST.yaw??"—"}`)}
-  ${card("Misja",ST.mission?ST.mission.state:"—")}
-  ${card("Przyczyna stopu",ST.stop_reason||"brak — napęd dostępny")}</div>
-  <button class="btn" onclick="api('/api/stop/reset','POST',{}).then(refresh)">Reset STOP</button>`;
- else if(tab=="Mapa"){v.innerHTML=card("Mapa / pozycja / waypointy",'<canvas id="map" width="640" height="480"></canvas>');
-  let c=$("#map").getContext("2d"),S=36,O=60;
-  c.strokeStyle="#22303d";for(let i=0;i<16;i++){c.beginPath();c.moveTo(i*S,0);c.lineTo(i*S,480);c.stroke();
-   c.beginPath();c.moveTo(0,i*S);c.lineTo(640,i*S);c.stroke()}
-  c.fillStyle="#f39c12";(ST.mission?.waypoints||[]).forEach((w,i)=>{
-   c.beginPath();c.arc(O+w[0]*S,420-w[1]*S,7,0,7);c.fill();c.fillText(i+1,O+w[0]*S+9,420-w[1]*S)});
-  c.save();c.translate(O+(ST.x||0)*S,420-(ST.y||0)*S);c.rotate(-(ST.yaw||0));
-  c.fillStyle="#2f81f7";c.beginPath();c.moveTo(16,0);c.lineTo(-11,-9);c.lineTo(-11,9);c.fill();c.restore()}
+  ${card("Pozycja",`x=${ST.x??"—"} y=${ST.y??"—"} yaw=${ST.yaw??"—"}${ST.odom_age_s!=null?`<br><span class="hint">/odom sprzed ${ST.odom_age_s} s</span>`:""}`)}
+  ${card("Misja",missionText())}
+  ${card("Przyczyna stopu",(ST.stop_reason?esc(ST.stop_reason):"brak — napęd dostępny")+
+    (ST.stop_latch?`<br>Zatrzask STOP: ${ST.stop_confirmed?"potwierdzony przez status":"OCZEKIWANIE na potwierdzenie /ugv/status"}`:""))}</div>
+  <button class="btn" id="btn-reset-stop">Reset STOP</button>
+  <span class="hint">W trybie real reset tylko po potwierdzeniu neutralnego stanu.</span>`;
+ else if(tab=="Mapa"){v.innerHTML=card("Mapa / pozycja / waypointy",
+   `<canvas id="map" width="640" height="480"></canvas>
+    <p id="map-legend">Pozycja: x=${ST.x??"—"}, y=${ST.y??"—"}, yaw=${ST.yaw??"—"} · `+
+   `waypointy: ${((ST.mission||{}).waypoints||[]).length} · niebieski trójkąt = pojazd</p>`);
+  drawMap()}
  else if(tab=="Kamery"){let s=CFG.settings||{};
   v.innerHTML=`<div class="grid">${[1,2].map(i=>card("Kamera "+i,
-   s["camera"+i]?`<img class="cam" src="${s["camera"+i]}">`:
+   s["camera"+i]?`<img class="cam" src="${esc(s["camera"+i])}" alt="Kamera ${i}">`:
    "Brak adresu — ustaw URL MJPEG/RTSP-proxy w Ustawieniach.")).join("")}</div>`}
  else if(tab=="Sterowanie")v.innerHTML=card("Teleop (przytrzymaj = deadman; puszczenie = stop)",
   `<div class="pad"><span></span><button data-t="0.6,0">▲</button><span></span>
    <button data-t="0,0.6">◀</button><button data-t="0,0">■</button><button data-t="0,-0.6">▶</button>
    <span></span><button data-t="-0.4,0">▼</button><span></span></div>
-   <p>Teleop działa tylko przy aktywnym RC. STOP u góry zawsze dostępny.</p>`);
- else if(tab=="Misje")v.innerHTML=card("Misja patrolowa",
-  `<p>Stan: <b>${ST.mission?.state}</b>, waypoint ${((ST.mission?.idx)||0)+1}/${ST.mission?.waypoints?.length||0}</p>
-   <button class="btn" onclick="mission('start')">▶ Start</button>
-   <button class="btn" onclick="mission('pause')">⏸ Pauza</button>
-   <button class="btn" onclick="mission('stop')">⏹ Stop</button>`);
+   <p id="teleop-state"></p>
+   <p class="hint">Teleop działa tylko przy aktywnym RC. Przełączenie zakładki,
+   ukrycie strony, utrata połączenia albo błąd wysyłki zatrzymują teleop.
+   STOP u góry zawsze dostępny.</p>`);
+ else if(tab=="Misje"){const wps=(ST.mission||{}).waypoints||[];
+  v.innerHTML=card("Misja patrolowa",
+  `<p id="mission-state">${missionText()}</p>
+   <button class="btn" data-mission="start">▶ Start</button>
+   <button class="btn" data-mission="pause">⏸ Pauza</button>
+   <button class="btn" data-mission="resume">▶ Wznów</button>
+   <button class="btn" data-mission="stop">⏹ Stop</button>
+   <button class="btn danger" data-mission="cancel">✖ Anuluj</button>
+   <h4>Trasa (waypointy)</h4>
+   <pre id="mission-current"></pre>
+   <label>Waypointy, jeden na linię: <code>x, y</code> albo <code>x, y, yaw</code> [m, rad]
+   <textarea id="wp-text" rows="6" placeholder="8, 0&#10;8, 8&#10;0, 8&#10;0, 0">${esc(wps.map(w=>w[0]+", "+w[1]).join("\n"))}</textarea></label>
+   <button class="btn" id="btn-save-route">Zapisz trasę</button>
+   <button class="btn" id="btn-add-pos">Dodaj bieżącą pozycję</button>
+   <button class="btn" id="btn-clear-route">Wyczyść pole</button>
+   <p class="hint">„Zapisz trasę” wysyła waypointy do API; start używa ostatniej
+   zapisanej trasy. W trybie real komenda idzie na /ugv/mission_cmd, a stan
+   potwierdza /ugv/mission_status.</p>`)}
  else if(tab=="Harmonogramy")v.innerHTML=card("Harmonogramy patrolu (M5)",
-  `<div id="sched">${(CFG.schedules||[]).map((s,i)=>`<p>${s.time} — ${s.name}
-   <button class="btn" onclick="delSched(${i})">usuń</button></p>`).join("")||"Brak"}</div>
-   <input id="stime" type="time"><input id="sname" placeholder="Nazwa patrolu">
-   <button class="btn" onclick="addSched()">Dodaj</button>`);
+  `<div id="sched">${(CFG.schedules||[]).map((s,i)=>`<p>${esc(s.time)} — ${esc(s.name)}
+   (${esc((s.days||[]).join(","))}) <button class="btn" data-del-sched="${i}">usuń</button></p>`).join("")||"Brak"}</div>
+   <label>Godzina<input id="stime" type="time"></label>
+   <label>Nazwa patrolu<input id="sname" placeholder="np. nocny"></label>
+   <div class="days">${["Pon","Wt","Śr","Czw","Pt","Sob","Niedz"].map((d,i)=>
+    `<label><input type="checkbox" class="sday" value="${i}" checked>${d}</label>`).join("")}</div>
+   <button class="btn" id="btn-add-sched">Dodaj harmonogram</button>`);
  else if(tab=="Zdarzenia"){v.innerHTML=card("Historia zdarzeń (M5)",'<div id="ev">Ładowanie…</div>');
-  Promise.all([api("/api/events?limit=100"),api("/api/notifications")]).then(([d,n])=>{
-   $("#ev").innerHTML="<p>Powiadomienia: "+Object.entries(n.channels||{})
-    .map(([k,v])=>k+"="+v).join(", ")+"</p><ul>"+
-    (d.events||[]).map(e=>`<li>${e.t} [${e.priority}/${e.kind}] ${e.msg}${e.notified?" 📲":""}</li>`).join("")+"</ul>"})}
+  Promise.all([api("/api/events?limit=100"),api("/api/notifications")])
+   .then(([d,n])=>{const el=$("#ev");if(!el||tab!=="Zdarzenia")return;
+    el.innerHTML="<p>Powiadomienia: "+Object.entries(n.channels||{})
+     .map(([k,v])=>esc(k)+"="+esc(v)).join(", ")+"</p><ul>"+
+     (d.events||[]).map(e=>`<li>${esc(e.t)} [${esc(e.priority)}/${esc(e.kind)}] ${esc(e.msg)}${e.notified?" 📲":""}</li>`).join("")+"</ul>"})
+   .catch(e=>{const el=$("#ev");if(el)el.textContent="Nie udało się pobrać zdarzeń.";
+    showError(e)})}
  else if(tab=="Ustawienia"){let s=CFG.settings||{};v.innerHTML=card("Ustawienia",
-  `Nazwa<input id="s_name" value="${s.name||""}">Kamera 1 URL<input id="s_camera1" value="${s.camera1||""}">
-   Kamera 2 URL<input id="s_camera2" value="${s.camera2||""}">
-   <button class="btn" onclick="saveSettings()">Zapisz</button>`)}
+  `<label>Nazwa<input id="s_name" value="${esc(s.name||"")}"></label>
+   <label>Kamera 1 URL<input id="s_camera1" value="${esc(s.camera1||"")}"></label>
+   <label>Kamera 2 URL<input id="s_camera2" value="${esc(s.camera2||"")}"></label>
+   <button class="btn" id="btn-save-settings">Zapisz ustawienia</button>
+   <h4>Token operatora (tryb real / dostęp z LAN)</h4>
+   <label>Token<input id="s_token" type="password" autocomplete="off"
+    placeholder="${sessionStorage.getItem("ugv_token")?"ustawiony w tej sesji przeglądarki":"brak — wpisz UGV_OPERATOR_TOKEN"}"></label>
+   <button class="btn" id="btn-save-token">Zapisz token i połącz</button>
+   <button class="btn" id="btn-clear-token">Usuń token z sesji</button>
+   <p class="hint">Token jest trzymany tylko w sessionStorage tej karty
+   i wysyłany nagłówkiem X-UGV-Token; nie jest zapisywany na serwerze.</p>`)}
+ bindView();updateDynamic()}
+function drawMap(){const cv=$("#map");if(!cv)return;const c=cv.getContext("2d");
+ const W=cv.width,H=cv.height,wps=(ST.mission||{}).waypoints||[];
+ const px=ST.x??0,py=ST.y??0;
+ const pts=[[0,0],[px,py],...wps.map(w=>[w[0],w[1]])];
+ let minX=Math.min(...pts.map(p=>p[0]))-2,maxX=Math.max(...pts.map(p=>p[0]))+2;
+ let minY=Math.min(...pts.map(p=>p[1]))-2,maxY=Math.max(...pts.map(p=>p[1]))+2;
+ const S=Math.min((W-40)/Math.max(4,maxX-minX),(H-40)/Math.max(4,maxY-minY));
+ const X=x=>20+(x-minX)*S,Y=y=>H-20-(y-minY)*S;
+ c.strokeStyle="#22303d";c.fillStyle="#5b6b7a";c.font="11px system-ui";
+ for(let gx=Math.ceil(minX/2)*2;gx<=maxX;gx+=2){c.beginPath();c.moveTo(X(gx),0);
+  c.lineTo(X(gx),H);c.stroke();c.fillText(gx+"m",X(gx)+2,H-4)}
+ for(let gy=Math.ceil(minY/2)*2;gy<=maxY;gy+=2){c.beginPath();c.moveTo(0,Y(gy));
+  c.lineTo(W,Y(gy));c.stroke();c.fillText(gy+"m",2,Y(gy)-2)}
+ c.strokeStyle="#33404d";c.beginPath();c.moveTo(X(0),0);c.lineTo(X(0),H);
+ c.moveTo(0,Y(0));c.lineTo(W,Y(0));c.stroke();
+ if(wps.length){c.strokeStyle="#f39c12";c.beginPath();
+  wps.forEach((w,i)=>i?c.lineTo(X(w[0]),Y(w[1])):c.moveTo(X(w[0]),Y(w[1])));c.stroke();
+  c.fillStyle="#f39c12";wps.forEach((w,i)=>{c.beginPath();
+   c.arc(X(w[0]),Y(w[1]),7,0,7);c.fill();c.fillText(String(i+1),X(w[0])+9,Y(w[1]))})}
+ c.save();c.translate(X(px),Y(py));c.rotate(-(ST.yaw||0));
+ c.fillStyle="#2f81f7";c.beginPath();c.moveTo(16,0);c.lineTo(-11,-9);
+ c.lineTo(-11,9);c.closePath();c.fill();c.restore();
+ c.fillStyle="#e6edf3";c.fillText(`(${px}, ${py})`,X(px)+12,Y(py)-10)}
+function parseWaypoints(text){const out=[];
+ text.split(/\r?\n/).forEach((line,i)=>{const s=line.trim();if(!s)return;
+  const parts=s.split(/[,\s]+/).filter(Boolean).map(Number);
+  if(![2,3].includes(parts.length)||parts.some(n=>!Number.isFinite(n)))
+   throw new Error(`linia ${i+1}: oczekiwano "x, y" albo "x, y, yaw", jest: ${line}`);
+  out.push(parts)});
+ if(!out.length)throw new Error("trasa jest pusta — wpisz co najmniej jeden waypoint");
+ if(out.length>100)throw new Error("maksymalnie 100 waypointów");
+ return out}
+async function missionAction(a){
+ if(a==="start"){const ta=$("#wp-text");
+  if(ta&&ta.value.trim()){let parsed;
+   try{parsed=parseWaypoints(ta.value)}catch(e){showError(e);return}
+   const cur=((ST.mission||{}).waypoints||[]).map(w=>[w[0],w[1]]);
+   if(JSON.stringify(parsed.map(w=>[w[0],w[1]]))!==JSON.stringify(cur)){
+    showMsg("Trasa w polu różni się od zapisanej — najpierw „Zapisz trasę”.","warn");
+    return}}}
+ try{const r=await api("/api/mission","POST",{action:a});
+  showMsg(r.awaiting_confirmation
+   ?`Komenda misji „${a}” opublikowana — oczekiwanie na potwierdzenie /ugv/mission_status.`
+   :`Misja: ${a} (stan: ${(r.mission||{}).state||"—"}).`,"ok")}
+ catch(e){showError(e,`Misja „${a}” NIE wykonana: `)}
+ refresh()}
+async function saveRoute(){let wps;
+ try{wps=parseWaypoints($("#wp-text").value)}catch(e){showError(e);return}
+ try{const r=await api("/api/mission","POST",{action:"waypoints",waypoints:wps});
+  showMsg(r.awaiting_confirmation
+   ?`Trasa (${wps.length} waypointów) opublikowana na /ugv/mission_cmd — oczekiwanie na /ugv/mission_status.`
+   :`Trasa zapisana: ${wps.length} waypointów.`,"ok")}
+ catch(e){showError(e,"Trasa NIE zapisana: ")}
+ refresh()}
+async function addSched(){const time=$("#stime").value,name=$("#sname").value.trim();
+ const days=[...document.querySelectorAll(".sday:checked")].map(x=>Number(x.value));
+ if(!time||!name){showMsg("Harmonogram: podaj godzinę i nazwę.","warn");return}
+ if(!days.length){showMsg("Harmonogram: wybierz co najmniej jeden dzień.","warn");return}
+ const candidate=[...(CFG.schedules||[]),{time,name,days}];
+ try{const r=await api("/api/schedules","POST",{schedules:candidate});
+  CFG.schedules=r.schedules;showMsg("Harmonogram dodany.","ok");render(true)}
+ catch(e){showError(e,"Harmonogram NIE dodany: ")}}
+async function delSched(i){const candidate=(CFG.schedules||[]).filter((_,j)=>j!==i);
+ try{const r=await api("/api/schedules","POST",{schedules:candidate});
+  CFG.schedules=r.schedules;showMsg("Harmonogram usunięty.","ok");render(true)}
+ catch(e){showError(e,"Harmonogram NIE usunięty: ")}}
+async function saveSettings(){
+ try{const r=await api("/api/settings","POST",
+   {name:$("#s_name").value,camera1:$("#s_camera1").value,
+    camera2:$("#s_camera2").value});
+  CFG.settings=r.settings;$("#name").textContent=r.settings.name||"UGV";
+  showMsg("Ustawienia zapisane.","ok")}
+ catch(e){showError(e,"Ustawienia NIE zapisane: ")}}
+async function saveToken(){const t=$("#s_token").value.trim();
+ if(t)sessionStorage.setItem("ugv_token",t);else sessionStorage.removeItem("ugv_token");
+ $("#s_token").value="";
+ try{CFG=await api("/api/config");$("#name").textContent=CFG.settings?.name||"UGV";
+  showMsg(t?"Token przyjęty — połączono z panelem.":"Token usunięty z sesji.","ok");
+  render(true);refresh()}
+ catch(e){showError(e,"Token odrzucony / brak połączenia: ")}}
+function bindView(){
  document.querySelectorAll("[data-t]").forEach(b=>{
-  let [t,s]=b.dataset.t.split(",").map(Number),iv;
-  let send=()=>api("/api/teleop","POST",{throttle:t,steer:s});
-  b.onpointerdown=e=>{e.preventDefault();send();iv=setInterval(send,150)};
-  ["pointerup","pointerleave","pointercancel"].forEach(ev=>b.addEventListener(ev,()=>{
-   clearInterval(iv);api("/api/teleop","POST",{throttle:0,steer:0})}))});
-}
-async function mission(a){await api("/api/mission","POST",{action:a});refresh()}
-async function addSched(){CFG.schedules.push({time:$("#stime").value,name:$("#sname").value});
- await api("/api/schedules","POST",{schedules:CFG.schedules});render()}
-async function delSched(i){CFG.schedules.splice(i,1);
- await api("/api/schedules","POST",{schedules:CFG.schedules});render()}
-async function saveSettings(){let r=await api("/api/settings","POST",
- {name:$("#s_name").value,camera1:$("#s_camera1").value,camera2:$("#s_camera2").value});
- CFG.settings=r.settings;$("#name").textContent=r.settings.name}
-$("#stop").onclick=async()=>{await api("/api/stop","POST",{});refresh()};
-(async()=>{CFG=await api("/api/config");$("#name").textContent=CFG.settings?.name||"UGV";
+  const[t,s]=b.dataset.t.split(",").map(Number);
+  b.addEventListener("pointerdown",e=>{e.preventDefault();deadman.start(t,s)});
+  ["pointerup","pointerleave","pointercancel"].forEach(ev=>
+   b.addEventListener(ev,()=>deadman.stop()));
+  b.addEventListener("contextmenu",e=>e.preventDefault())});
+ document.querySelectorAll("[data-mission]").forEach(b=>
+  b.onclick=()=>missionAction(b.dataset.mission));
+ document.querySelectorAll("[data-del-sched]").forEach(b=>
+  b.onclick=()=>delSched(Number(b.dataset.delSched)));
+ const on=(id,fn)=>{const el=$(id);if(el)el.onclick=fn};
+ on("#btn-reset-stop",async()=>{
+  try{await api("/api/stop/reset","POST",{});
+   showMsg("Zatrzask STOP zresetowany.","ok")}
+  catch(e){showError(e,"Reset STOP odrzucony: ")}refresh()});
+ on("#btn-save-route",saveRoute);
+ on("#btn-add-pos",()=>{if(ST.x==null||ST.y==null){
+   showMsg("Brak bieżącej pozycji — nie można dodać waypointu.","warn");return}
+  const ta=$("#wp-text");ta.value+=(ta.value.trim()?"\n":"")+`${ST.x}, ${ST.y}`});
+ on("#btn-clear-route",()=>{$("#wp-text").value=""});
+ on("#btn-add-sched",addSched);
+ on("#btn-save-settings",saveSettings);
+ on("#btn-save-token",saveToken);
+ on("#btn-clear-token",()=>{sessionStorage.removeItem("ugv_token");
+  showMsg("Token usunięty z sesji.","ok")})}
+$("#stop").onclick=async()=>{deadman.stop(false);
+ try{const r=await api("/api/stop","POST",{});
+  if(r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
+  else showMsg("⛔ STOP opublikowany i zatrzasknięty w panelu — oczekiwanie "+
+   "na potwierdzenie /ugv/status.","warn")}
+ catch(e){showError(e,"⛔ STOP NIE potwierdzony przez serwer: ")}
+ refresh()};
+(async()=>{try{CFG=await api("/api/config");
+  $("#name").textContent=CFG.settings?.name||"UGV"}
+ catch(e){showError(e,"Konfiguracja niedostępna (token w Ustawieniach?): ")}
  refresh();setInterval(refresh,1000)})();
 </script></body></html>

@@ -1,49 +1,450 @@
-"""Adapter real: ROS 2 /ugv/status -> status panelu, teleop -> /cmd_vel_teleop.
-Bez rclpy/ROS 2 zwraca available=False — panel pokazuje unavailable,
-nie udaje danych pojazdu."""
-import json, time
+"""Adapter real panelu operatora: kontrakt panel -> ROS 2 -> ESP32.
+
+Subskrypcje (stan pojazdu, nigdy nie wymyślany):
+  /ugv/status          std_msgs/String, JSON z mostu (ugv_bridge):
+                       {state, source, stop_reason, armed, auto, rc_ok, ...}
+                       Brak pola rc_ok = False (teleop/misja zablokowane).
+  /odom                nav_msgs/Odometry: pozycja x/y/yaw + prędkość.
+  /battery_state       sensor_msgs/BatteryState: percentage 0..1.
+  /ugv/mission_status  std_msgs/String, JSON węzła misji:
+                       {state, waypoint_index, waypoints_total, current,
+                        waypoints? [[x, y, yaw], ...]}
+  /ugv/events          std_msgs/String, JSON {kind|type|label, msg|message}.
+
+Publikacje (komendy operatora):
+  /cmd_vel_teleop      geometry_msgs/Twist (deadman po stronie mostu/ESP32).
+  /ugv/mission_cmd     std_msgs/String, JSON:
+                       {"action": "start|pause|resume|stop|cancel|waypoints",
+                        "waypoints": [[x, y, yaw], ...],   # opcjonalnie
+                        "source": "operator_panel", "ts": <epoch>}
+                       Węzeł misji ma wykonać akcję i potwierdzić ją
+                       zmianą /ugv/mission_status; panel NIE deklaruje
+                       stanu misji przed tym potwierdzeniem.
+  /ugv/stop_cmd        std_msgs/String, JSON {"stop": true|false,
+                       "source": "operator_panel", "ts": <epoch>}
+                       Jawny STOP: most ma zatrzasnąć stop=1 do ESP32
+                       (blokada także /cmd_vel z Nav2) do czasu
+                       {"stop": false} po resecie operatora.
+
+STOP zatrzaskuje się też po stronie adaptera: teleop/mission start są
+blokowane lokalnie, a status pokazuje stop_confirmed dopiero, gdy świeży
+/ugv/status po żądaniu potwierdzi zatrzymanie (source=stop, stan
+ESTOP/DISARMED albo stop_reason) przy prędkości ~0. Reset kasuje
+zatrzask dopiero po potwierdzeniu neutralnego stanu (świeży status,
+brak aktywnego źródła komend, prędkość ~0, misja nie-running) i udanej
+publikacji {"stop": false}.
+
+Bez rclpy/ROS 2 adapter zwraca available=False i odmawia publikacji
+(RuntimeError) — panel pokazuje unavailable, nie udaje danych pojazdu.
+Węzeł można wstrzyknąć (node=...) — tak testują testy hosta na fake'u.
+"""
+import json, math, threading, time
+
 try:
     import rclpy
     from std_msgs.msg import String
     from geometry_msgs.msg import Twist
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import BatteryState
     HAS_ROS = True
-except Exception:
+except Exception:  # host bez ROS 2: typy zastępcze, logika testowalna
     HAS_ROS = False
+
+    class String:  # noqa: D101 - odpowiednik std_msgs/String
+        def __init__(self, data=""):
+            self.data = data
+
+    class _Vec:
+        def __init__(self):
+            self.x = self.y = self.z = 0.0
+
+    class Twist:  # noqa: D101 - odpowiednik geometry_msgs/Twist
+        def __init__(self):
+            self.linear, self.angular = _Vec(), _Vec()
+
+    class Odometry:  # noqa: D101
+        pass
+
+    class BatteryState:  # noqa: D101
+        pass
+
+
+STATUS_FRESH_S = 2.0     # starszy /ugv/status = unavailable, rc_ok=False
+ODOM_FRESH_S = 2.0
+MISSION_ACTIONS = ("start", "pause", "resume", "stop", "cancel", "waypoints")
+
+
+def _as_bool(value):
+    """Ścisły bool z JSON: brak pola/None/"false" = False, nie bool(str)."""
+    if value is True:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return False
+
+
+def validate_waypoints(raw):
+    """[[x, y]|[x, y, yaw], ...] -> [[x, y, yaw], ...] albo ValueError."""
+    if not isinstance(raw, (list, tuple)) or not 1 <= len(raw) <= 100:
+        raise ValueError("waypoints: lista 1..100 punktów [x, y] lub [x, y, yaw]")
+    out = []
+    for wp in raw:
+        if not isinstance(wp, (list, tuple)) or len(wp) not in (2, 3):
+            raise ValueError(f"waypoint musi być [x, y] lub [x, y, yaw]: {wp!r}")
+        try:
+            vals = [float(v) for v in wp]
+        except (TypeError, ValueError):
+            raise ValueError(f"waypoint nie jest liczbowy: {wp!r}") from None
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError(f"waypoint poza zakresem (NaN/inf): {wp!r}")
+        out.append([vals[0], vals[1], vals[2] if len(vals) == 3 else 0.0])
+    return out
+
+
+def _get(obj, *names, default=None):
+    """Atrybut lub klucz dict, po ścieżce nazw (msg.pose.pose.position)."""
+    cur = obj
+    for name in names:
+        if cur is None:
+            return default
+        cur = cur.get(name, default) if isinstance(cur, dict) \
+            else getattr(cur, name, default)
+    return cur
 
 
 class RosAdapter:
-    def __init__(self):
-        self.last, self.last_t = None, 0.0
-        self.node = None
-        if not HAS_ROS:
-            return
-        rclpy.init(args=None)
-        self.node = rclpy.create_node("ugv_operator_panel")
-        self.pub = self.node.create_publisher(Twist, "/cmd_vel_teleop", 10)
-        self.node.create_subscription(String, "/ugv/status", self._on_status, 10)
-        import threading
-        threading.Thread(target=rclpy.spin, args=(self.node,), daemon=True).start()
+    def __init__(self, node=None, clock=time.monotonic):
+        self.clock = clock
+        self.lock = threading.RLock()
+        self.node = node
+        self._own_node = False
+        self.last, self.last_t = None, 0.0          # /ugv/status
+        self.odom, self.odom_t = None, 0.0          # /odom
+        self.battery_pct, self.battery_t = None, 0.0
+        self.mission_raw, self.mission_t = None, 0.0
+        self.route = []                             # ostatnia trasa z panelu
+        self.events = []
+        self.stop_latch = False
+        self.stop_confirmed = False
+        self.stop_requested_t = 0.0
+        self.pubs = {}
+        if self.node is None and HAS_ROS:
+            if not rclpy.ok():
+                rclpy.init(args=None)
+            self.node = rclpy.create_node("ugv_operator_panel")
+            self._own_node = True
+        if self.node is not None:
+            self.pubs = {
+                "teleop": self.node.create_publisher(Twist, "/cmd_vel_teleop", 10),
+                "mission": self.node.create_publisher(String, "/ugv/mission_cmd", 10),
+                "stop": self.node.create_publisher(String, "/ugv/stop_cmd", 10),
+            }
+            self.node.create_subscription(String, "/ugv/status",
+                                          self._on_status, 10)
+            self.node.create_subscription(Odometry, "/odom",
+                                          self._on_odom, 10)
+            self.node.create_subscription(BatteryState, "/battery_state",
+                                          self._on_battery, 10)
+            self.node.create_subscription(String, "/ugv/mission_status",
+                                          self._on_mission_status, 10)
+            self.node.create_subscription(String, "/ugv/events",
+                                          self._on_event, 10)
+            if self._own_node:
+                threading.Thread(target=rclpy.spin, args=(self.node,),
+                                 daemon=True).start()
 
+    # -- subskrypcje ----------------------------------------------------
     def _on_status(self, msg):
         try:
-            self.last, self.last_t = json.loads(msg.data), time.monotonic()
+            data = json.loads(msg.data)
         except Exception:
-            pass
+            return
+        if not isinstance(data, dict):
+            return
+        with self.lock:
+            self.last, self.last_t = data, self.clock()
+            if self.stop_latch and self._confirms_stop_locked():
+                self.stop_confirmed = True
+
+    def _on_odom(self, msg):
+        pos = _get(msg, "pose", "pose", "position")
+        ori = _get(msg, "pose", "pose", "orientation")
+        twist = _get(msg, "twist", "twist")
+        x, y = _get(pos, "x"), _get(pos, "y")
+        if x is None or y is None:
+            return
+        qx, qy = _get(ori, "x", default=0.0) or 0.0, _get(ori, "y", default=0.0) or 0.0
+        qz, qw = _get(ori, "z", default=0.0) or 0.0, _get(ori, "w", default=1.0)
+        qw = 1.0 if qw is None else qw
+        yaw = math.atan2(2.0 * (qw * qz + qx * qy),
+                         1.0 - 2.0 * (qy * qy + qz * qz))
+        speed = _get(twist, "linear", "x", default=0.0) or 0.0
+        with self.lock:
+            self.odom = {"x": float(x), "y": float(y), "yaw": yaw,
+                         "speed_ms": float(speed)}
+            self.odom_t = self.clock()
+
+    def _on_battery(self, msg):
+        pct = _get(msg, "percentage")
+        if pct is None:
+            return
+        try:
+            pct = float(pct)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(pct):  # BatteryState: NaN = nieznany poziom
+            return
+        # Kontrakt ROS: 0..1; część mostów wysyła 0..100 — normalizuj.
+        pct = pct * 100.0 if pct <= 1.0 else pct
+        with self.lock:
+            self.battery_pct = max(0.0, min(100.0, pct))
+            self.battery_t = self.clock()
+
+    def _on_mission_status(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        if isinstance(data, dict):
+            with self.lock:
+                self.mission_raw, self.mission_t = data, self.clock()
+
+    def _on_event(self, msg):
+        raw = getattr(msg, "data", msg)
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {"kind": "system", "msg": str(raw)}
+        if not isinstance(data, dict):
+            data = {"kind": "system", "msg": str(data)}
+        event = {
+            "t": time.strftime("%H:%M:%S"),
+            "kind": str(data.get("kind") or data.get("type")
+                        or data.get("label") or "system"),
+            "msg": str(data.get("msg") or data.get("message")
+                       or data.get("detail") or data.get("label") or ""),
+        }
+        with self.lock:
+            self.events = (self.events + [event])[-100:]
+
+    # -- stan / potwierdzenia STOP --------------------------------------
+    def _status_fresh_locked(self):
+        return self.last is not None and \
+            self.clock() - self.last_t <= STATUS_FRESH_S
+
+    def _speed_ok_locked(self):
+        """Prędkość ~0; bez świeżego /odom wymagamy potwierdzenia statusu."""
+        if self.odom is not None and self.clock() - self.odom_t <= ODOM_FRESH_S:
+            return abs(self.odom["speed_ms"]) <= 0.05
+        return None  # nieznana
+
+    def _command_stopped_locked(self):
+        st = self.last or {}
+        return (st.get("source") == "stop"
+                or str(st.get("state", "")).upper() in ("ESTOP", "DISARMED")
+                or bool(st.get("stop_reason")))
+
+    def _confirms_stop_locked(self):
+        if not self._status_fresh_locked() or not self._command_stopped_locked():
+            return False
+        speed_ok = self._speed_ok_locked()
+        return speed_ok is not False  # znana prędkość >0 = jeszcze jedzie
+
+    def _is_neutral_locked(self):
+        """Neutralny stan do resetu STOP: świeży status, napęd zatrzymany,
+        prędkość ~0 (gdy znana), misja nie jest running."""
+        if not self._confirms_stop_locked():
+            return False
+        mission = self._mission_locked()
+        if mission["state"] == "running":
+            return False
+        return True
+
+    def _mission_locked(self):
+        raw = self.mission_raw or {}
+        waypoints = raw.get("waypoints")
+        try:
+            waypoints = validate_waypoints(waypoints) if waypoints else []
+        except ValueError:
+            waypoints = []
+        if not waypoints:
+            waypoints = [list(wp) for wp in self.route]
+        idx = raw.get("idx", raw.get("waypoint_index", 0))
+        return {
+            "state": str(raw.get("state") or "unavailable"),
+            "waypoints": waypoints,
+            "idx": int(idx) if isinstance(idx, (int, float)) else 0,
+            "total": raw.get("waypoints_total", len(waypoints)),
+            "current": raw.get("current"),
+            "status_age_s": (round(self.clock() - self.mission_t, 1)
+                             if self.mission_raw is not None else None),
+        }
 
     def status(self):
-        if not HAS_ROS:
-            return {"available": False, "demo": False,
-                    "stop_reason": "ROS 2 niedostępne na tym komputerze"}
-        if self.last is None or time.monotonic() - self.last_t > 2.0:
-            return {"available": False, "demo": False,
-                    "stop_reason": "brak /ugv/status (most ROS 2 nie działa)"}
-        st = dict(self.last); st.update(available=True, demo=False)
-        return st
+        with self.lock:
+            now = self.clock()
+            fresh = self._status_fresh_locked()
+            raw = self.last or {}
+            if self.node is None:
+                available, reason = False, "ROS 2 niedostępne na tym komputerze"
+            elif not fresh:
+                available = False
+                reason = "brak świeżego /ugv/status (most ROS 2 nie działa)"
+            else:
+                available, reason = True, raw.get("stop_reason")
+            if self.stop_latch:
+                reason = "STOP operatora"
+            odom = self.odom or {}
+            battery = self.battery_pct
+            if battery is None and isinstance(raw.get("battery_pct"),
+                                              (int, float)):
+                battery = float(raw["battery_pct"])
+            return {
+                "available": available, "demo": False,
+                "state": str(raw.get("state") or
+                             ("ARMED" if available else "UNAVAILABLE")),
+                "mode": ("AUTO" if _as_bool(raw.get("auto")) else "MANUAL")
+                        if "auto" in raw else str(raw.get("mode") or ""),
+                "source": raw.get("source"),
+                # rc_ok tylko ze świeżego statusu mostu; brak pola = False.
+                "rc_ok": bool(fresh and _as_bool(raw.get("rc_ok", False))),
+                "armed": bool(fresh and _as_bool(raw.get("armed", False))),
+                "stop_reason": reason,
+                "stop_latch": self.stop_latch,
+                "stop_confirmed": bool(self.stop_latch and self.stop_confirmed),
+                "battery_pct": (round(battery, 1)
+                                if battery is not None else None),
+                "speed_ms": (round(odom["speed_ms"], 2) if odom else
+                             raw.get("speed_ms")),
+                "x": round(odom["x"], 2) if odom else raw.get("x"),
+                "y": round(odom["y"], 2) if odom else raw.get("y"),
+                "yaw": round(odom["yaw"], 3) if odom else raw.get("yaw"),
+                "status_age_s": (round(now - self.last_t, 1)
+                                 if self.last is not None else None),
+                "odom_age_s": (round(now - self.odom_t, 1)
+                               if self.odom is not None else None),
+                "telemetry_age_s": raw.get("telemetry_age_s"),
+                "mission": self._mission_locked(),
+                "events": list(self.events[-30:]),
+            }
+
+    # -- publikacje -------------------------------------------------------
+    def _publish(self, name, msg):
+        pub = self.pubs.get(name)
+        if pub is None:
+            return False
+        pub.publish(msg)
+        return True
+
+    def _publish_json(self, name, payload):
+        return self._publish(name, String(data=json.dumps(payload)))
 
     def teleop(self, throttle, steer):
-        if self.node:
-            m = Twist(); m.linear.x = throttle * 2.0; m.angular.z = steer
-            self.pub.publish(m)
+        """Twist na /cmd_vel_teleop; przy zatrzasku STOP tylko zero."""
+        if not (math.isfinite(throttle) and math.isfinite(steer)):
+            raise ValueError("teleop: throttle/steer muszą być skończone")
+        throttle = max(-1.0, min(1.0, float(throttle)))
+        steer = max(-1.0, min(1.0, float(steer)))
+        with self.lock:
+            latched = self.stop_latch
+        if latched and (throttle or steer):
+            raise PermissionError("STOP aktywny (zatrzask operatora)")
+        if self.node is None:
+            raise RuntimeError("ROS 2 niedostępne — teleop nieopublikowany")
+        msg = Twist()
+        msg.linear.x = throttle * 2.0   # m/s; most przycina do max_speed
+        msg.angular.z = steer           # rad/s
+        if not self._publish("teleop", msg):
+            raise RuntimeError("brak publishera /cmd_vel_teleop")
+        return {"published": True}
+
+    def mission(self, action, waypoints=None):
+        """Komenda misji JSON na /ugv/mission_cmd (nie 501, nie udawanie).
+
+        Zwraca potwierdzenie PUBLIKACJI; docelowy stan misji potwierdza
+        dopiero /ugv/mission_status z węzła misji."""
+        if action not in MISSION_ACTIONS:
+            raise ValueError(f"niedozwolona akcja misji: {action!r}")
+        route = validate_waypoints(waypoints) if waypoints is not None else None
+        if action == "waypoints" and route is None:
+            raise ValueError("akcja waypoints wymaga listy waypointów")
+        with self.lock:
+            if self.stop_latch and action in ("start", "resume"):
+                raise PermissionError("STOP aktywny — reset STOP przed startem misji")
+            if route is None and action == "start" and self.route:
+                route = [list(wp) for wp in self.route]
+        if self.node is None:
+            raise RuntimeError("ROS 2 niedostępne — komenda misji nieopublikowana")
+        payload = {"action": action, "source": "operator_panel",
+                   "ts": time.time()}
+        if route is not None:
+            payload["waypoints"] = route
+        if not self._publish_json("mission", payload):
+            raise RuntimeError("brak publishera /ugv/mission_cmd")
+        if route is not None:
+            with self.lock:
+                self.route = route
+        with self.lock:
+            known = self._mission_locked()
+        return {"published": True, "action": action,
+                "awaiting_confirmation": True, "mission": known}
 
     def stop(self):
-        self.teleop(0.0, 0.0)
+        """Jawny STOP: zatrzask lokalny + zero teleop + /ugv/stop_cmd +
+        pauza misji. Zwraca {published, confirmed, stop_latch}."""
+        with self.lock:
+            self.stop_latch = True
+            self.stop_confirmed = False
+            self.stop_requested_t = self.clock()
+        published = []
+        zero = Twist()  # linear/angular = 0
+        for name, msg in (
+                ("teleop", zero),
+                ("stop", String(data=json.dumps(
+                    {"stop": True, "source": "operator_panel",
+                     "ts": time.time()}))),
+                ("mission", String(data=json.dumps(
+                    {"action": "pause", "reason": "operator_stop",
+                     "source": "operator_panel", "ts": time.time()})))):
+            try:
+                published.append(self._publish(name, msg))
+            except Exception:
+                published.append(False)
+        with self.lock:
+            # Status sprzed żądania nie potwierdza; świeży po żądaniu tak,
+            # jeśli już wtedy pokazywał zatrzymanie (callback mógł zdążyć).
+            if self.last_t >= self.stop_requested_t and \
+                    self._confirms_stop_locked():
+                self.stop_confirmed = True
+            return {"published": bool(published) and all(published),
+                    "confirmed": self.stop_confirmed, "stop_latch": True}
+
+    def reset_stop(self):
+        """Reset zatrzasku tylko po potwierdzeniu neutralnego stanu.
+
+        Zwraca {ok, stop_latch, error?}; przy braku potwierdzenia zatrzask
+        zostaje, a {"stop": false} NIE jest publikowane."""
+        with self.lock:
+            if not self.stop_latch:
+                return {"ok": True, "stop_latch": False, "published": False}
+            if not self._is_neutral_locked():
+                return {"ok": False, "stop_latch": True, "published": False,
+                        "error": "brak potwierdzenia neutralnego stanu "
+                                 "(świeży /ugv/status: source=stop/ESTOP/"
+                                 "stop_reason, prędkość ~0, misja nie-running)"}
+        try:
+            published = self._publish_json(
+                "stop", {"stop": False, "source": "operator_panel",
+                         "ts": time.time()})
+        except Exception:
+            published = False
+        if not published:
+            return {"ok": False, "stop_latch": True, "published": False,
+                    "error": "nie udało się opublikować resetu STOP "
+                             "(/ugv/stop_cmd) — zatrzask zostaje"}
+        with self.lock:
+            self.stop_latch = False
+            self.stop_confirmed = False
+        return {"ok": True, "stop_latch": False, "published": True}
