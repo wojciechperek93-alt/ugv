@@ -44,8 +44,24 @@ try:
     import rclpy
     from std_msgs.msg import String
     from geometry_msgs.msg import Twist
-    from nav_msgs.msg import Odometry
+    from nav_msgs.msg import Odometry, OccupancyGrid
     from sensor_msgs.msg import BatteryState
+    try:
+        from diagnostic_msgs.msg import DiagnosticArray
+    except Exception:
+        DiagnosticArray = None
+    try:
+        from rclpy.qos import (DurabilityPolicy, HistoryPolicy,
+                               QoSProfile, ReliabilityPolicy)
+        MAP_QOS = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                             reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    except Exception:
+        MAP_QOS = 1
+    try:
+        import tf2_ros
+    except Exception:
+        tf2_ros = None
     HAS_ROS = True
 except Exception:  # host bez ROS 2: typy zastępcze, logika testowalna
     HAS_ROS = False
@@ -68,9 +84,19 @@ except Exception:  # host bez ROS 2: typy zastępcze, logika testowalna
     class BatteryState:  # noqa: D101
         pass
 
+    OccupancyGrid = None   # bez ROS brak typu mapy: subskrypcja pomijana
+    DiagnosticArray = None
+    # QoS mapy: transient_local — mapa opublikowana przed startem panelu
+    # ma być dostarczona nowemu subskrybentowi (slam_toolbox/map_server).
+    MAP_QOS = {"depth": 1, "durability": "transient_local",
+               "reliability": "reliable", "history": "keep_last"}
+    tf2_ros = None
+
 
 STATUS_FRESH_S = 2.0     # starszy /ugv/status = unavailable, rc_ok=False
 ODOM_FRESH_S = 2.0
+BATTERY_FRESH_S = 5.0    # starsza bateria = nieznana (None), nie stara wartość
+MISSION_FRESH_S = 2.0    # starszy mission_status = misja nieznana
 MISSION_ACTIONS = ("start", "pause", "resume", "stop", "cancel", "waypoints")
 
 
@@ -115,7 +141,13 @@ def _get(obj, *names, default=None):
 
 
 class RosAdapter:
-    def __init__(self, node=None, clock=time.monotonic):
+    def __init__(self, node=None, clock=time.monotonic,
+                 map_msg_type=None, diag_msg_type=None, tf_lookup=None):
+        # tf_lookup(map_frame, odom_frame) -> (dx, dy, dyaw) | None:
+        # transformacja pozycji odom->map; brak TF = pozycja na mapie
+        # nieznana (ukryta), nigdy surowy odom nałożony na mapę.
+        self.tf_lookup = tf_lookup
+        self._tf_buffer = None
         self.clock = clock
         self.lock = threading.RLock()
         self.node = node
@@ -126,9 +158,17 @@ class RosAdapter:
         self.mission_raw, self.mission_t = None, 0.0
         self.route = []                             # ostatnia trasa z panelu
         self.events = []
+        self.map_grid, self.map_t = None, 0.0      # /map OccupancyGrid
+        self.trajectory = []                       # ślad z /odom
+        self.diagnostics, self.diag_t = {}, 0.0    # /diagnostics
+        self.detection, self.detection_t = None, 0.0  # /ugv/detection_status
+        self.odom_frame = "odom"
         self.stop_latch = False
-        self.stop_confirmed = False
+        self.stop_confirmed = False            # fizyczne zatrzymanie
+        self.stop_command_confirmed = False    # most przyjął zatrzask STOP
         self.stop_requested_t = 0.0
+        self._status_seq = 0
+        self._stop_request_seq = 0
         self.pubs = {}
         if self.node is None and HAS_ROS:
             if not rclpy.ok():
@@ -151,6 +191,18 @@ class RosAdapter:
                                           self._on_mission_status, 10)
             self.node.create_subscription(String, "/ugv/events",
                                           self._on_event, 10)
+            self.node.create_subscription(String, "/ugv/detection_status",
+                                          self._on_detection_status, 10)
+            # Q1: mapa occupancy + diagnostyka, gdy typy ROS dostępne
+            # (w testach hosta wstrzykiwane jawnie map_msg_type=...).
+            map_type = map_msg_type or OccupancyGrid
+            if map_type is not None:
+                self.node.create_subscription(map_type, "/map",
+                                              self._on_map, MAP_QOS)
+            diag_type = diag_msg_type or DiagnosticArray
+            if diag_type is not None:
+                self.node.create_subscription(diag_type, "/diagnostics",
+                                              self._on_diagnostics, 10)
             if self._own_node:
                 threading.Thread(target=rclpy.spin, args=(self.node,),
                                  daemon=True).start()
@@ -165,8 +217,12 @@ class RosAdapter:
             return
         with self.lock:
             self.last, self.last_t = data, self.clock()
-            if self.stop_latch and self._confirms_stop_locked():
-                self.stop_confirmed = True
+            self._status_seq += 1
+            if self.stop_latch:
+                if self._command_confirmed_locked():
+                    self.stop_command_confirmed = True
+                if self._confirms_stop_locked():
+                    self.stop_confirmed = True
 
     def _on_odom(self, msg):
         pos = _get(msg, "pose", "pose", "position")
@@ -181,10 +237,125 @@ class RosAdapter:
         yaw = math.atan2(2.0 * (qw * qz + qx * qy),
                          1.0 - 2.0 * (qy * qy + qz * qz))
         speed = _get(twist, "linear", "x", default=0.0) or 0.0
+        frame = _get(msg, "header", "frame_id") or "odom"
         with self.lock:
+            self.odom_frame = str(frame)
             self.odom = {"x": float(x), "y": float(y), "yaw": yaw,
                          "speed_ms": float(speed)}
             self.odom_t = self.clock()
+            pt = [round(float(x), 2), round(float(y), 2)]
+            if not self.trajectory or math.hypot(
+                    pt[0] - self.trajectory[-1][0],
+                    pt[1] - self.trajectory[-1][1]) >= 0.1:
+                self.trajectory = (self.trajectory + [pt])[-500:]
+            if self.stop_latch and self._confirms_stop_locked():
+                self.stop_confirmed = True
+
+    def _on_detection_status(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        if isinstance(data, dict):
+            with self.lock:
+                self.detection, self.detection_t = data, self.clock()
+
+    def _map_position_locked(self):
+        """Pozycja w frame mapy: TF odom->map albo None (nieznana).
+        Bez mapy zwraca surową pozycję odom (brak warstwy do pomylenia
+        układów) z position_frame=odom_frame."""
+        if self.odom is None or self.clock() - self.odom_t > ODOM_FRESH_S:
+            return None
+        x, y, yaw = self.odom["x"], self.odom["y"], self.odom["yaw"]
+        if not self.map_grid:
+            return {"x": x, "y": y, "yaw": yaw,
+                    "position_frame": self.odom_frame,
+                    "position_known": True}
+        map_frame = self.map_grid.get("frame_id") or "map"
+        if self.odom_frame == map_frame:
+            return {"x": x, "y": y, "yaw": yaw,
+                    "position_frame": map_frame, "position_known": True}
+        tf = None
+        if self.tf_lookup is not None:
+            try:
+                tf = self.tf_lookup(map_frame, self.odom_frame)
+            except Exception:
+                tf = None
+        elif tf2_ros is not None and self.node is not None:
+            try:
+                if self._tf_buffer is None:
+                    self._tf_buffer = tf2_ros.Buffer()
+                    tf2_ros.TransformListener(self._tf_buffer, self.node)
+                t = self._tf_buffer.lookup_transform(
+                    map_frame, self.odom_frame, rclpy.time.Time())
+                tr, q = t.transform.translation, t.transform.rotation
+                dyaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                                  1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+                tf = (tr.x, tr.y, dyaw)
+            except Exception:
+                tf = None
+        if tf is None:
+            return None  # brak TF: pozycja na mapie nieznana, ukryta
+        dx, dy, dyaw = (float(tf[0]), float(tf[1]), float(tf[2]))
+        c, s = math.cos(dyaw), math.sin(dyaw)
+        return {"x": dx + c * x - s * y, "y": dy + s * x + c * y,
+                "yaw": yaw + dyaw, "position_frame": map_frame,
+                "position_known": True,
+                "tf": [dx, dy, dyaw]}
+
+    def _on_map(self, msg):
+        """OccupancyGrid -> zwarta warstwa do canvas (max ~160x160,
+        próbkowanie co stride; -1 nieznane, 0 wolne, 100 zajęte)."""
+        info = _get(msg, "info") or {}
+        w = int(_get(info, "width", default=0) or 0)
+        h = int(_get(info, "height", default=0) or 0)
+        res = float(_get(info, "resolution", default=0) or 0)
+        data = _get(msg, "data") or []
+        if w <= 0 or h <= 0 or res <= 0 or len(data) < w * h:
+            return
+        stride = max(1, math.ceil(max(w, h) / 160))
+        cells = []
+        for row in range(0, h, stride):
+            for col in range(0, w, stride):
+                # max z bloku: przeszkoda nie znika przy downsamplingu
+                vals = [int(data[r * w + c])
+                        for r in range(row, min(h, row + stride))
+                        for c in range(col, min(w, col + stride))]
+                known = [v for v in vals if v >= 0]
+                cells.append(max(known) if known else -1)
+        origin = _get(info, "origin", "position") or {}
+        frame = _get(msg, "header", "frame_id") or "map"
+        with self.lock:
+            self.map_grid = {
+                "width": math.ceil(w / stride),
+                "height": math.ceil(h / stride),
+                "resolution": res * stride,
+                "origin": [float(_get(origin, "x", default=0) or 0),
+                           float(_get(origin, "y", default=0) or 0)],
+                "frame_id": str(frame), "data": cells,
+                "source": "/map"}
+            self.map_t = self.clock()
+
+    def _on_diagnostics(self, msg):
+        items = _get(msg, "status") or []
+        out = {}
+        for it in items:
+            name = str(_get(it, "name", default="") or "")
+            if not name:
+                continue
+            values = {}
+            for kv in _get(it, "values") or []:
+                k = _get(kv, "key")
+                if k:
+                    values[str(k)] = str(_get(kv, "value", default=""))
+            out[name] = {"level": int(_get(it, "level", default=0) or 0),
+                         "message": str(_get(it, "message", default="")
+                                        or ""),
+                         "values": values}
+        if out:
+            with self.lock:
+                self.diagnostics = out
+                self.diag_t = self.clock()
 
     def _on_battery(self, msg):
         pct = _get(msg, "percentage")
@@ -240,27 +411,71 @@ class RosAdapter:
             return abs(self.odom["speed_ms"]) <= 0.05
         return None  # nieznana
 
+    # Źródła/przyczyny stopu uznawane za potwierdzenie polecenia STOP;
+    # dowolny inny stop_reason (np. brak RC) NIE potwierdza naszego STOP.
+    _STOP_SOURCES = ("stop", "stop_panel", "stop_teleop_latch")
+    _STOP_REASONS = ("STOP operatora", "E-STOP",
+                     "STOP po teleopie (zatrzask; wymagane nowe polecenie)")
+
     def _command_stopped_locked(self):
         st = self.last or {}
-        return (st.get("source") == "stop"
+        return (st.get("source") in self._STOP_SOURCES
                 or str(st.get("state", "")).upper() in ("ESTOP", "DISARMED")
-                or bool(st.get("stop_reason")))
+                or st.get("stop_reason") in self._STOP_REASONS)
+
+    def _status_after_request_locked(self):
+        """Świeży, ważny status odebrany PO żądaniu STOP."""
+        if not self._status_fresh_locked():
+            return False
+        if self._status_seq <= self._stop_request_seq:
+            return False  # status sprzed żądania niczego nie potwierdza
+        st = self.last or {}
+        if st.get("telemetry_valid") is not True:
+            return False
+        return str(st.get("state", "")).upper() in (
+            "ESTOP", "FAULT", "ARMED", "DISARMED")
+
+    def _command_confirmed_locked(self):
+        """Potwierdzenie POLECENIA: most po żądaniu raportuje zatrzask."""
+        return self._status_after_request_locked() and \
+            self._command_stopped_locked()
 
     def _confirms_stop_locked(self):
-        if not self._status_fresh_locked() or not self._command_stopped_locked():
+        """Potwierdzenie FIZYCZNEGO zatrzymania: polecenie potwierdzone
+        i ZNANA świeża prędkość ~0. Nieznana prędkość nie potwierdza."""
+        if not self._command_confirmed_locked():
             return False
-        speed_ok = self._speed_ok_locked()
-        return speed_ok is not False  # znana prędkość >0 = jeszcze jedzie
+        return self._speed_ok_locked() is True
 
     def _is_neutral_locked(self):
-        """Neutralny stan do resetu STOP: świeży status, napęd zatrzymany,
-        prędkość ~0 (gdy znana), misja nie jest running."""
+        """Neutralny stan do resetu STOP: fizycznie potwierdzone
+        zatrzymanie i ZNANA, świeża, nie-running misja. Brak aktualnych
+        danych = reset zablokowany."""
         if not self._confirms_stop_locked():
             return False
+        if self.mission_raw is None or \
+                self.clock() - self.mission_t > MISSION_FRESH_S:
+            return False  # nieznana misja nie jest neutralna
         mission = self._mission_locked()
-        if mission["state"] == "running":
-            return False
-        return True
+        return mission["state"] in (
+            "idle", "paused", "stopped", "done", "fault")
+
+    def _trajectory_locked(self):
+        """Ślad w frame mapy; bez TF przy obecnej mapie: ukryty ([]),
+        bo punkty odom w układzie map byłyby błędne."""
+        if not self.map_grid:
+            return list(self.trajectory)
+        p = self._map_position_locked()
+        if p is None:
+            return []
+        tf = p.get("tf")
+        if not tf:
+            return list(self.trajectory)
+        dx, dy, dyaw = tf
+        c, s = math.cos(dyaw), math.sin(dyaw)
+        return [[round(dx + c * x - s * y, 2),
+                 round(dy + s * x + c * y, 2)]
+                for x, y in self.trajectory]
 
     def _mission_locked(self):
         raw = self.mission_raw or {}
@@ -296,10 +511,14 @@ class RosAdapter:
                 available, reason = True, raw.get("stop_reason")
             if self.stop_latch:
                 reason = "STOP operatora"
-            odom = self.odom or {}
-            battery = self.battery_pct
-            if battery is None and isinstance(raw.get("battery_pct"),
-                                              (int, float)):
+            odom = self.odom if (self.odom is not None and
+                                 now - self.odom_t <= ODOM_FRESH_S) else {}
+            battery = self.battery_pct if (
+                self.battery_pct is not None and
+                now - self.battery_t <= BATTERY_FRESH_S) else None
+            if battery is None and fresh and isinstance(
+                    raw.get("battery_pct"), (int, float)) and \
+                    math.isfinite(raw["battery_pct"]):
                 battery = float(raw["battery_pct"])
             return {
                 "available": available, "demo": False,
@@ -314,13 +533,23 @@ class RosAdapter:
                 "stop_reason": reason,
                 "stop_latch": self.stop_latch,
                 "stop_confirmed": bool(self.stop_latch and self.stop_confirmed),
+                "stop_command_confirmed": bool(
+                    self.stop_latch and self.stop_command_confirmed),
+                "stop_physically_confirmed": bool(
+                    self.stop_latch and self.stop_confirmed),
                 "battery_pct": (round(battery, 1)
                                 if battery is not None else None),
                 "speed_ms": (round(odom["speed_ms"], 2) if odom else
                              raw.get("speed_ms")),
-                "x": round(odom["x"], 2) if odom else raw.get("x"),
-                "y": round(odom["y"], 2) if odom else raw.get("y"),
-                "yaw": round(odom["yaw"], 3) if odom else raw.get("yaw"),
+                # Pozycja tylko w frame mapy (TF) albo jawnie nieznana;
+                # surowy /odom (frame odom) nigdy na mapie (frame map).
+                **(lambda p: {
+                    "x": round(p["x"], 2) if p else None,
+                    "y": round(p["y"], 2) if p else None,
+                    "yaw": round(p["yaw"], 3) if p else None,
+                    "position_known": bool(p),
+                    "position_frame": (p or {}).get("position_frame"),
+                })(self._map_position_locked()),
                 "status_age_s": (round(now - self.last_t, 1)
                                  if self.last is not None else None),
                 "odom_age_s": (round(now - self.odom_t, 1)
@@ -328,6 +557,31 @@ class RosAdapter:
                 "telemetry_age_s": raw.get("telemetry_age_s"),
                 "mission": self._mission_locked(),
                 "events": list(self.events[-30:]),
+                "map": ({**self.map_grid,
+                         "age_s": round(now - self.map_t, 1)}
+                        if self.map_grid else None),
+                "trajectory": self._trajectory_locked(),
+                "diagnostics": (raw.get("diagnostics")
+                                if isinstance(raw.get("diagnostics"), dict)
+                                else {}) | self.diagnostics
+                | ({"detection": {**self.detection,
+                                  "age_s": round(now - self.detection_t, 1)}}
+                   if self.detection is not None else {}),
+                "diagnostics_age_s": (round(now - self.diag_t, 1)
+                                      if self.diag_t else None),
+                "freshness": {
+                    "status_age_s": (round(now - self.last_t, 1)
+                                     if self.last is not None else None),
+                    "odom_age_s": (round(now - self.odom_t, 1)
+                                   if self.odom is not None else None),
+                    "battery_age_s": (round(now - self.battery_t, 1)
+                                      if self.battery_pct is not None
+                                      else None),
+                    "mission_age_s": (round(now - self.mission_t, 1)
+                                      if self.mission_raw is not None
+                                      else None),
+                    "map_age_s": (round(now - self.map_t, 1)
+                                  if self.map_grid else None)},
             }
 
     # -- publikacje -------------------------------------------------------
@@ -373,6 +627,10 @@ class RosAdapter:
         with self.lock:
             if self.stop_latch and action in ("start", "resume"):
                 raise PermissionError("STOP aktywny — reset STOP przed startem misji")
+            if action in ("start", "resume", "waypoints") and \
+                    not self._status_fresh_locked():
+                raise PermissionError(
+                    "brak świeżego /ugv/status — planowanie ruchu zablokowane")
             if route is None and action == "start" and self.route:
                 route = [list(wp) for wp in self.route]
         if self.node is None:
@@ -397,7 +655,9 @@ class RosAdapter:
         with self.lock:
             self.stop_latch = True
             self.stop_confirmed = False
+            self.stop_command_confirmed = False
             self.stop_requested_t = self.clock()
+            self._stop_request_seq = self._status_seq
         published = []
         zero = Twist()  # linear/angular = 0
         for name, msg in (
@@ -415,11 +675,15 @@ class RosAdapter:
         with self.lock:
             # Status sprzed żądania nie potwierdza; świeży po żądaniu tak,
             # jeśli już wtedy pokazywał zatrzymanie (callback mógł zdążyć).
-            if self.last_t >= self.stop_requested_t and \
-                    self._confirms_stop_locked():
+            if self._command_confirmed_locked():
+                self.stop_command_confirmed = True
+            if self._confirms_stop_locked():
                 self.stop_confirmed = True
             return {"published": bool(published) and all(published),
-                    "confirmed": self.stop_confirmed, "stop_latch": True}
+                    "confirmed": self.stop_confirmed,
+                    "command_confirmed": self.stop_command_confirmed,
+                    "physically_confirmed": self.stop_confirmed,
+                    "stop_latch": True}
 
     def reset_stop(self):
         """Reset zatrzasku tylko po potwierdzeniu neutralnego stanu.
@@ -447,4 +711,5 @@ class RosAdapter:
         with self.lock:
             self.stop_latch = False
             self.stop_confirmed = False
+            self.stop_command_confirmed = False
         return {"ok": True, "stop_latch": False, "published": True}

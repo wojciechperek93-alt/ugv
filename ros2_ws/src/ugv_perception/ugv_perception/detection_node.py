@@ -22,6 +22,7 @@ from std_msgs.msg import String
 
 from .detection_logic import (EventThrottler, MockDetector, YoloDetector,
                               decode_image_buffer, detections_to_events)
+from .evidence import attach_evidence, save_evidence_frame
 
 
 class DetectionNode(Node):
@@ -34,6 +35,9 @@ class DetectionNode(Node):
         self.declare_parameter("event_min_interval_s", 2.0)
         self.declare_parameter("mock_label", "person")
         self.declare_parameter("mock_confidence", 0.9)
+        self.declare_parameter("evidence_dir", "")  # pusty = prywatny domyślny
+        self.declare_parameter("evidence_max_files", 200)
+        self.declare_parameter("evidence_max_age_days", 30)
         try:
             self.declare_parameter("use_sim_time", False)
         except Exception:
@@ -103,6 +107,26 @@ class DetectionNode(Node):
             if not self.throttler.allow(event["type"], now):
                 continue
             event["frame_id"] = getattr(msg.header, "frame_id", "")
+            # Dowód: klatka z dostępnego obrazu, prywatny zapis+retencja.
+            # Pozycja osoby: brak wiarygodnej (TF+depth TBD) -> jawnie
+            # niedostępna; frame_id nie jest lokalizacją.
+            frame_name = None
+            try:
+                frame_name = save_evidence_frame(
+                    bytes(msg.data), getattr(msg, "encoding", "jpeg"),
+                    directory=str(self.get_parameter(
+                        "evidence_dir").value) or None,
+                    max_files=int(self.get_parameter(
+                        "evidence_max_files").value),
+                    max_age_days=float(self.get_parameter(
+                        "evidence_max_age_days").value),
+                    kind=str(event.get("type") or "zdarzenie"),
+                    width=getattr(msg, "width", None),
+                    height=getattr(msg, "height", None),
+                    step=getattr(msg, "step", None))
+            except Exception as exc:
+                self.last_error = f"zapis dowodu: {exc}"
+            attach_evidence(event, frame_name, location=None)
             self.pub_events.publish(String(
                 data=json.dumps(event, ensure_ascii=False)))
             self.events_published += 1

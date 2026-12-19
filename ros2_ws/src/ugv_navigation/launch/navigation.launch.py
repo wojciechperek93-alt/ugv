@@ -45,7 +45,10 @@ def plan_navigation(mode="mapping", use_sim_time=False, map_file=""):
             params["map_file_name"] = str(map_file)
         slam = {"package": "slam_toolbox",
                 "executable": _SLAM_EXECUTABLE[mode],
-                "name": "slam_toolbox", "parameters": params}
+                "name": "slam_toolbox", "parameters": params,
+                # Standardowy /map: producent slam_toolbox, Nav2
+                # static_layer i panel (QoS transient_local) zgodne.
+                "remappings": []}
     return {
         "mode": mode,
         "use_sim_time": bool(use_sim_time),
@@ -72,6 +75,7 @@ def _launch(context, *args, **kwargs):
             name=slam["name"],
             parameters=[LaunchConfiguration("slam_params_file")
                         .perform(context), slam["parameters"]],
+            remappings=slam["remappings"],
             output="screen"))
     actions.append(IncludeLaunchDescription(
         PythonLaunchDescriptionSource(PathJoinSubstitution(

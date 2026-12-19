@@ -10,10 +10,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=ugv
-WorkingDirectory=/home/ugv/ugv_ws
+WorkingDirectory=/home/ugv/ugv/ros2_ws
 Environment=ROS_DISTRO=humble
 Environment=ROS_DOMAIN_ID=0
-ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv_ws/install/setup.bash && exec ros2 launch vizanti_server vizanti_server.launch.py'
+ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv/ros2_ws/install/setup.bash && exec ros2 launch vizanti_server vizanti_server.launch.py'
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGINT

@@ -1,37 +1,93 @@
-# UGV — jedna tabela pytań i pomiarów TBD (M1)
+# UGV — jedna tabela decyzji i pomiarów TBD (bramki fizyczne)
 
-Wszystkie niezweryfikowane parametry w jednym miejscu. Odpowiedzi Wojtka /
-pomiary stanowiskowe odblokowują dobór elementów; praca programowa idzie
-dalej na wartościach parametrycznych.
+To jest **jedyne** miejsce decyzji i pomiarów fizycznych przed dopuszczeniem
+pojazdu do jazdy. Każda pozycja ma status **TBD / NIEWYKONANE**, dopóki
+osoba wykonująca nie wpisze wyniku, daty i odniesienia do dowodu (zdjęcie,
+zapis telemetrii, arkusz pomiaru). Kryterium akceptacji ustala się **przed**
+pomiarem, na podstawie dokumentacji producenta elementu i przeznaczenia
+pojazdu — w tej tabeli nie zgadujemy limitów liczbowych. Wpisanie wyniku
+bez ustalonego wcześniej kryterium nie zamyka pozycji.
 
-| # | Pytanie / pomiar | Po co | Status |
-|---|---|---|---|
-| 1 | Rewizja płyt hoverboarda (oznaczenia PCB, foto obu stron) | szablon EFeru, limity | TBD |
-| 2 | Napięcie znamionowe kondensatorów szyny DC na płytach | czy 12S w ogóle dopuszczalne | TBD |
-| 3 | Wersja/commit EFeru na płytach | zgodność konfiguracji | TBD |
-| 4 | Która płytka ESP32: C3 Super Mini / S3 / brak | piny, flash | TBD |
-| 5 | HOTRC: posiadany? przyciski CH3/CH4 momentary czy toggle? | mapowanie AUTO/stop | TBD |
-| 6 | Failsafe F-06A: impulsy wszystkich kanałów po wyłączeniu nadajnika | bramka bezpieczeństwa jazdy | TBD |
-| 7 | Amplituda PWM odbiornika (V) | dzielnik przed GPIO | TBD |
-| 8 | Prądy szczytowe napędu (ruszanie, skręt w miejscu) | bezpiecznik, BMS, stycznik, przewody | TBD |
-| 9 | Pojemność szyny DC płyt (precharge) | dobór rezystora precharge | TBD |
-| 10 | Ogniwa 12S2P: model, Ah, wymiary, masa, chemia | pakiet, BMS, ładowarka, obudowa | TBD |
-| 11 | Masa pojazdu i payload | zasięg, hamowanie | TBD |
-| 12 | Rozstaw kół (track), promień koła pod obciążeniem | odometria/Nav2 | TBD |
-| 13 | Kierunki kół i znaki RPM (test na klockach) | INV_*, sign_* | TBD |
-| 14 | RPM przy komendzie 0,4 (SPD_MODE czy nie) | realny limit AUTO | TBD |
-| 15 | SBC: model i napięcie zasilania | DC/DC, M2 | TBD |
-| 16 | Radar mmWave: model i interfejs | M3 | TBD |
-| 17 | Posiadane czujniki: MPU6050/NEO-M8N/AMG8833? | BOM status | TBD |
-| 18 | Kamera/router: finalny wybór, PoE czy WiFi | sieć, zasilanie | TBD |
+Zasady:
 
-## Dopisane po audycie M1 (mechanika/zasilanie)
+- Wariant zasilania A: stanowisko 10S (dwa oryginalne pakiety hoverboard).
+  Wariant B: docelowy 12S2P na ogniwach pryzmatycznych, wspólna szyna.
+  Pozycje oznaczone „A+B” trzeba zamknąć osobno dla każdego wariantu;
+  zamknięcie dla 10S nie przenosi się na 12S.
+- „Niezależny E-stop” znaczy: tor sprzętowy działający bez ESP32, SBC
+  i oprogramowania, odcinający **oba** napędy (przedni i tylny).
+- Dokowanie / ładowarka automatyczna **nie** jest warunkiem żadnej pozycji;
+  ładowanie wykonuje użytkownik ręcznie (patrz `docs/ENERGIA_I_OPERACJE.md`).
+- Powiązane dokumenty: karta akceptacyjna
+  `docs/TESTY_STANOWISKOWE_I_AKCEPTACYJNE.md`, metodyka oceny ryzyka
+  `docs/OCENA_RYZYKA_METODYKA.md`, warunki pracy na posesji
+  `docs/WARUNKI_PRACY_NA_POSESJI.md`, energia i operacje
+  `docs/ENERGIA_I_OPERACJE.md`.
 
-| # | Pomiar/decyzja | Dlaczego |
-|---|---|---|
-| M-1 | Rozstaw kół i osi, wymiary ramy, prześwit | rysunek parametryczny, URDF, costmapa |
-| M-2 | Masa pojazdu i pakietów, środek masy | nośność, stabilność, prądy |
-| M-3 | Topologia pakietów 10S (osobno vs równolegle) | prądy wyrównawcze, zabezpieczenia |
-| M-4 | Prądy szczytowe gałęzi i szyny | bezpieczniki, stycznik, złącza |
-| M-5 | Pozycje czujników i E-stop | pole widzenia, dostęp |
-| M-6 | Blokada jazdy podczas ładowania 12S | bezpieczeństwo |
+| ID | Decyzja / pomiar | Metoda | Kryterium akceptacji (ustalić przed pomiarem) | Status | Osoba / data |
+|---|---|---|---|---|---|
+| A1 | Rewizja PCB obu płyt EFeru (oznaczenia, wariant płyty przedniej i tylnej) | Zdjęcia obu stron każdej płyty, odczyt oznaczeń nadrukowanych na PCB, porównanie z dokumentacją EFeru dla tej rewizji | Obie płyty zidentyfikowane jednoznacznie; szablon konfiguracji EFeru odpowiada rewizji każdej płyty | TBD / NIEWYKONANE | — / — |
+| A2 | Napięcie znamionowe kondensatorów szyny DC na obu płytach | Odczyt oznaczeń na obudowach kondensatorów (zdjęcie), bez wylutowywania; przy nieczytelnych oznaczeniach — pomiar/identyfikacja wg dokumentacji rewizji | Znamionowe napięcie każdego kondensatora szyny wyższe od maksymalnego napięcia szyny w danym wariancie (A: 10S; B: 12S wraz z zapasem na rekuperację ustalonym przed decyzją) | TBD / NIEWYKONANE | — / — |
+| A3 | Pozostałe limity napięciowe płyty: tranzystory mocy, regulator napięcia pomocniczego, wejścia pomiaru napięcia | Identyfikacja elementów wg rewizji PCB (A1) i ich kart katalogowych | Każdy element toru szyny dopuszczony przez producenta do napięcia maksymalnego wariantu B z ustalonym zapasem; brak elementu o nieznanym limicie w torze szyny | TBD / NIEWYKONANE | — / — |
+| A4 | Wersja/commit EFeru oraz konfiguracja USART (lewy kabel = USART2, prawy = USART3) na obu płytach | Odczyt konfiguracji z repozytorium/szablonów `hardware/eferu/`, weryfikacja okablowania sideboardów multimetrem przed podłączeniem | Konfiguracja każdej płyty zgodna z fizycznie podłączonym kablem; identyfikacja przewodów (masa vs 15 V) potwierdzona pomiarem, nie kolorem | TBD / NIEWYKONANE | — / — |
+| A5 | Timeout UART w EFeru po utracie komend z ESP32 | Test na klockach: odłączenie/reset ESP32 przy zadanej komendzie, obserwacja zatrzymania kół i telemetrii | Obie płyty zatrzymują silniki samodzielnie po czasie nie dłuższym niż limit ustalony przed testem; brak samoczynnego wznowienia | TBD / NIEWYKONANE | — / — |
+| A6 | Kalibracja pomiaru napięcia, progi niskiego napięcia i limity prądu EFeru osobno dla wariantu A i B | Porównanie `vbat` z telemetrii z pomiarem multimetrem na szynie przy kilku stanach naładowania; zapis ustawień w konfiguracji | Błąd pomiaru napięcia w granicy ustalonej przed testem; progi i limity zapisane i zgodne z decyzjami B1–B4 | TBD / NIEWYKONANE | — / — |
+| A7 | Kierunki kół i znaki RPM (FL/FR/RL/RR), flagi `INV_*` / `sign_*` | Test na klockach, koła uniesione, osobno gaz i skręt, zapis telemetrii RPM | Wszystkie koła zgodne z komendą; znaki RPM zgodne z kierunkiem jazdy; wynik zapisany w `config/kalibracja_kol.yaml` | TBD / NIEWYKONANE | — / — |
+| A8 | Zależność RPM od komendy (tryb prędkości EFeru) i rzeczywisty limit prędkości AUTO | Pomiar RPM przy kilku komendach na klockach i — po bramkach jazdy — na ziemi; przeliczenie na prędkość z promieniem koła z G7 | Krzywa komenda→RPM zapisana; limit AUTO odpowiada prędkości patrolowej ustalonej przed testem | TBD / NIEWYKONANE | — / — |
+| B1 | Chemia i model ogniw pakietu docelowego 12S2P | Decyzja właściciela na podstawie karty katalogowej ogniwa: chemia, napięcia graniczne, dopuszczalne prądy ładowania/rozładowania, zakres temperatur | Wybrane ogniwo ma udokumentowane limity producenta; wszystkie dalsze decyzje (BMS, ładowarka, progi) odwołują się do tej karty | TBD / NIEWYKONANE | — / — |
+| B2 | Pojemność, masa i wymiary pakietu 12S2P (i każdego pakietu 10S) | Karta katalogowa + ważenie i pomiar gabarytów gotowego pakietu | Masa i gabaryty mieszczą się w budżecie masy (G2) i miejscu montażu; pojemność zapisana jako podstawa profilu energii | TBD / NIEWYKONANE | — / — |
+| B3 | BMS: prąd ciągły i szczytowy rozładowania, prąd ładowania, balansowanie, zabezpieczenia temperaturowe, zachowanie przy odcięciu | Dobór wg B1 i pomiarów prądów C1; test odcięcia na stanowisku w warunkach kontrolowanych | Limity BMS nie niższe niż zmierzone obciążenia z zapasem ustalonym przed doborem; skutek odcięcia BMS w ruchu oceniony w D4 | TBD / NIEWYKONANE | — / — |
+| B4 | Ładowarka: napięcie końcowe, prąd, profil ładowania, złącze | Dobór wg B1/B3; weryfikacja napięcia i polaryzacji multimetrem przed pierwszym podłączeniem do pakietu | Parametry ładowarki zgodne z kartą ogniwa i BMS; złącze mechanicznie zabezpieczone przed odwrotną polaryzacją | TBD / NIEWYKONANE | — / — |
+| B5 | Topologia pakietów 10S w wariancie A: osobno na płyty czy równolegle; stan techniczny obu pakietów | Pomiar napięcia spoczynkowego i pod obciążeniem, oględziny; decyzja o łączeniu tylko po pomiarze prądów wyrównawczych | Brak łączenia równoległego bez udokumentowanej decyzji i zabezpieczeń; pakiet o nieznanym stanie nie jest używany do jazdy | TBD / NIEWYKONANE | — / — |
+| B6 | Obudowa, mocowanie i wentylacja pakietu; dostęp do BMS i bezpiecznika | Projekt mocowania nisko w ramie, pasy/osłona, próba demontażu serwisowego | Pakiet unieruchomiony przy wstrząsach z testu G6; demontaż możliwy bez rozpinania napędu; brak ocierania przewodów | TBD / NIEWYKONANE | — / — |
+| B7 | Metoda pomiaru stanu naładowania (SOC) i jej błąd | Porównanie wskazań (napięcie / liczenie ładunku, jeśli dostępne) z kontrolowanym rozładowaniem na stanowisku | Błąd SOC znany i zapisany; rezerwa energii w operacjach liczona z uwzględnieniem tego błędu | TBD / NIEWYKONANE | — / — |
+| C1 | Prądy szczytowe: ruszanie, skręt w miejscu, podjazd, zablokowane koło; osobno gałęzie płyt i cała szyna (A+B) | Pomiar czujnikiem Hall/bocznikiem z zapisem przebiegu, na klockach i na nawierzchni docelowej, przy masie z G2 | Przebiegi zapisane; wartości szczytowe i czas ich trwania są podstawą doboru C2–C5 (nie wartości znamionowe silników) | TBD / NIEWYKONANE | — / — |
+| C2 | Bezpieczniki: główny przy pakiecie i gałęzi pomocniczych (typ, prąd, charakterystyka, napięcie znamionowe DC) | Dobór wg C1 i przekrojów C5; weryfikacja oznaczeń na obudowach | Napięcie znamionowe DC każdego bezpiecznika wyższe od maksymalnego napięcia szyny; charakterystyka dobrana do przebiegów z C1; bezpiecznik główny fizycznie przy pakiecie | TBD / NIEWYKONANE | — / — |
+| C3 | Stycznik / rozłącznik DC szyny (prąd, napięcie, zdolność wyłączania pod obciążeniem) | Dobór wg C1; test wyłączenia pod obciążeniem na stanowisku | Element dopuszczony przez producenta do wyłączania prądu stałego o parametrach szyny; test wyłączenia bez zespawania styków | TBD / NIEWYKONANE | — / — |
+| C4 | Precharge szyny: pojemność szyny, rezystor, czas ładowania kondensatorów płyt | Pomiar przebiegu napięcia szyny przy załączaniu, z rezystorem i bez (tylko stanowisko) | Prąd początkowy i czas precharge w granicach ustalonych przed testem; procedura załączania zapisana w przewodniku | TBD / NIEWYKONANE | — / — |
+| C5 | Przekroje przewodów mocy, złącza (typ, prąd znamionowy), spadki napięcia na trasach | Pomiar długości tras, spadku napięcia pod obciążeniem z C1, oględziny zacisków | Spadki napięcia i nagrzewanie (G5) w granicach ustalonych przed pomiarem; złącza o udokumentowanym prądzie znamionowym | TBD / NIEWYKONANE | — / — |
+| C6 | Przetwornice DC/DC gałęzi pomocniczych (5 V RC/ESP32, SBC, sieć/wizja): zakres wejścia, prąd, zabezpieczenia | Dobór wg napięcia szyny A+B i poboru odbiorników; pomiar napięcia wyjściowego pod obciążeniem | Zakres wejścia obejmuje maksymalne napięcie szyny z rekuperacją; każda gałąź ma własny bezpiecznik (C2) | TBD / NIEWYKONANE | — / — |
+| C7 | Prowadzenie mas (gwiazda od pakietu) i decyzja o izolacji galwanicznej interfejsów zewnętrznych | Oględziny okablowania wg `hardware/OKABLOWANIE.md`; pomiar ciągłości mas | Brak pętli masy przez przewody sygnałowe; decyzja o izolacji zapisana wraz z uzasadnieniem | TBD / NIEWYKONANE | — / — |
+| C8 | Amplituda impulsów PWM odbiornika RC na każdym kanale | Pomiar oscyloskopem/multimetrem przed podłączeniem do GPIO ESP32 | Amplituda zgodna z dopuszczalnym napięciem GPIO albo zastosowany dzielnik/konwerter poziomów na każdym kanale | TBD / NIEWYKONANE | — / — |
+| C9 | Identyfikacja przewodów sideboardów hoverboarda (masa, TX, RX, 15 V) na obu płytach | Pomiar multimetrem przy odłączonym ESP32, zapis wyników ze zdjęciem | Żaden przewód 15 V nie trafia do ESP32; identyfikacja potwierdzona pomiarem dla każdej płyty osobno | TBD / NIEWYKONANE | — / — |
+| D1 | Zachowanie hamowania elektrycznego EFeru (siła, płynność, zależność od stanu naładowania) | Testy zatrzymania na ziemi po bramkach jazdy, przy różnym SOC, zapis telemetrii | Zachowanie powtarzalne i opisane; brak nieoczekiwanego przyspieszania lub szarpania przy hamowaniu | TBD / NIEWYKONANE | — / — |
+| D2 | Droga i czas zatrzymania z prędkości patrolowej i maksymalnej, przy masie roboczej i na nawierzchniach posesji | Pomiar taśmą/znacznikami od komendy stop (RC, CH3, E-stop, utrata RC) do pełnego postoju; kilka powtórzeń, zapis warunków | Najgorszy wynik z powtórzeń nie przekracza limitu ustalonego przed testem dla obszaru pracy; wyniki wpisane do oceny ryzyka | TBD / NIEWYKONANE | — / — |
+| D3 | Postój i hamulec postojowy: utrzymanie pojazdu na nachyleniu występującym na posesji, klin/blokada koła lub zacisk | Próba postoju na największym nachyleniu obszaru pracy, z zasilaniem i bez zasilania | Pojazd nie stacza się przy wyłączonym zasilaniu po zastosowaniu środka postojowego; procedura postoju zapisana w przewodniku | TBD / NIEWYKONANE | — / — |
+| D4 | Zachowanie po nagłym odcięciu zasilania napędu (BMS, bezpiecznik, stycznik) w ruchu | Test kontrolowany na pustym terenie po bramkach jazdy; obserwacja toru jazdy i napięcia szyny | Pojazd zatrzymuje się bez niekontrolowanej zmiany kierunku; napięcie szyny nie przekracza limitów z A2/A3 | TBD / NIEWYKONANE | — / — |
+| D5 | Rekuperacja przy prawie pełnym pakiecie: wzrost napięcia szyny przy hamowaniu | Pomiar napięcia szyny podczas hamowania z wysokiego SOC, zapis przebiegu | Napięcie szyny poniżej limitów A2/A3 i progów BMS z zapasem ustalonym przed testem; w przeciwnym razie ograniczenie SOC startu misji zapisane w operacjach | TBD / NIEWYKONANE | — / — |
+| E1 | Niezależny E-stop w wariancie A (dwa pakiety 10S): odcięcie obu napędów torem sprzętowym | Test na klockach i na ziemi: wciśnięcie grzybka przy pracujących obu płytach, pomiar napięcia na obu płytach | Oba napędy tracą zasilanie/moment niezależnie od ESP32 i SBC; jeden wspólny element wykonawczy albo dwa sprzężone — decyzja zapisana; brak zasilania zwrotnego między pakietami | TBD / NIEWYKONANE | — / — |
+| E2 | Niezależny E-stop w wariancie B (12S2P, wspólna szyna): odcięcie obu napędów torem sprzętowym | Jak E1, dodatkowo pomiar napięcia szyny po odcięciu w ruchu (rekuperacja, D4/D5) | Jak E1 oraz napięcie szyny po odcięciu w limitach A2/A3; ponowne załączenie tylko z precharge (C4) | TBD / NIEWYKONANE | — / — |
+| E3 | Pozycja, dostępność i oznaczenie grzybka E-stop (także ewentualny drugi punkt stopu) | Próba sięgnięcia z pozycji operatora i osoby postronnej; oględziny oznaczeń | Grzybek osiągalny bez wchodzenia w tor jazdy; oznaczony trwale i jednoznacznie; pozycja zapisana zdjęciem | TBD / NIEWYKONANE | — / — |
+| E4 | Brak samoczynnego restartu po E-stop, utracie RC, utracie płyty i powrocie zasilania | Sekwencje testowe na klockach wg karty akceptacyjnej | Napęd rusza dopiero po pełnej sekwencji re-arm przy neutralnych drążkach; samo zwolnienie grzybka nie uzbraja | TBD / NIEWYKONANE | — / — |
+| E5 | Rozróżnienie stopu programowego CH3 od E-stop sprzętowego w obsłudze i oznaczeniach | Przegląd przewodnika i oznaczeń na aparaturze/pojeździe | Operator nietechniczny potrafi wskazać, który element odcina zasilanie napędów, a który tylko zatrzymuje programowo | TBD / NIEWYKONANE | — / — |
+| E6 | Failsafe odbiornika RC: zachowanie wszystkich kanałów po wyłączeniu nadajnika | Obserwacja impulsów `rc:[...]` w telemetrii po wyłączeniu nadajnika przy uzbrojonym napędzie na klockach | Żaden kanał nie utrzymuje komendy jazdy ani uzbrojenia po utracie RF; zachowanie zapisane dla każdego kanału osobno | TBD / NIEWYKONANE | — / — |
+| F1 | Wykrywanie podłączonej ładowarki / trwającego ładowania (sygnał sprzętowy lub procedura) | Decyzja projektowa + test podłączenia i odłączenia ładowarki przy wyłączonym napędzie | Stan ładowania jednoznacznie rozpoznawalny przez układ blokady (F2) albo — przy rozwiązaniu proceduralnym — ryzyko ocenione i zapisane | TBD / NIEWYKONANE | — / — |
+| F2 | Blokada jazdy podczas ładowania w wariancie A i B: brak uzbrojenia i brak momentu na kołach | Próba uzbrojenia i komendy jazdy przy podłączonej ładowarce, koła uniesione, potem na ziemi | Uzbrojenie niemożliwe albo moment zerowy przez cały czas ładowania; blokada nie zależy wyłącznie od SBC/panelu | TBD / NIEWYKONANE | — / — |
+| F3 | Zachowanie przy odłączeniu ładowarki i przy zaniku zasilania sieciowego w trakcie ładowania | Test odłączenia w trakcie ładowania, obserwacja stanu blokady i pakietu | Brak samoczynnego uzbrojenia po odłączeniu; powrót do jazdy tylko przez sekwencję re-arm | TBD / NIEWYKONANE | — / — |
+| F4 | Złącze ładowania: polaryzacja, oznaczenie, ochrona przed zwarciem i wilgocią w stanie odłączonym | Oględziny, próba błędnego podłączenia (bez siły), pomiar napięcia na stykach | Błędne podłączenie mechanicznie niemożliwe; styki pod napięciem osłonięte; oznaczenie napięcia/chemii przy złączu | TBD / NIEWYKONANE | — / — |
+| G1 | Droga zatrzymania — patrz D2 (pozycja zbiorcza pomiarów) | Jak D2 | Jak D2 | TBD / NIEWYKONANE | — / — |
+| G2 | Masa całkowita, rozkład na koła, środek masy (z pakietem A i B, z ładunkiem i bez) | Ważenie pojazdu i nacisków kół wagą platformową; obliczenie środka masy z nacisków | Wyniki zapisane dla obu wariantów; środek masy wewnątrz wielokąta podparcia z zapasem ustalonym przed oceną stabilności | TBD / NIEWYKONANE | — / — |
+| G3 | Nośność ramy, kosza EURO i mocowań; dopuszczalny ładunek (payload) | Obciążenie próbne stopniowane, obserwacja ugięć i mocowań, bez przekraczania obciążeń z karty elementów | Brak trwałych odkształceń i luzów przy ładunku dopuszczalnym ustalonym na podstawie próby; limit ładunku oznaczony na pojeździe | TBD / NIEWYKONANE | — / — |
+| G4 | Stabilność: przechył boczny, skręt w miejscu przy ładunku, najazd na przeszkodę/krawężnik posesji | Próby na terenie posesji po bramkach jazdy, stopniowane, z asekuracją | Brak unoszenia kół i przewracania w warunkach obszaru pracy ustalonych przed próbą; ograniczenia (nachylenie, ładunek, prędkość skrętu) zapisane w warunkach posesji | TBD / NIEWYKONANE | — / — |
+| G5 | Temperatury: silniki, płyty EFeru, pakiet/BMS, przetwornice, SBC, złącza mocy — profil patrolowy i skręty | Pomiar termoparą/kamerą termowizyjną lub czujnikami pokładowymi podczas profilu z `docs/ENERGIA_I_OPERACJE.md`, zapis otoczenia | Każda temperatura poniżej limitu producenta elementu z zapasem ustalonym przed próbą; najgorętszy element wskazany i monitorowany w operacjach | TBD / NIEWYKONANE | — / — |
+| G6 | Obciążenia eksploatacyjne: prądy i moce w profilu patrolowym, zużycie energii na dystans, drgania mocowań | Zapis telemetrii prądu/napięcia/RPM na trasie reprezentatywnej; oględziny mocowań po próbie | Profil zapisany jako podstawa budżetu energii; brak luzowania mocowań i ocierania przewodów po próbie | TBD / NIEWYKONANE | — / — |
+| G7 | Rozstaw kół, rozstaw osi, promień koła pod obciążeniem, prześwit, gabaryty | Pomiar taśmą/suwmiarką przy masie roboczej, zapis do `config/kalibracja_kol.yaml` i rysunku parametrycznego | Wartości zmierzone (nie z katalogu koła) i wpisane w konfigurację; odometria zweryfikowana przejazdem o znanej długości | TBD / NIEWYKONANE | — / — |
+| G8 | Zasięg i czas pracy na pakiecie A i B w profilu patrolowym, z rezerwą | Przejazd profilu do progu rezerwy z B7, zapis zużycia | Czas/dystans zapisane wraz z warunkami; rezerwa wystarcza na kontrolowany powrót/zakończenie misji wg operacji | TBD / NIEWYKONANE | — / — |
+| G9 | Szczelność i kondensacja obudów elektroniki po deszczu/rosie i zmianie temperatury | Oględziny wnętrza po ekspozycji na warunki posesji; zapis miejsc zawilgocenia | Brak wody i kondensatu na elektronice albo wdrożone środki (odpływ, wentylacja, osłony) i ponowna próba; bez deklaracji klasy szczelności | TBD / NIEWYKONANE | — / — |
+| H1 | Płytka ESP32 docelowa (C3 Super Mini / S3) i zestaw pinów | Decyzja po A4/C8; weryfikacja pinów strapping i USB CDC na wybranej płytce | Wybrana płytka udokumentowana; okablowanie zgodne z kartą pierwszego uruchomienia dla tej płytki | TBD / NIEWYKONANE | — / — |
+| H2 | Aparatura RC: posiadanie HOTRC CT-6A/F-06A, typ przycisków CH3/CH4 (chwilowe/przełączane) | Oględziny i test impulsów w telemetrii | Mapowanie kanałów zgodne z rzeczywistymi kontrolkami; typ przycisków zapisany | TBD / NIEWYKONANE | — / — |
+| H3 | SBC docelowy (kandydat CHERRY JAGUAR RK3588) i jego zasilanie | Decyzja zakupowa; pomiar poboru i temperatury (G5) | Model i zasilanie zapisane; pobór uwzględniony w profilu energii | TBD / NIEWYKONANE | — / — |
+| H4 | Czujniki: LiDAR, radar mmWave (model/interfejs), IMU, GPS, AMG8833 — posiadanie i pozycje montażu | Inwentaryzacja, próba pola widzenia po montażu | Każdy czujnik zidentyfikowany; pole widzenia bez zasłaniania przez kosz/maszt w zakresie ustalonym przed próbą | TBD / NIEWYKONANE | — / — |
+| H5 | Kamera i router: model, zasilanie (PoE/Wi-Fi), anteny | Decyzja i próba łączności na posesji | Łączność w całym obszarze pracy albo ograniczenia zapisane; pobór w profilu energii | TBD / NIEWYKONANE | — / — |
+| H6 | Lampy, sygnalizacja stanu i oznaczenia pojazdu (kierunek jazdy, E-stop, napięcie pakietu, limit ładunku) | Oględziny w dzień i po zmroku z odległości roboczej operatora | Stan pojazdu (uzbrojony/stop/ładowanie) rozpoznawalny bez panelu; oznaczenia trwałe i czytelne | TBD / NIEWYKONANE | — / — |
+| H7 | Osłony ruchomych części: koła, przewody silników, ostre krawędzie ramy | Oględziny i próba dostępu palcem/sondą w miejsca ruchome przy wyłączonym napędzie | Brak dostępu do ruchomych części w normalnej obsłudze albo ryzyko ocenione i zapisane wraz ze środkiem zaradczym | TBD / NIEWYKONANE | — / — |
+
+## Jak zamykać pozycję
+
+1. Ustal kryterium liczbowe (jeśli potrzebne) i wpisz je w kolumnie kryterium
+   **przed** pomiarem, z datą i osobą ustalającą.
+2. Wykonaj pomiar metodą z tabeli; zachowaj dowód (zdjęcie, zapis telemetrii,
+   arkusz) i podaj jego nazwę/ścieżkę przy wyniku.
+3. Zmień status na `ZAMKNIĘTE — wynik: …` albo `NIE SPEŁNIA — …`, wpisz osobę
+   i datę. Pozycja niespełniona blokuje zależne testy z karty akceptacyjnej.
+4. Nie usuwaj wierszy; historia decyzji ma zostać w tabeli.

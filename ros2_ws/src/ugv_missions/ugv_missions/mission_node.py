@@ -31,7 +31,8 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from std_msgs.msg import String
 
-from .mission_logic import Mission, NavResult, State, yaw_to_quaternion
+from .mission_logic import (LinkWatchdog, Mission, NavResult, State,
+                            goal_response_action, yaw_to_quaternion)
 
 _GOAL_STATUS = {
     GoalStatus.STATUS_SUCCEEDED: NavResult.SUCCEEDED,
@@ -76,11 +77,19 @@ class MissionNode(Node):
         self._goal_sent_at = None
         self.create_subscription(String, "/ugv/mission_cmd", self.on_cmd, 10)
         self.create_subscription(String, "/ugv/link_status", self.on_link, 10)
+        # Rzeczywisty watchdog: świeżość /ugv/status z mostu (nie ręczne
+        # publikowanie link_status); most też publikuje /ugv/link_status.
+        self.create_subscription(String, "/ugv/status", self.on_status, 10)
+        self._watchdog = LinkWatchdog(timeout_s=2.0,
+                                      start_t=time.monotonic())
+        self._cancel_pending = False
+        self._cancel_confirmed = None
         self.create_subscription(String, "/ugv/events", self.on_event, 10)
         self.pub_status = self.create_publisher(String, "/ugv/mission_status", 10)
         self.pub_events = self.create_publisher(String, "/ugv/events", 10)
         self.pub_stop = self.create_publisher(
             Twist, str(self.get_parameter("stop_topic").value), 10)
+        self.pub_stop_cmd = self.create_publisher(String, "/ugv/stop_cmd", 10)
         self.create_timer(1.0, self._tick)
         self.get_logger().info(f"Misja: {len(wps)} waypointów, stan idle")
         self.publish_status()
@@ -107,11 +116,13 @@ class MissionNode(Node):
             if cmd != "start":
                 self.publish_status(); return
         if cmd == "start":
-            m.start(operator=True)
+            if m.start(operator=True):
+                self._clear_mission_stop()
         elif cmd == "pause":
             m.pause()
         elif cmd == "resume":
-            m.resume(operator=True)
+            if m.resume(operator=True):
+                self._clear_mission_stop()
         elif cmd in ("stop", "cancel"):
             m.stop()
         elif cmd == "obstacle":
@@ -123,6 +134,14 @@ class MissionNode(Node):
             return
         self._execute_actions()
         self.publish_status()
+
+    def on_status(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except (ValueError, TypeError):
+            return
+        if isinstance(data, dict) and data.get("telemetry_valid") is True:
+            self._watchdog.feed(time.monotonic())
 
     def on_link(self, msg):
         data = msg.data.strip().lower()
@@ -204,21 +223,35 @@ class MissionNode(Node):
         self.get_logger().info(f"Nav2: cel {index} -> ({x:.2f}, {y:.2f}, {yaw:.2f})")
 
     def _on_goal_response(self, seq, index, future):
-        if seq != self._goal_seq:
-            return  # nieaktualny cel (cancel/resume w międzyczasie)
         try:
             handle = future.result()
         except Exception as exc:
+            if seq != self._goal_seq:
+                return
             self.get_logger().error(f"Nav2 send_goal błąd: {exc}")
             self.mission.nav_result(NavResult.REJECTED, index=index,
                                     detail=str(exc))
             self._after_nav_result()
             return
-        if handle is None or not handle.accepted:
-            self.get_logger().warn("Nav2 odrzucił cel")
-            self.mission.nav_result(NavResult.REJECTED, index=index,
-                                    detail="cel odrzucony przez Nav2")
-            self._after_nav_result()
+        accepted = handle is not None and bool(handle.accepted)
+        action = goal_response_action(
+            seq, self._goal_seq, self.mission.state is State.RUNNING,
+            accepted)
+        if action == "cancel":
+            # Late acceptance: pauza/STOP przed handle — stary cel MUSI
+            # zostać anulowany, inaczej Nav2 dalej jedzie. Anulowania nie
+            # zgłaszamy jako zakończonego bez potwierdzenia future.
+            self.get_logger().warn(
+                "Nav2: late acceptance nieaktualnego celu — cancel")
+            self._request_cancel(handle, "late_acceptance")
+            self.publish_status()
+            return
+        if action == "ignore":
+            if seq == self._goal_seq:
+                self.get_logger().warn("Nav2 odrzucił cel")
+                self.mission.nav_result(NavResult.REJECTED, index=index,
+                                        detail="cel odrzucony przez Nav2")
+                self._after_nav_result()
             return
         self._goal_handle = handle
         handle.get_result_async().add_done_callback(
@@ -254,23 +287,55 @@ class MissionNode(Node):
         self._execute_actions()
         self.publish_status()
 
+    def _request_cancel(self, handle, reason):
+        self._cancel_pending = True
+        self._cancel_confirmed = None
+        try:
+            fut = handle.cancel_goal_async()
+        except Exception as exc:
+            self._cancel_pending = False
+            self._cancel_confirmed = False
+            self.get_logger().warn(f"Nav2 cancel błąd: {exc}")
+            return
+        self.get_logger().info(f"Nav2: cancel celu ({reason}), czekam na "
+                               "potwierdzenie")
+        if fut is not None and hasattr(fut, "add_done_callback"):
+            fut.add_done_callback(self._on_cancel_done)
+
+    def _on_cancel_done(self, future):
+        self._cancel_pending = False
+        try:
+            resp = future.result()
+            self._cancel_confirmed = bool(
+                getattr(resp, "goals_canceling", None))
+        except Exception:
+            self._cancel_confirmed = False
+        self.get_logger().info(
+            f"Nav2: cancel potwierdzony={self._cancel_confirmed}")
+        self.publish_status()
+
     def _cancel_goal(self, reason):
         self._pending_goal = None
         self._goal_seq += 1  # unieważnij callbacki bieżącego celu
         handle, self._goal_handle = self._goal_handle, None
         self._goal_sent_at = None
         if handle is not None:
-            try:
-                handle.cancel_goal_async()
-                self.get_logger().info(f"Nav2: cancel celu ({reason})")
-            except Exception as exc:
-                self.get_logger().warn(f"Nav2 cancel błąd: {exc}")
+            self._request_cancel(handle, reason)
 
     def _publish_stop(self, reason):
-        # Jawny STOP: zerowy Twist (most ESP32 i tak stopuje bez cmd_vel,
-        # ale nie czekamy na jego timeout).
+        # Zatrzask STOP do mostu (/ugv/stop_cmd source=mission): bramka
+        # mostu zatrzymuje bieżące komendy Nav2 także po anulowaniu celu
+        # i utracie łączności, nie tylko jeden zerowy Twist. Reset tylko
+        # jawną komendą operatora start/resume (własne źródło misji;
+        # zatrzask panelu operatora pozostaje niezależny).
         self.pub_stop.publish(Twist())
+        self.pub_stop_cmd.publish(String(data=json.dumps(
+            {"stop": True, "source": "mission", "reason": reason})))
         self._publish_event("mission_stop", f"STOP misji: {reason}")
+
+    def _clear_mission_stop(self):
+        self.pub_stop_cmd.publish(String(data=json.dumps(
+            {"stop": False, "source": "mission"})))
 
     def _publish_event(self, kind, msg):
         self.pub_events.publish(String(data=json.dumps(
@@ -279,6 +344,13 @@ class MissionNode(Node):
 
     # --- cykliczne ---------------------------------------------------------
     def _tick(self):
+        change = self._watchdog.check(time.monotonic())
+        if change == "lost":
+            self.get_logger().warn("Watchdog: brak świeżego /ugv/status")
+            self.mission.link_lost()
+            self._execute_actions()
+        elif change == "ok":
+            self.mission.link_restored()  # bez auto-resume
         self._try_send_pending()
         timeout = float(self.get_parameter("goal_timeout_s").value)
         if timeout > 0 and self._goal_sent_at is not None \
@@ -297,6 +369,8 @@ class MissionNode(Node):
             "link_ok": m.link_ok, "obstacle_present": m.obstacle_present,
             "goal_active": self._goal_handle is not None
                            or self._pending_goal is not None,
+            "cancel_pending": self._cancel_pending,
+            "cancel_confirmed": self._cancel_confirmed,
             "nav_server_ready": self._nav.server_is_ready(),
             "distance_remaining": m.last_feedback,
             "log_tail": m.log[-5:]}, ensure_ascii=False)))

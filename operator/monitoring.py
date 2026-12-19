@@ -22,7 +22,7 @@ brak baterii/stanu/RC albo FAULT/ESTOP => termin NIE jest due i nie jest
 konsumowany (może zadziałać w tej samej minucie po powrocie telemetrii;
 spóźniony patrol nie startuje sam).
 """
-import json, math, os, sqlite3, threading, time, urllib.request
+import json, math, os, sqlite3, stat, threading, time, urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -46,6 +46,30 @@ RULES = {
 }
 
 
+EVENT_LABELS_PL = {
+    "person_detected": "Wykryto osobę", "vehicle_detected": "Wykryto pojazd",
+    "animal_detected": "Wykryto zwierzę", "obstacle": "Wykryto przeszkodę",
+    "link_lost": "Utrata łączności", "low_battery": "Niska bateria",
+    "critical_battery": "Krytyczny poziom baterii", "fault": "Awaria (FAULT)",
+    "estop": "E-stop", "mission_done": "Patrol zakończony",
+    "mission_started": "Patrol rozpoczęty", "mission_stop": "STOP misji",
+    "system": "Zdarzenie systemowe",
+}
+
+
+def label_pl(kind):
+    return EVENT_LABELS_PL.get(kind, str(kind or "Zdarzenie"))
+
+
+def secure_event_files(path):
+    """Pliki zdarzeń (db+WAL/SHM) tylko dla właściciela: 0600."""
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.chmod(str(path) + suffix, 0o600)
+        except OSError:
+            pass
+
+
 def _connect(path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(str(path), check_same_thread=False, timeout=5)
@@ -55,10 +79,29 @@ def _connect(path):
 
 
 class EventStore:
-    """Trwała historia zdarzeń: SQLite (stdlib), rotacja do max_events."""
+    """Trwała historia zdarzeń: SQLite (stdlib), rotacja + retencja.
 
-    def __init__(self, path, max_events=5000):
+    Q1: pełny payload JSON (dowód/lokalizacja/confidence), trwałe
+    potwierdzenie/wyciszenie operatora (ack/mute — po odświeżeniu i
+    restarcie alert nie wraca), client_id do idempotentnej resynchronizacji
+    bufora offline oraz uprawnienia 0600 na plikach bazy.
+    Retencja: zdarzenia starsze niż retention_days (env
+    UGV_EVENTS_RETENTION_DAYS, domyślnie 90; 0 = bez limitu czasu) są
+    usuwane, ale NIEpotwierdzone alert/critical nigdy nie znikają same.
+    """
+
+    _COLS = ("id", "ts", "kind", "priority", "msg", "notified", "payload",
+             "acked_at", "acked_by", "muted_until", "client_id")
+
+    def __init__(self, path, max_events=5000, retention_days=None):
         self.path, self.max_events = str(path), max_events
+        if retention_days is None:
+            try:
+                retention_days = float(
+                    os.environ.get("UGV_EVENTS_RETENTION_DAYS", 90))
+            except ValueError:
+                retention_days = 90.0
+        self.retention_days = retention_days
         self._lock = threading.RLock()
         self.db = _connect(path)
         with self._lock:
@@ -66,20 +109,135 @@ class EventStore:
                 "CREATE TABLE IF NOT EXISTS events("
                 "id INTEGER PRIMARY KEY, ts REAL, kind TEXT, priority TEXT,"
                 " msg TEXT, notified INTEGER)")
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
+            for name, decl in (("payload", "TEXT"), ("acked_at", "REAL"),
+                               ("acked_by", "TEXT"), ("muted_until", "REAL"),
+                               ("client_id", "TEXT")):
+                if name not in cols:
+                    self.db.execute(
+                        f"ALTER TABLE events ADD COLUMN {name} {decl}")
+            self.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS events_client_id"
+                " ON events(client_id) WHERE client_id IS NOT NULL")
             self.db.commit()
+            self._prune_locked(time.time())
+        secure_event_files(self.path)
 
-    def add(self, kind, msg, priority="info", ts=None, notified=False):
+    def _prune_locked(self, now):
+        deletable = ("NOT (priority IN ('alert','critical')"
+                     " AND acked_at IS NULL)")
+        if self.retention_days and self.retention_days > 0:
+            self.db.execute(
+                f"DELETE FROM events WHERE ts<? AND {deletable}",
+                (now - self.retention_days * 86400,))
+        # Twardy limit liczby wpisów (jak dotąd); retencja czasowa wyżej
+        # chroni niepotwierdzone alert/critical przed zniknięciem z wiekiem.
+        self.db.execute(
+            "DELETE FROM events WHERE id NOT IN"
+            " (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+            (self.max_events,))
+        self.db.commit()
+
+    def prune(self, now=None):
+        with self._lock:
+            self._prune_locked(time.time() if now is None else now)
+        secure_event_files(self.path)
+
+    @classmethod
+    def _row(cls, r):
+        d = dict(zip(cls._COLS, r))
+        try:
+            d["payload"] = json.loads(d["payload"]) if d["payload"] else {}
+        except (ValueError, TypeError):
+            d["payload"] = {}
+        if not isinstance(d["payload"], dict):
+            d["payload"] = {}
+        d["t"] = datetime.fromtimestamp(d["ts"]).strftime("%Y-%m-%d %H:%M:%S")
+        d["notified"] = bool(d["notified"])
+        d["label_pl"] = label_pl(d["kind"])
+        d["acked"] = d["acked_at"] is not None
+        return d
+
+    def get(self, event_id):
+        with self._lock:
+            r = self.db.execute(
+                f"SELECT {','.join(self._COLS)} FROM events WHERE id=?",
+                (event_id,)).fetchone()
+        return self._row(r) if r else None
+
+    def get_by_client_id(self, client_id):
+        if not client_id:
+            return None
+        with self._lock:
+            r = self.db.execute(
+                f"SELECT {','.join(self._COLS)} FROM events"
+                " WHERE client_id=?", (str(client_id),)).fetchone()
+        return self._row(r) if r else None
+
+    def add(self, kind, msg, priority="info", ts=None, notified=False,
+            payload=None, client_id=None):
+        eid, _created = self.add_with_status(
+            kind, msg, priority, ts=ts, notified=notified,
+            payload=payload, client_id=client_id)
+        return eid
+
+    def add_with_status(self, kind, msg, priority="info", ts=None,
+                        notified=False, payload=None, client_id=None):
+        """(id, created); ten sam client_id = istniejący wpis, bez duplikatu
+        (resync bufora offline po utracie sieci)."""
         ts = time.time() if ts is None else ts
         with self._lock:
+            if client_id:
+                existing = self.get_by_client_id(client_id)
+                if existing:
+                    return existing["id"], False
             cur = self.db.execute(
-                "INSERT INTO events(ts,kind,priority,msg,notified)"
-                " VALUES(?,?,?,?,?)", (ts, kind, priority, msg, int(notified)))
-            self.db.execute(
-                "DELETE FROM events WHERE id NOT IN"
-                " (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
-                (self.max_events,))
+                "INSERT INTO events(ts,kind,priority,msg,notified,payload,"
+                "client_id) VALUES(?,?,?,?,?,?,?)",
+                (ts, kind, priority, msg, int(notified),
+                 json.dumps(payload, ensure_ascii=False)[:20000]
+                 if payload else None,
+                 str(client_id)[:128] if client_id else None))
             self.db.commit()
-            return cur.lastrowid
+            self._prune_locked(ts)
+            eid = cur.lastrowid
+        secure_event_files(self.path)
+        return eid, True
+
+    def ack(self, event_id, action="ack", minutes=15, by="operator",
+            now=None):
+        """Trwałe potwierdzenie (ack) albo wyciszenie (mute na N minut).
+        Idempotentne; zwraca zaktualizowany wpis albo None."""
+        now = time.time() if now is None else now
+        with self._lock:
+            if action == "mute":
+                mins = max(1, min(24 * 60, int(minutes or 15)))
+                self.db.execute(
+                    "UPDATE events SET muted_until=? WHERE id=?",
+                    (now + mins * 60, event_id))
+            elif action == "ack":
+                self.db.execute(
+                    "UPDATE events SET acked_at=COALESCE(acked_at,?),"
+                    " acked_by=COALESCE(acked_by,?) WHERE id=?",
+                    (now, str(by)[:64], event_id))
+            else:
+                raise ValueError(f"nieznana akcja potwierdzenia: {action!r}")
+            self.db.commit()
+        secure_event_files(self.path)
+        return self.get(event_id)
+
+    def active_alerts(self, now=None, limit=20):
+        """Niepotwierdzone i niewyciszone alert/critical (baner globalny)."""
+        now = time.time() if now is None else now
+        with self._lock:
+            rows = self.db.execute(
+                f"SELECT {','.join(self._COLS)} FROM events"
+                " WHERE priority IN ('alert','critical')"
+                " AND acked_at IS NULL"
+                " AND (muted_until IS NULL OR muted_until<=?)"
+                " ORDER BY CASE priority WHEN 'critical' THEN 0 ELSE 1 END,"
+                " id DESC LIMIT ?", (now, int(limit))).fetchall()
+        return [self._row(r) for r in rows]
 
     def set_notified(self, event_id, notified=True):
         with self._lock:
@@ -88,30 +246,26 @@ class EventStore:
             self.db.commit()
 
     def list(self, limit=100, kind=None, min_priority=None):
-        q, args = "SELECT id,ts,kind,priority,msg,notified FROM events", []
-        where = []
+        q = f"SELECT {','.join(self._COLS)} FROM events"
+        args, where = [], []
         if kind:
             where.append("kind=?"); args.append(kind)
         if where:
             q += " WHERE " + " AND ".join(where)
         q += " ORDER BY id DESC LIMIT ?"; args.append(int(limit))
         with self._lock:
-            rows = [dict(zip(("id", "ts", "kind", "priority", "msg",
-                              "notified"), r))
-                    for r in self.db.execute(q, args)]
+            rows = [self._row(r) for r in self.db.execute(q, args)]
         if min_priority:
             rows = [r for r in rows
                     if PRIORITIES[r["priority"]] >= PRIORITIES[min_priority]]
-        for r in rows:
-            r["t"] = datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M:%S")
-            r["notified"] = bool(r["notified"])
         return rows
 
     def export_jsonl(self, path):
         rows = self.list(limit=self.max_events)[::-1]
         Path(path).write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+            chr(10).join(json.dumps(r, ensure_ascii=False) for r in rows) + chr(10),
             encoding="utf-8")
+        secure_event_files(path)
         return len(rows)
 
 
@@ -324,12 +478,21 @@ class Monitor:
         self.queue = queue
         self._last_notify = queue.get_cooldowns() if queue else {}
 
-    def emit(self, kind, msg, ts=None):
+    def emit(self, kind, msg, ts=None, payload=None, client_id=None):
         ts = time.time() if ts is None else ts
         priority, cooldown, notify = self.rules.get(kind, ("info", 0, False))
         with self._lock:
+            if client_id:
+                existing = self.store.get_by_client_id(client_id)
+                if existing:  # resync offline: bez duplikatu i bez re-notify
+                    return {"id": existing["id"], "kind": existing["kind"],
+                            "priority": existing["priority"],
+                            "notified": existing["notified"],
+                            "suppressed": False, "queued": False,
+                            "delivery": {}, "duplicate": True}
             due = notify and ts - self._last_notify.get(kind, -1e18) >= cooldown
-            eid = self.store.add(kind, msg, priority, ts=ts, notified=False)
+            eid = self.store.add(kind, msg, priority, ts=ts, notified=False,
+                                 payload=payload, client_id=client_id)
             out = {"id": eid, "kind": kind, "priority": priority,
                    "notified": False, "suppressed": bool(notify and not due),
                    "queued": False, "delivery": {}}
@@ -473,9 +636,9 @@ def validate_schedule(s):
 class Scheduler:
     """Harmonogramy patroli cron-like; bez samowznowienia po fault.
 
-    Bramka telemetrii: due tylko gdy status ma available != False,
-    liczbową baterię >= min_battery, stan inny niż FAULT/ESTOP oraz
-    rc_ok=True. Brak telemetrii (np. {'available': False}) => [].
+    Bramka telemetrii: due tylko przy available is True, state=ARMED,
+    armed i AUTO (auto=True albo mode=AUTO), rc_ok=True, bez zatrzasku
+    STOP i baterii >= min_battery. DISARMED/brak danych => [].
     Zablokowany termin nie jest konsumowany. Wykonane terminy są trwałe
     przy state_path (plik SQLite; może być ten sam co events.db) albo
     env UGV_SCHEDULER_DB; zapis następuje przed zwróceniem due
@@ -504,18 +667,21 @@ class Scheduler:
     def _telemetry_ok(self, status):
         if not isinstance(status, dict) or not status:
             return False
-        if status.get("available") is False:
+        if status.get("available") is not True:
+            return False
+        if status.get("stop_latch"):
+            return False  # harmonogram nie odblokowuje zatrzasku STOP
+        if status.get("armed") is not True or status.get("rc_ok") is not True:
+            return False
+        if status.get("auto") is not True and \
+                str(status.get("mode", "")).upper() != "AUTO":
             return False
         batt = status.get("battery_pct")
         if not isinstance(batt, (int, float)) or isinstance(batt, bool) \
                 or not math.isfinite(batt) or batt < self.min_battery:
             return False  # brak telemetrii baterii = nie startujemy
-        state = status.get("state")
-        if not isinstance(state, str) or not state \
-                or state in ("FAULT", "ESTOP"):
-            return False  # po fault start tylko decyzją operatora
-        if status.get("rc_ok") is not True:
-            return False  # brak potwierdzenia RC = nie startujemy
+        if status.get("state") != "ARMED":
+            return False  # DISARMED/FAULT/ESTOP: start tylko operator
         return True
 
     def _mark_fired(self, key, now):

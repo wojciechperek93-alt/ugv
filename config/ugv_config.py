@@ -63,3 +63,23 @@ def get(cfg, dotted, default=None):
             return default
         node = node[part]
     return node
+
+
+def validate(cfg):
+    """Walidacja konfiguracji; zwraca listę błędów PL (pusta = OK)."""
+    errs=[]
+    def num(path, lo, hi):
+        v=get(cfg,path)
+        if not isinstance(v,(int,float)) or isinstance(v,bool) or not (lo<=v<=hi):
+            errs.append(f"{path}: oczekiwano liczby {lo}..{hi}, jest {v!r}")
+    num('vehicle.max_speed_ms',0.1,10); num('vehicle.patrol_limit',0.05,1)
+    num('vehicle.wheel_radius_m',0.01,0.5); num('vehicle.track_width_m',0.1,2)
+    num('esp32.baud',9600,921600); num('esp32.sbc_failsafe_ms',100,5000)
+    num('esp32.rc_failsafe_ms',100,5000); num('operator.port',1,65535)
+    num('monitoring.min_battery_pct',0,100)
+    if get(cfg,'vehicle.battery_profile') not in ('10S','12S'):
+        errs.append("vehicle.battery_profile: dozwolone 10S albo 12S")
+    host=get(cfg,'operator.host')
+    if not isinstance(host,str) or not host:
+        errs.append("operator.host: wymagany adres (domyślnie 127.0.0.1)")
+    return errs

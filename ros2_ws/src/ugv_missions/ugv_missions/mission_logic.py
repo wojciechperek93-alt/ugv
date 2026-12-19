@@ -238,3 +238,49 @@ class Mission:
         if self.state is State.RUNNING and self.goal_active:
             return self.fault("timeout celu Nav2")
         return self.state
+
+
+def goal_response_action(seq, current_seq, mission_running, accepted):
+    """Decyzja po odpowiedzi Nav2 na send_goal (late acceptance).
+
+    Zwraca "accept" (bieżący cel, misja running), "cancel" (cel
+    zaakceptowany, ale generacja nieaktualna albo misja już nie running
+    — pauza/STOP przed handle: MUSI zostać anulowany) albo "ignore"
+    (niezaakceptowany/brak handle: nic do anulowania).
+    """
+    if not accepted:
+        return "ignore"
+    if seq != current_seq or not mission_running:
+        return "cancel"
+    return "accept"
+
+
+class LinkWatchdog:
+    """Watchdog świeżości /ugv/status: brak świeżego statusu = lost.
+
+    check(now) zwraca "lost"/"ok" tylko przy zmianie stanu, inaczej None.
+    Start: łączność nieznana — pierwszy świeży status daje "ok", brak
+    statusu dłużej niż timeout od startu daje "lost".
+    """
+
+    def __init__(self, timeout_s=2.0, start_t=0.0):
+        self.timeout_s = timeout_s
+        self.last_fresh_t = None
+        self.start_t = start_t
+        self.state = None  # None=nieznana, True=ok, False=lost
+
+    def feed(self, now, valid=True):
+        if valid:
+            self.last_fresh_t = now
+
+    def check(self, now):
+        ref = self.last_fresh_t if self.last_fresh_t is not None \
+            else self.start_t
+        ok = self.last_fresh_t is not None and \
+            now - self.last_fresh_t <= self.timeout_s
+        if self.last_fresh_t is None and now - ref <= self.timeout_s:
+            return None  # okres łaski na starcie
+        if ok == self.state:
+            return None
+        self.state = ok
+        return "ok" if ok else "lost"

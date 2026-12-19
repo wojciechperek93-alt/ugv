@@ -116,8 +116,9 @@ def test_e2e():
         s = [monitoring.validate_schedule(
             {"name": "nocny", "time": "22:00", "days": [5]})]
         now = datetime(2026, 12, 19, 22, 0)
-        assert sched.due(s, now, {"available": True, "state": "ARMED",
-                                  "battery_pct": 80, "rc_ok": True})
+        assert sched.due(s, now, {"available": True, "state": "ARMED", "armed": True,
+                                  "auto": True, "battery_pct": 80,
+                                  "rc_ok": True})
         assert not sched.due(s, now, {"available": False})
     print("test_e2e OK")
 

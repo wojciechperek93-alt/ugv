@@ -37,6 +37,8 @@ from mock_esp32 import MockEsp32  # noqa: E402
 from monitoring import (EventStore, Monitor, Notifier, Scheduler,  # noqa: E402
                         validate_schedule)
 from ros_adapter import validate_waypoints  # noqa: E402
+import diagnostics as diag_mod  # noqa: E402
+import ptz as ptz_mod  # noqa: E402
 
 DEADMAN_S = 0.4
 DATA = Path(__file__).parent / "data.json"
@@ -105,6 +107,7 @@ class DemoVehicle:
                         "waypoints": [[8, 0, 0], [8, 8, 0], [0, 8, 0], [0, 0, 0]],
                         "idx": 0}
         self.events = []
+        self.trajectory = [[0.0, 0.0]]
         self.lock = threading.Lock()
         self.event("system", "Tryb demo uruchomiony (mock ESP32)")
 
@@ -140,6 +143,10 @@ class DemoVehicle:
             self.mock.feed(frame, now)
             v, om = self.mock.step(now, dt)
             self.speed = v
+            pt = [round(self.mock.x, 2), round(self.mock.y, 2)]
+            if math.hypot(pt[0] - self.trajectory[-1][0],
+                          pt[1] - self.trajectory[-1][1]) >= 0.1:
+                self.trajectory = (self.trajectory + [pt])[-500:]
             self.battery = max(0.0, self.battery - abs(v) * dt * 0.002)
 
     def status(self):
@@ -151,6 +158,7 @@ class DemoVehicle:
             return {
                 "available": True, "demo": True, "rc_ok": self.rc_ok,
                 "armed": self.mock.armed, "mode": self.mode,
+                "auto": self.mode == "AUTO",
                 "state": "ESTOP" if self.stop_latch else
                          ("FAULT" if self.mock.fault else "ARMED"),
                 "stop_reason": reason, "stop_latch": self.stop_latch,
@@ -160,7 +168,48 @@ class DemoVehicle:
                 "x": round(self.mock.x, 2), "y": round(self.mock.y, 2),
                 "yaw": round(self.mock.yaw, 3),
                 "mission": dict(self.mission), "events": self.events[-30:],
+                "trajectory": list(self.trajectory),
+                "map": demo_map(),
+                "diagnostics": {
+                    "lidar": {"state": "unknown"},
+                    "imu": {"state": "unknown"},
+                    "gnss": {"state": "unknown"},
+                    "boards": {"state": "ok", "value": "mock ESP32 (demo)"},
+                    "router": {"state": "unknown"},
+                    "bms": {"value": "demo", "current_a": round(abs(self.speed) * 2.1, 2)},
+                    "temperatures": {"values": {"ESP32 (demo)": 41, "płyty (demo)": 38}},
+                },
+                "freshness": {"status_age_s": 0.0, "odom_age_s": 0.0,
+                              "battery_age_s": 0.0, "mission_age_s": 0.0,
+                              "map_age_s": 0.0},
             }
+
+
+def demo_map():
+    """Syntetyczna mapa occupancy DEMO (oznaczona source=demo): hala
+    20x16 m, ściany na obwodzie i przeszkody; nigdy nie udaje /map."""
+    w, h, res = 40, 32, 0.5
+    data = [0] * (w * h)
+    for r in range(h):
+        for c in range(w):
+            if r in (0, h - 1) or c in (0, w - 1):
+                data[r * w + c] = 100
+            elif (10 <= c <= 13 and 8 <= r <= 11) or \
+                    (26 <= c <= 29 and 20 <= r <= 23):
+                data[r * w + c] = 100
+            elif c >= 34 and r >= 26:
+                data[r * w + c] = -1  # nieznane
+    return {"width": w, "height": h, "resolution": res,
+            "origin": [-2.0, -2.0], "frame_id": "map (demo)",
+            "data": data, "source": "demo", "age_s": 0.0}
+
+
+SETTINGS_DEFAULTS = {
+    "camera1": "", "camera2": "", "name": "UGV patrolowy",
+    "camera1_model": "", "camera2_model": "",
+    "ptz1_type": "", "ptz1_url": "", "ptz1_profile": "",
+    "ptz2_type": "", "ptz2_url": "", "ptz2_profile": "",
+}
 
 
 class App:
@@ -181,9 +230,17 @@ class App:
         self.monitor = monitor or Monitor(
             EventStore(events_path or Path(__file__).parent / "events.db"),
             Notifier())
-        self.scheduler = Scheduler(state_path=Path(__file__).parent / "events.db")
+        self.scheduler = Scheduler(
+            state_path=events_path or Path(__file__).parent / "events.db")
         self.ros_events = None
         if real:
+            # Restart panelu REAL: zatrzask STOP od startu, bez
+            # samowznowienia misji; ruch dopiero po jawnym resecie
+            # (potwierdzony neutralny stan) i aktywnym RC.
+            try:
+                self.adapter.stop_latch = True
+            except Exception:
+                pass
             try:
                 from ros_events import RosEventAdapter
                 self.ros_events = RosEventAdapter(
@@ -196,11 +253,16 @@ class App:
                 pass
         self.monitor.emit("system", "Panel operatora uruchomiony")
         self.data_path = Path(data_path) if data_path else DATA
-        self.store = {"schedules": [], "settings":
-                      {"camera1": "", "camera2": "", "name": "UGV patrolowy"}}
+        self.store = {"schedules": [], "settings": dict(SETTINGS_DEFAULTS)}
         if self.data_path.exists():
-            try: self.store.update(json.loads(self.data_path.read_text()))
+            try:
+                loaded = json.loads(self.data_path.read_text())
+                self.store["schedules"] = loaded.get("schedules", [])
+                self.store["settings"].update(loaded.get("settings", {}))
             except Exception: pass
+        self._last_map = None
+        self._camera_probe = {}
+        self._camera_probe_t = 0.0
         self._stop_bg = threading.Event()
         self._bg_thread = None
         self._monitor_sig = None
@@ -210,14 +272,26 @@ class App:
         self.data_path.write_text(
             json.dumps(self.store, ensure_ascii=False, indent=1))
 
-    def authorized(self, headers):
-        if not self.token:
-            return True  # bind poza loopback bez tokenu blokuje resolve_bind
+    def role(self, headers):
+        """Rola: 'operator' (sterowanie), 'viewer' (tylko podgląd GET)
+        albo None. Tokeny wyłącznie z env: UGV_OPERATOR_TOKEN,
+        UGV_VIEWER_TOKEN. Bez tokenów (loopback/demo) rola operator."""
+        viewer = os.environ.get("UGV_VIEWER_TOKEN", "")
+        if not self.token and not viewer:
+            return "operator"
         given = headers.get(TOKEN_HEADER) or ""
         if not given:
             auth = headers.get("Authorization") or ""
             given = auth[7:] if auth.lower().startswith("bearer ") else ""
-        return bool(given) and hmac.compare_digest(given, self.token)
+        if self.token and given and hmac.compare_digest(given, self.token):
+            return "operator"
+        if viewer and given and hmac.compare_digest(given, viewer):
+            return "viewer"
+        return None
+
+    def authorized(self, headers, write=False):
+        r = self.role(headers)
+        return r == "operator" if write else r is not None
 
     def status(self):
         if self.real:
@@ -227,8 +301,73 @@ class App:
                           {"state": "unavailable", "waypoints": [], "idx": 0})
             st.setdefault("events", [])
             st.setdefault("stop_latch", False)
-            return st
-        return self.vehicle.status()
+        else:
+            st = self.vehicle.status()
+        # Q1: jednoznaczne źródło — DEMO / REAL / NIEZNANY (brak danych
+        # w real nigdy nie wygląda jak sprawny pojazd).
+        st["source_label"] = ("DEMO" if st.get("demo") else
+                              "REAL" if st.get("available") else "NIEZNANY")
+        grid = st.get("map")
+        st["map_available"] = bool(grid)
+        st["map_age_s"] = grid.get("age_s") if grid else None
+        st["map_source"] = grid.get("source") if grid else None
+        self._last_map = grid
+        st.pop("map", None)  # siatka osobno: GET /api/map (nie co 1 s w statusie)
+        st.setdefault("trajectory", [])
+        st.setdefault("diagnostics", {})
+        st.setdefault("freshness", {})
+        try:
+            st["active_alerts"] = len(self.monitor.store.active_alerts())
+        except Exception:
+            st["active_alerts"] = None
+        return st
+
+    def map_data(self):
+        st = self.status()
+        return {"map": self._last_map, "trajectory": st["trajectory"],
+                "x": st.get("x"), "y": st.get("y"), "yaw": st.get("yaw"),
+                "waypoints": (st.get("mission") or {}).get("waypoints", []),
+                "source_label": st["source_label"]}
+
+    def cameras_status(self, force=False):
+        """Dostępność kamer: realny probe URL (cache 10 s)."""
+        now = time.monotonic()
+        if not force and self._camera_probe and \
+                now - self._camera_probe_t < 10:
+            return self._camera_probe
+        out = {}
+        for i in (1, 2):
+            url = self.store["settings"].get(f"camera{i}") or ""
+            probe = ptz_mod.probe_url(url) if url else {
+                "available": False, "configured": False,
+                "error": "brak adresu"}
+            out[f"camera{i}"] = {
+                **probe, "url_configured": bool(url),
+                "model": self.store["settings"].get(f"camera{i}_model", ""),
+                "age_s": 0.0}
+        self._camera_probe, self._camera_probe_t = out, now
+        return out
+
+    def diagnostics(self):
+        return diag_mod.build_diagnostics(
+            self.status(), self.store["settings"],
+            cameras=self.cameras_status(),
+            disk_path=self.monitor.store.path)
+
+    def ack_alert(self, event_id, action="ack", minutes=15):
+        try:
+            eid = int(event_id)
+        except (TypeError, ValueError):
+            raise ApiError(400, "ack: id zdarzenia musi być liczbą") from None
+        try:
+            row = self.monitor.store.ack(eid, action=action,
+                                         minutes=minutes)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        if row is None:
+            raise ApiError(404, f"zdarzenie {eid} nie istnieje")
+        return {"ok": True, "event": row,
+                "active_alerts": self.monitor.store.active_alerts()}
 
     # -- komendy ---------------------------------------------------------
     def stop(self):
@@ -453,8 +592,8 @@ def make_handler(app):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers(); self.wfile.write(body)
 
-        def _authorized_or_403(self):
-            if app.authorized(self.headers):
+        def _authorized_or_403(self, write=False):
+            if app.authorized(self.headers, write=write):
                 return True
             self.send_json(
                 {"ok": False,
@@ -490,6 +629,41 @@ def make_handler(app):
                     min_priority=q.get("min_priority", [None])[0])})
             elif path == "/api/notifications":
                 self.send_json(app.monitor.notifier.status())
+            elif path == "/api/map":
+                self.send_json(app.map_data())
+            elif path == "/api/alerts":
+                self.send_json({"alerts": app.monitor.store.active_alerts()})
+            elif path == "/api/diagnostics":
+                self.send_json(app.diagnostics())
+            elif path == "/api/cameras":
+                self.send_json({"cameras": app.cameras_status()})
+            elif path.startswith("/api/evidence/"):
+                # Prywatny dowód alarmu: tylko nazwa pliku (bez ścieżek),
+                # katalog z UGV_EVIDENCE_DIR, autoryzacja jak całe /api/*.
+                name = path[len("/api/evidence/"):]
+                ev_dir = Path(os.environ.get(
+                    "UGV_EVIDENCE_DIR",
+                    Path.home() / ".local" / "share" / "ugv" / "evidence"))
+                if not name or "/" in name or "\\" in name \
+                        or name in (".", ".."):
+                    return self.send_json(
+                        {"ok": False, "error": "zła nazwa dowodu"}, 400)
+                fpath = (ev_dir / name).resolve()
+                if ev_dir.resolve() not in fpath.parents \
+                        or not fpath.is_file():
+                    return self.send_json(
+                        {"ok": False, "error": "dowód niedostępny"}, 404)
+                body = fpath.read_bytes()
+                ctype = {".jpg": "image/jpeg", ".png": "image/png"}.get(
+                    fpath.suffix.lower(), "application/octet-stream")
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "private, no-store")
+                self.end_headers(); self.wfile.write(body)
+            elif path == "/api/ptz/status":
+                self.send_json({"ptz": ptz_mod.ptz_status(
+                    app.store["settings"])})
             else:
                 self.send_json({"ok": False, "error": "not found"}, 404)
 
@@ -497,7 +671,7 @@ def make_handler(app):
             path = urlparse(self.path).path
             if not path.startswith("/api/"):
                 return self.send_json({"ok": False, "error": "not found"}, 404)
-            if not self._authorized_or_403():
+            if not self._authorized_or_403(write=True):
                 return
             try:
                 length = int(self.headers.get("Content-Length", 0))
@@ -528,14 +702,61 @@ def make_handler(app):
                     app.store["schedules"] = schedules
                     app.save()
                     return self.send_json({"ok": True, "schedules": schedules})
-                if path == "/api/events":  # zdarzenie z percepcji/ROS (M3/M5)
-                    kind = str(data.get("kind", "system"))
-                    r = app.monitor.emit(kind, str(data.get("msg", kind)))
+                if path == "/api/events":
+                    # Zdarzenie percepcji/ROS albo resync bufora offline:
+                    # pełny payload normalizowany jak /ugv/events,
+                    # client_id = idempotencja (bez duplikatu po resync).
+                    from ros_events import normalize_ros_event
+                    n = normalize_ros_event(data)
+                    if n is not None:
+                        r = app.monitor.emit(
+                            n["kind"], n["msg"], payload=n,
+                            client_id=data.get("client_id") or n["client_id"])
+                    else:
+                        kind = str(data.get("kind", "system"))
+                        payload = data.get("payload") \
+                            if isinstance(data.get("payload"), dict) else {}
+                        r = app.monitor.emit(
+                            kind, str(data.get("msg", kind)),
+                            payload=payload or None,
+                            client_id=data.get("client_id"))
                     return self.send_json({"ok": True, **r})
+                if path == "/api/alerts/ack":
+                    return self.send_json(app.ack_alert(
+                        data.get("id"), data.get("action", "ack"),
+                        data.get("minutes", 15)))
+                if path == "/api/ptz":
+                    try:
+                        r = ptz_mod.ptz_command(
+                            app.store["settings"],
+                            int(data.get("camera", 1)),
+                            str(data.get("action", "")))
+                    except ValueError as exc:
+                        return self.send_json({"ok": False,
+                                               "error": str(exc)}, 400)
+                    except RuntimeError as exc:
+                        return self.send_json({"ok": False,
+                                               "error": str(exc)}, 502)
+                    return self.send_json(r)
                 if path == "/api/settings":
                     allowed = {k: str(v)[:500] for k, v in data.items()
-                               if k in ("name", "camera1", "camera2")}
+                               if k in SETTINGS_DEFAULTS}
+                    try:
+                        for key in ("camera1", "camera2", "ptz1_url",
+                                    "ptz2_url"):
+                            if key in allowed:
+                                allowed[key] = ptz_mod.validate_url(
+                                    allowed[key], key)
+                        for key in ("ptz1_type", "ptz2_type"):
+                            if key in allowed and allowed[key].lower() \
+                                    not in ("", "http", "onvif"):
+                                raise ValueError(
+                                    f"{key}: dozwolone http/onvif/puste")
+                    except ValueError as exc:
+                        return self.send_json({"ok": False,
+                                               "error": str(exc)}, 400)
                     app.store["settings"].update(allowed); app.save()
+                    app._camera_probe = {}
                     return self.send_json({"ok": True,
                                            "settings": app.store["settings"]})
                 if path == "/api/demo/rc":  # tylko demo: symulacja utraty RC

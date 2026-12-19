@@ -1,0 +1,27 @@
+# Panel operatorski REAL (autostart). Jedna procedura ścieżek:
+# repo w /home/ugv/ugv, workspace ROS 2 w /home/ugv/ugv/ros2_ws
+# (budowa: ./install.sh --ros2). Sekrety/bind wyłącznie w
+# /etc/ugv/panel.env (chmod 600): UGV_OPERATOR_TOKEN, UGV_VIEWER_TOKEN,
+# UGV_OPERATOR_HOST, UGV_OPERATOR_PORT, UGV_EVIDENCE_DIR.
+# Start panelu nie wznawia misji: STOP zatrzask, ruch po resecie+RC.
+[Unit]
+Description=UGV panel operatorski (real)
+After=network-online.target ugv.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ugv
+WorkingDirectory=/home/ugv/ugv
+Environment=ROS_DISTRO=humble
+Environment=ROS_DOMAIN_ID=0
+EnvironmentFile=-/etc/ugv/panel.env
+ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv/ros2_ws/install/setup.bash && exec python3 operator/server.py --real'
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ugv-panel
+
+[Install]
+WantedBy=multi-user.target

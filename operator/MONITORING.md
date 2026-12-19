@@ -27,3 +27,20 @@ i wysyłka nie jest udawana. Tokenów nie wpisuj do repo ani ustawień panelu.
 mission, enabled}` — walidowane serwerowo. Start tylko przy aktywnym RC,
 baterii ≥30% i braku FAULT/ESTOP; po awarii brak samowznowienia —
 ponowny start wymaga decyzji operatora. Każdy termin odpala raz.
+
+## Q1: alerty, payload, retencja, offline
+- `GET /api/alerts` — niepotwierdzone alert/critical (globalny baner
+  w UI z każdej zakładki; klasa PL, czas, pewność/niepewność,
+  lokalizacja i klatka albo „niedostępne", opcjonalny dźwięk).
+- `POST /api/alerts/ack {"id", "action": "ack"|"mute", "minutes"}` —
+  trwałe potwierdzenie/wyciszenie w SQLite; po odświeżeniu/restarcie
+  alert nie wraca. UI kolejkuje ack offline (localStorage) i wysyła
+  po powrocie sieci; komendy ruchu/STOP nigdy nie są kolejkowane.
+- Pełny payload zdarzenia (`RosEventAdapter` / `POST /api/events`):
+  confidence, uncertainty, location {x,y,frame_id,zone|lat,lon},
+  evidence.image_url (tylko http(s)/ścieżka panelu), source, camera;
+  sekrety z payloadu są odrzucane. `client_id`/`event_id` = idempotentna
+  resynchronizacja bez duplikatów i bez ponownego powiadomienia.
+- Retencja: `UGV_EVENTS_RETENTION_DAYS` (domyślnie 90, 0 = bez limitu
+  czasu) + rotacja liczby wpisów; niepotwierdzone alert/critical nie
+  znikają z wiekiem. Pliki bazy (db/WAL/SHM) mają uprawnienia 0600.
