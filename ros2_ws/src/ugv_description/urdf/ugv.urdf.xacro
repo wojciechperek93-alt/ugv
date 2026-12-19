@@ -1,0 +1,51 @@
+<?xml version="1.0"?>
+<!-- UGV 4WD skid steer. Wymiary TBD: zmierzyć na pojeździe (kalibracja_kol.yaml). -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="ugv">
+  <xacro:arg name="wheel_radius" default="0.0825"/>
+  <xacro:arg name="track_width" default="0.55"/>
+  <xacro:arg name="wheelbase" default="0.45"/>
+  <xacro:property name="wr" value="$(arg wheel_radius)"/>
+  <xacro:property name="tw" value="$(arg track_width)"/>
+  <xacro:property name="wb" value="$(arg wheelbase)"/>
+  <link name="base_footprint"/>
+  <joint name="base_joint" type="fixed">
+    <parent link="base_footprint"/><child link="base_link"/>
+    <origin xyz="0 0 ${wr}" rpy="0 0 0"/>
+  </joint>
+  <link name="base_link">
+    <visual><geometry><box size="0.65 0.50 0.25"/></geometry></visual>
+    <collision><geometry><box size="0.65 0.50 0.25"/></geometry></collision>
+    <inertial><mass value="25.0"/>
+      <inertia ixx="1.0" ixy="0" ixz="0" iyy="1.0" iyz="0" izz="1.5"/></inertial>
+  </link>
+  <xacro:macro name="wheel" params="name x y">
+    <link name="${name}">
+      <visual><geometry><cylinder radius="${wr}" length="0.06"/></geometry>
+        <origin xyz="0 0 0" rpy="1.5708 0 0"/></visual>
+      <collision><geometry><cylinder radius="${wr}" length="0.06"/></geometry>
+        <origin xyz="0 0 0" rpy="1.5708 0 0"/></collision>
+    </link>
+    <joint name="${name}_joint" type="continuous">
+      <parent link="base_link"/><child link="${name}"/>
+      <origin xyz="${x} ${y} ${-wr}" rpy="0 0 0"/><axis xyz="0 1 0"/>
+    </joint>
+  </xacro:macro>
+  <xacro:wheel name="wheel_fl" x="${wb/2}" y="${tw/2}"/>
+  <xacro:wheel name="wheel_fr" x="${wb/2}" y="${-tw/2}"/>
+  <xacro:wheel name="wheel_rl" x="${-wb/2}" y="${tw/2}"/>
+  <xacro:wheel name="wheel_rr" x="${-wb/2}" y="${-tw/2}"/>
+  <!-- Czujniki: pozycje TBD do pomiaru po montażu -->
+  <xacro:macro name="sensor" params="name x y z">
+    <link name="${name}"/>
+    <joint name="${name}_joint" type="fixed">
+      <parent link="base_link"/><child link="${name}"/>
+      <origin xyz="${x} ${y} ${z}" rpy="0 0 0"/>
+    </joint>
+  </xacro:macro>
+  <xacro:sensor name="lidar_link" x="0.30" y="0" z="0.35"/>
+  <xacro:sensor name="imu_link" x="0" y="0" z="0.10"/>
+  <xacro:sensor name="gps_link" x="-0.25" y="0" z="0.35"/>
+  <xacro:sensor name="camera_link" x="0.32" y="0" z="0.30"/>
+  <xacro:sensor name="radar_link" x="0.33" y="0" z="0.15"/>
+  <xacro:sensor name="thermal_link" x="0.32" y="0.10" z="0.30"/>
+</robot>

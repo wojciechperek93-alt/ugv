@@ -1,0 +1,2 @@
+# Symlink /dev/ugv_esp32 dla ESP32 (VID/PID do potwierdzenia: lsusb, TBD)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", SYMLINK+="ugv_esp32", TAG+="systemd"
