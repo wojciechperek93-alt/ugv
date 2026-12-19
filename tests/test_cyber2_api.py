@@ -421,7 +421,20 @@ def test_ui_xss_and_session(tmp):
     assert 'sessionStorage.setItem("ugv_session",data.session_id)' in html
     assert 'sessionStorage.removeItem("ugv_token")' in html
     assert "onerror=" not in html
-    assert "/api/demo/camera/${i}.mjpeg" in html  # kamery DEMO zachowane
+    # kamery DEMO: autoryzowane klatki PNG przez fetch z nagłówkami
+    # sesji/tokena i blob URL; brak tokenów w URL, brak starego MJPEG
+    assert "/api/demo/camera/${i}.png" in html
+    assert "/api/demo/camera/${i}.mjpeg" not in html
+    demo_frame = html.split("async function loadDemoFrame(img){")[1] \
+        .split("\nfunction startDemoCams")[0]
+    assert 'headers["X-UGV-Session"]=session' in demo_frame
+    assert 'headers["X-UGV-Token"]=token' in demo_frame
+    assert "{headers,redirect:\"error\",cache:\"no-store\"}" in demo_frame
+    assert "URL.createObjectURL(await r.blob())" in demo_frame
+    assert "img.src=blob" in demo_frame
+    for leak in ("?token=", "&token=", "?session=", "&session=",
+                 "ugv_token=", "ugv_session="):
+        assert leak not in demo_frame, leak
     # telemetria/mapa/misja: brak surowych interpolacji dynamicznych pól
     for raw in ("${ST.battery_pct??", "${ST.speed_ms??", "${ST.x??",
                 "${ST.y??", "${g.width}", "${g.resolution}",
