@@ -88,9 +88,41 @@ for SCENARIO in turn90 static_obstacle sudden_obstacle patrol; do
   python3 tests/nav2_e2e/generate_maps.py "$SCENARIO_MAPS" "$SCENARIO" \
     || OVERALL=1
   run_launch "$SCENARIO" "$SCENARIO_ARTIFACTS/launch.log" "$SCENARIO_MAPS"
-  timeout 300 python3 tests/nav2_e2e/run_extended.py "$SCENARIO" \
-    --artifacts "$SCENARIO_ARTIFACTS"
-  CODE=$?
+  # Awaria wezla syntetycznego = od razu blad setup, bez czekania
+  # na timeout scenariusza: PTY mocka ESP32 musi powstac w 30 s.
+  PTY_LINK="/tmp/nav2_e2e_esp32_${SCENARIO}"
+  SETUP_OK=0
+  for _ in $(seq 1 300); do
+    if [ -e "$PTY_LINK" ]; then SETUP_OK=1; break; fi
+    if grep -qE "ParameterUninitializedException|InvalidParameterTypeException|Traceback" \
+        "$SCENARIO_ARTIFACTS/launch.log" 2>/dev/null; then break; fi
+    sleep 0.1
+  done
+  if [ "$SETUP_OK" -ne 1 ]; then
+    echo "NAV2 EXTENDED $SCENARIO: FAIL SETUP — wezel syntetyczny" \
+      "nie utworzyl PTY $PTY_LINK (patrz launch.log)"
+    python3 - "$SCENARIO" "$SCENARIO_ARTIFACTS" <<'PYEOF'
+import json, os, sys
+scenario, artifacts = sys.argv[1], sys.argv[2]
+report = {"scenario": scenario, "status": "FAIL",
+          "reasons": ["blad setup: wezel syntetyczny nie utworzyl PTY "
+                      "mocka ESP32 (awaria przed startem scenariusza)"],
+          "synthetic_only": True, "driving_readiness_claim": False,
+          "facts": {"setup_error": True}}
+with open(os.path.join(artifacts, "report.json"), "w",
+          encoding="utf-8") as fh:
+    json.dump(report, fh, ensure_ascii=False, indent=2)
+with open(os.path.join(artifacts, "report.md"), "w",
+          encoding="utf-8") as fh:
+    fh.write(f"# {scenario}: FAIL\n\nBlad setup: wezel syntetyczny "
+             "nie utworzyl PTY mocka ESP32; szczegoly w launch.log.\n")
+PYEOF
+    CODE=1
+  else
+    timeout 300 python3 tests/nav2_e2e/run_extended.py "$SCENARIO" \
+      --artifacts "$SCENARIO_ARTIFACTS"
+    CODE=$?
+  fi
   if [ "$CODE" -ne 0 ]; then
     OVERALL=1
     echo "NAV2 EXTENDED $SCENARIO: FAIL (exit=$CODE)"

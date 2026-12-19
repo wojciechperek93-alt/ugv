@@ -150,6 +150,22 @@ def test_serial_pty_roundtrip():
         os.close(slave)
 
 
+def test_launch_json_params_are_yaml_strings():
+    # Regresja E2E #6: JSON w CLI bez cytowania byl typem YAML,
+    # nie STRING, i syntetyk ginial przed utworzeniem PTY.
+    launch = (ROOT / "tests" / "nav2_e2e" / "launch" /
+              "nav2_e2e.launch.py").read_text(encoding="utf-8")
+    assert "json_param(\"static_obstacles_json\"" in launch
+    assert "json_param(\"sudden_obstacle_json\"" in launch
+    assert "{name}:='{json.dumps(value)}'" in launch
+    # Most startuje po gotowosci PTY, nie po samym opoznieniu.
+    assert "TimerAction" not in launch
+    assert "[ -e {pty_link} ]" in launch
+    shell = (ROOT / "tests" / "nav2_e2e" /
+             "run_nav2_e2e.sh").read_text(encoding="utf-8")
+    assert "FAIL SETUP" in shell
+
+
 if __name__ == "__main__":
     test_lifecycle_ready_requires_complete_set()
     test_raycast_matches_static_geometry()
@@ -157,4 +173,5 @@ if __name__ == "__main__":
     test_evaluate_all_scenarios()
     test_svg_uses_trace()
     test_serial_pty_roundtrip()
+    test_launch_json_params_are_yaml_strings()
     print("test_nav2_extended_logic OK")

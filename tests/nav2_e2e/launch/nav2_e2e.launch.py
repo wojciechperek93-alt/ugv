@@ -17,8 +17,7 @@ import sys
 
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess,
-                            IncludeLaunchDescription, OpaqueFunction,
-                            TimerAction)
+                            IncludeLaunchDescription, OpaqueFunction)
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -46,14 +45,20 @@ def _launch(context, *args, **kwargs):
     sudden = scenario["sudden_obstacle"] if scenario else None
     trigger = scenario["sudden_trigger_x"] if scenario else None
 
+    # JSON w CLI musi byc cytowany jako string YAML (pojedyncze
+    # cudzyslowy), inaczej rclpy interpretuje []/[...] jako typ YAML
+    # (DOUBLE_ARRAY / niezainicjalizowany), a nie STRING.
+    def json_param(name, value):
+        return f"{name}:='{json.dumps(value)}'"
+
     synthetic_cmd = [
         "python3", synthetic, "--ros-args",
         "-p", f"start_x:={start[0]}",
         "-p", f"start_y:={start[1]}",
         "-p", f"start_yaw:={start[2]}",
-        "-p", "static_obstacles_json:=" + json.dumps(static_obstacles),
-        "-p", "sudden_obstacle_json:=" +
-        (json.dumps(sudden) if sudden else "[]"),
+        "-p", json_param("static_obstacles_json", static_obstacles),
+        "-p", json_param("sudden_obstacle_json",
+                         sudden if sudden else []),
         "-p", f"sudden_trigger_x:={trigger if trigger is not None else 1.0e9}",
         "-p", f"drive_mode:={'esp32_pty' if extended else 'direct'}",
         "-p", f"pty_link:={pty_link}",
@@ -108,27 +113,30 @@ def _launch(context, *args, **kwargs):
                 "energy_reserve_pct": 30.0,
                 "scan_topic": "/scan",
             }]))
-        # Most startuje po utworzeniu PTY przez wezel syntetyczny.
+        # Most startuje dopiero po gotowosci PTY (symlink utworzony
+        # przez wezel syntetyczny), nie po samym opoznieniu; brak PTY
+        # w limicie to jawny blad setup, nie FileNotFoundError mostu.
         # PYTHONPATH: testowy transport tty (brak pyserial w workflow)
         # przed sciezkami workspace; logika mostu jest produkcyjna.
         pythonpath = os.path.join(HERE, "testdeps")
         if os.environ.get("PYTHONPATH"):
             pythonpath += os.pathsep + os.environ["PYTHONPATH"]
-        actions.append(TimerAction(period=2.0, actions=[Node(
-            package="ugv_bridge", executable="ugv_bridge",
-            name="ugv_bridge", output="screen",
-            parameters=[{
-                "use_sim_time": False,
-                "port": pty_link,
-                "baud": 115200,
-                "wheel_radius": 0.0825,
-                "track_width": 0.55,
-                "max_speed": 5.5,
-                "cmd_timeout": 0.4,
-                "teleop_timeout": 0.5,
-                "battery_profile": "10S",
-            }],
-            additional_env={"PYTHONPATH": pythonpath})]))
+        bridge_cmd = (
+            "for i in $(seq 1 300); do "
+            f"[ -e {pty_link} ] && break; sleep 0.1; done; "
+            f"if [ ! -e {pty_link} ]; then "
+            "echo 'BLAD SETUP: PTY mocka ESP32 nie powstalo w 30 s "
+            "(wezel syntetyczny nie wystartowal?)' >&2; exit 1; fi; "
+            "exec ros2 run ugv_bridge ugv_bridge --ros-args "
+            "-p use_sim_time:=false "
+            f"-p port:='{pty_link}' "
+            "-p baud:=115200 -p wheel_radius:=0.0825 "
+            "-p track_width:=0.55 -p max_speed:=5.5 "
+            "-p cmd_timeout:=0.4 -p teleop_timeout:=0.5 "
+            "-p battery_profile:='10S'")
+        actions.append(ExecuteProcess(
+            cmd=["bash", "-c", bridge_cmd], output="screen",
+            additional_env={"PYTHONPATH": pythonpath}))
     return actions
 
 
