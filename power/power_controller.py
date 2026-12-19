@@ -5,16 +5,31 @@ Kontrakt (Issue #3, POWER):
   FAULT / UNKNOWN. OFF = fizyczne odłączenie (zdalnie nieosiągalny).
 - Komenda != potwierdzenie: adapter zwraca tylko przyjęcie komendy
   (ack); stan jest potwierdzony dopiero, gdy świeży odczyt fizyczny
-  (sygnał zwrotny) pokaże docelowy stan. Status rozróżnia
-  ``command.confirmed`` od ``physical_state``.
+  (sygnał zwrotny) pokaże docelowy stan. Restart wymaga ponadto
+  zaobserwowanej po komendzie sekwencji SHUTTING_DOWN/STANDBY/
+  BOOTING albo zmiany ``boot_id`` względem stanu sprzed komendy —
+  sam ACK i ponowny odczyt READY nie wystarczą. Odmowa ACK (albo
+  ACK z innym id) to jawny błąd i ``command.confirmed=False``.
+  Status rozróżnia ``command.confirmed`` od ``physical_state``.
 - Brak fałszywego online: ``online`` tylko przy świeżym, osiągalnym
-  odczycie; po zerwaniu łącza / przeterminowaniu stan efektywny to
-  UNKNOWN (ostatni znany stan osobno, z wiekiem danych).
+  odczycie z poprawnym ``observed_at`` (czas pomiaru snapshotu, nie
+  odbioru); brak/zero/przyszły/nieskończony/przeterminowany czas
+  pomiaru = fail-closed (UNKNOWN, shutdown odrzucony). Czas 0 jest
+  dozwolony wyłącznie przy jawnej fladze mocka DEMO
+  (``allow_zero_observed_at``), nigdy w REAL. Po zerwaniu łącza /
+  przeterminowaniu stan efektywny to UNKNOWN (ostatni znany stan
+  osobno, z wiekiem danych), a deadline oczekującej komendy działa
+  także bez łączności; późny odczyt po deadline nie potwierdza
+  komendy i nie powoduje automatycznej ponownej komendy.
 - Po odzyskaniu zasilania: STANDBY, nigdy samoczynne BOOTING.
 - Wake wyłącznie uruchamia elektronikę: nie uzbraja napędu (brak
   metody arm), nie omija RC / E-stop / ładowania / precharge.
   Po boot/reconnect/restart zawsze DISARMED; uzbrojenie po boot
-  zgłoszone przez sygnał zwrotny = FAULT.
+  zgłoszone przez sygnał zwrotny = zatrzask FAULT, także gdy
+  BOOTING przegapiono albo łącze było zerwane. Zatrzask zwalnia
+  dopiero świeże potwierdzenie rozbrojenia (``armed is False``)
+  i świadomy reset operatora (``reset_fault``). READY/wake/restart
+  nie są potwierdzane przy ``armed`` nieznanym albo True.
 - Shutdown/restart tylko po potwierdzonym bezpiecznym zatrzymaniu
   i rozbrojeniu oraz gotowości usług do zamknięcia (jawne True w
   świeżym odczycie; brak danych = odmowa). Timeout / brak
@@ -23,6 +38,7 @@ Kontrakt (Issue #3, POWER):
 - REAL nieaktywny bez jawnej konfiguracji i potwierdzonych
   parametrów sprzętowych: jawny błąd, zero udawania kompatybilności.
 """
+import math
 import re
 import secrets
 import threading
@@ -83,7 +99,10 @@ class PhysicalSnapshot:
     low_voltage: bool = False
     battery_v: object = None
     charging: object = None
-    observed_at: float = 0.0        # zegar monotoniczny kontrolera
+    # Czas POMIARU snapshotu (zegar monotoniczny kontrolera).
+    # None = brak danych; 0 to w REAL sentinel braku, nie pomiar.
+    observed_at: object = None
+    boot_id: object = None          # id bootu SBC, jeśli transport je zna
     detail: str = ""
 
 
@@ -123,10 +142,15 @@ class DemoPowerAdapter(PowerAdapter):
     inactive_reason = ""
 
     def __init__(self, initial_state=STANDBY, boot_delay_s=2.0,
-                 shutdown_delay_s=2.0):
+                 shutdown_delay_s=2.0, allow_zero_observed_at=False):
         if initial_state not in STATES:
             raise ValueError(f"nieznany stan demo: {initial_state}")
         self.physical_state = initial_state
+        # Jawna flaga symulacji: mock emituje observed_at=0 (zegar
+        # symulacji od zera). Bez niej snapshot ma czas pomiaru=now;
+        # w REAL zero jest zawsze odrzucane przez kontroler.
+        self.allow_zero_observed_at = bool(allow_zero_observed_at)
+        self.boot_id = 1 if initial_state == READY_DISARMED else 0
         self.boot_delay_s = float(boot_delay_s)
         self.shutdown_delay_s = float(shutdown_delay_s)
         self._transition_at = None
@@ -169,6 +193,7 @@ class DemoPowerAdapter(PowerAdapter):
             if self._restart_pending:
                 self._restart_pending = False
                 self.physical_state = BOOTING
+                self.boot_id += 1
                 self._next_state = READY_DISARMED
                 self._transition_at = now + self.boot_delay_s
 
@@ -185,8 +210,9 @@ class DemoPowerAdapter(PowerAdapter):
             safe_stopped_confirmed=self.safe_stopped_confirmed,
             services_ready_to_stop=self.services_ready_to_stop,
             low_voltage=self.low_voltage, battery_v=self.battery_v,
-            charging=self.charging, observed_at=now,
-            detail="mock DEMO")
+            charging=self.charging,
+            observed_at=0.0 if self.allow_zero_observed_at else now,
+            boot_id=self.boot_id, detail="mock DEMO")
 
     def request_wake(self, command_id, now):
         if self.link_down:
@@ -194,6 +220,7 @@ class DemoPowerAdapter(PowerAdapter):
         self.wake_calls += 1
         if self.physical_state == STANDBY:
             self.physical_state = BOOTING
+            self.boot_id += 1
             self._next_state = READY_DISARMED
             self._transition_at = now + self.boot_delay_s
             self.armed = False  # wake nigdy nie uzbraja
@@ -286,7 +313,7 @@ class InactiveRealAdapter(PowerAdapter):
 
     def probe(self, now):
         return PhysicalSnapshot(
-            reachable=False, physical_state=UNKNOWN, observed_at=0.0,
+            reachable=False, physical_state=UNKNOWN, observed_at=None,
             detail=self.inactive_reason)
 
     def request_wake(self, command_id, now):
@@ -487,8 +514,13 @@ class PowerController:
         self._pending = None        # oczekiwana komenda + deadline
         self._command = None        # ostatnia komenda (ack vs confirmed)
         self._fault = ""
+        self._fault_latched = False       # zatrzask arm-after-boot
+        self._fault_disarm_confirmed = False
         self._transition_since = None
         self._prev_physical = UNKNOWN
+        self._prev_armed = None
+        self._last_boot_id = None
+        self._continuity_lost = False     # łącze/invalid od ostatniego odczytu
         self.schedule = validate_wake_schedule(schedule or [])
         self._schedule_fired = set()
         self.events = []
@@ -520,6 +552,46 @@ class PowerController:
                 or "REAL POWER nieaktywny bez jawnej konfiguracji")
 
     # -- odczyt fizyczny / potwierdzenia / timeouty -------------------
+    def _invalid_snapshot_reason(self, snap, now):
+        """Fail-closed walidacja snapshotu; None = poprawny i świeży.
+
+        ``observed_at`` to czas pomiaru, nie odbioru. Brak/zero (poza
+        jawną flagą mocka DEMO)/przyszły/nieskończony/przeterminowany
+        czas pomiaru nigdy nie daje online ani potwierdzenia."""
+        if snap.physical_state not in STATES:
+            return f"sygnał zwrotny: nieznany stan {snap.physical_state!r}"
+        obs = snap.observed_at
+        if isinstance(obs, bool) or not isinstance(obs, (int, float)):
+            return "sygnał zwrotny bez observed_at (czasu pomiaru)"
+        obs = float(obs)
+        if not math.isfinite(obs):
+            return "sygnał zwrotny z nieskończonym observed_at"
+        if obs == 0.0 and not (
+                getattr(self.adapter, "mode", "") == "demo"
+                and getattr(self.adapter, "allow_zero_observed_at",
+                            False) is True):
+            return ("sygnał zwrotny z observed_at=0 (brak czasu "
+                    "pomiaru; zero dozwolone tylko jawnie w DEMO)")
+        if obs < 0.0:
+            return "sygnał zwrotny z ujemnym observed_at"
+        if obs > now:
+            return "sygnał zwrotny z przyszłym observed_at"
+        if now - obs > self.stale_after_s:
+            return ("sygnał zwrotny przeterminowany "
+                    f"(pomiar sprzed {now - obs:g} s > "
+                    f"{self.stale_after_s:g} s)")
+        return None
+
+    def _handle_unreachable(self, now, detail=""):
+        """Zerwane łącze / niepoprawny snapshot: UNKNOWN, brak
+        fałszywego online, ale deadline pending działa dalej.
+        Żadnej automatycznej ponownej komendy ani odcięcia zasilania."""
+        self._reachable = False
+        self._continuity_lost = True
+        self._check_timeout(None, now)
+        self.state = UNKNOWN   # brak fałszywego online
+        return self.status()
+
     def refresh(self):
         """Świeży odczyt sygnału zwrotnego; aktualizuje stan,
         potwierdzenia komend i timeouty. Zwraca status()."""
@@ -528,107 +600,203 @@ class PowerController:
             try:
                 snap = self.adapter.probe(now)
             except PowerError as exc:
-                snap = PhysicalSnapshot(
-                    reachable=False, physical_state=UNKNOWN,
-                    observed_at=0.0, detail=exc.message)
-            if snap.reachable and snap.observed_at and \
-                    now - snap.observed_at > self.stale_after_s:
-                snap = PhysicalSnapshot(
-                    reachable=False, physical_state=UNKNOWN,
-                    observed_at=snap.observed_at,
-                    detail="sygnał zwrotny przeterminowany "
-                           f"(>{self.stale_after_s:g} s)")
-            if not snap.reachable:
-                self._reachable = False
-                self.state = UNKNOWN   # brak fałszywego online
-                return self.status()
+                return self._handle_unreachable(now, exc.message)
+            except Exception as exc:  # transport padł = brak łącza
+                return self._handle_unreachable(
+                    now, f"błąd transportu sygnału zwrotnego: {exc}")
+            if isinstance(snap, dict):
+                try:
+                    snap = PhysicalSnapshot(**snap)
+                except Exception:
+                    return self._handle_unreachable(
+                        now, "sygnał zwrotny w nieznanym formacie")
+            if not isinstance(snap, PhysicalSnapshot) \
+                    or snap.reachable is not True:
+                return self._handle_unreachable(
+                    now, getattr(snap, "detail", "")
+                    or "moduł zasilania nieosiągalny")
+            reason = self._invalid_snapshot_reason(snap, now)
+            if reason:
+                return self._handle_unreachable(now, reason)
             self._reachable = True
             self._snapshot = snap
-            self._last_observed_at = now
+            # czas pomiaru snapshotu, NIE czas odbioru
+            self._last_observed_at = float(snap.observed_at)
             physical = snap.physical_state
             prev = self._prev_physical
+            prev_boot_id = self._last_boot_id
+            continuity_lost = self._continuity_lost
+            self._continuity_lost = False
             self._prev_physical = physical
+            self._prev_armed = snap.armed
+            if snap.boot_id is not None:
+                self._last_boot_id = snap.boot_id
             self.last_known_state = physical
             if physical in _TRANSITIONAL:
                 if prev != physical or self._transition_since is None:
                     self._transition_since = now
             else:
                 self._transition_since = None
-            # uzbrojenie zgłoszone zaraz po boot = naruszenie kontraktu
-            if prev == BOOTING and physical == READY_DISARMED \
-                    and snap.armed is True:
+            # Zatrzask arm-after-boot: trwa mimo kolejnych refresh;
+            # zwalnia go dopiero świeże armed=False + reset operatora.
+            if self._fault_latched:
+                self._fault_disarm_confirmed = snap.armed is False
+                self.state = FAULT
+                return self.status()
+            # Uzbrojenie po boot = naruszenie kontraktu, także przy
+            # przegapionym BOOTING / utracie łącza / zmianie boot_id:
+            # po reconnect zawsze DISARMED, więc READY+armed po
+            # przerwie w łączu też zatrzaskuje FAULT.
+            if physical == READY_DISARMED and snap.armed is True \
+                    and self._is_boot_context(snap, prev, prev_boot_id,
+                                              continuity_lost):
                 self._fault = ("napęd zgłoszony jako UZBROJONY po boot "
-                               "— wymagane DISARMED; FAULT, brak "
-                               "automatycznego działania")
+                               "— wymagane DISARMED; FAULT zatrzask do "
+                               "potwierdzonego rozbrojenia i resetu "
+                               "operatora, brak automatycznego działania")
+                self._fault_latched = True
+                self._fault_disarm_confirmed = False
+                if self._pending:
+                    self._finish_command(False, self._fault)
                 self.state = FAULT
                 self._event("fault", self._fault)
                 return self.status()
-            self._confirm_pending(physical, now)
+            # Deadline PRZED potwierdzeniem: późny odczyt po deadline
+            # nie potwierdza komendy.
             if self._check_timeout(physical, now):
                 return self.status()
-            if physical in (STANDBY, READY_DISARMED, OFF):
-                if self._fault and not self._pending:
+            self._confirm_pending(snap, now)
+            if physical in (STANDBY, READY_DISARMED, OFF) \
+                    and not self._pending:
+                if self._fault:
                     self._event("fault_cleared",
                                 f"stan fizyczny {physical}")
                 self._fault = ""
-            self.state = FAULT if (self._fault and
-                                   physical in _TRANSITIONAL) \
-                else physical
+            if physical == READY_DISARMED and snap.armed is not False \
+                    and snap.armed is not True:
+                # armed nieznane: READY/DISARMED niepotwierdzone
+                self.state = UNKNOWN
+            elif self._fault and physical in _TRANSITIONAL:
+                self.state = FAULT
+            else:
+                self.state = physical
             return self.status()
 
-    def _confirm_pending(self, physical, now):
+    def _is_boot_context(self, snap, prev, prev_boot_id,
+                         continuity_lost):
+        """Czy READY+armed należy traktować jako uzbrojenie po boot,
+        a nie zwykłe uzbrojenie RC w trakcie pracy."""
+        if self._pending and self._pending["action"] in (
+                "wake", "restart"):
+            return True
+        if prev in (BOOTING, STANDBY, SHUTTING_DOWN, UNKNOWN):
+            return True
+        if snap.boot_id is not None and prev_boot_id is not None \
+                and snap.boot_id != prev_boot_id:
+            return True   # przegapiony restart/boot
+        if continuity_lost:
+            return True   # reconnect: wymagane DISARMED
+        return False
+
+    def _confirm_pending(self, snap, now):
         p = self._pending
         if not p:
             return
-        if p["action"] == "wake" and physical == READY_DISARMED:
-            self._finish_command(True, "sygnał zwrotny: "
-                                 "READY/DISARMED")
-        elif p["action"] == "shutdown" and physical == STANDBY:
-            self._finish_command(True, "sygnał zwrotny: STANDBY "
-                                 "(SBC wyłączony)")
-        elif p["action"] == "restart" and physical == BOOTING \
-                and p.get("stage") == "shutdown":
-            p["stage"] = "boot"
-            p["deadline"] = now + self.boot_timeout_s
-            if self._command:
-                self._command["detail"] = (
-                    "shutdown potwierdzony sygnałem zwrotnym; "
-                    "SBC startuje ponownie (po boot DISARMED)")
-        elif p["action"] == "restart" and physical == READY_DISARMED:
-            self._finish_command(True, "sygnał zwrotny po restarcie: "
-                                 "READY/DISARMED")
+        if float(snap.observed_at) < p["sent_at"]:
+            return   # pomiar sprzed komendy niczego nie potwierdza
+        physical = snap.physical_state
+        boot_changed = snap.boot_id is not None \
+            and p.get("baseline_boot_id") is not None \
+            and snap.boot_id != p["baseline_boot_id"]
+        if boot_changed:
+            p["sequence_seen"] = True
+        if p["action"] == "wake":
+            if physical == BOOTING:
+                p["sequence_seen"] = True
+            if physical == READY_DISARMED and snap.armed is False \
+                    and (p["sequence_seen"]
+                         or p.get("baseline_state") != READY_DISARMED):
+                self._finish_command(True, "sygnał zwrotny: "
+                                     "READY/DISARMED")
+        elif p["action"] == "shutdown":
+            if physical == SHUTTING_DOWN:
+                p["sequence_seen"] = True
+            if physical == STANDBY and (p["sequence_seen"]
+                                        or p.get("baseline_state")
+                                        != STANDBY):
+                self._finish_command(True, "sygnał zwrotny: STANDBY "
+                                     "(SBC wyłączony)")
+        elif p["action"] == "restart":
+            if physical in (SHUTTING_DOWN, STANDBY, BOOTING):
+                # udokumentowana sekwencja restartu po komendzie
+                if not p["sequence_seen"]:
+                    p["sequence_seen"] = True
+                    if self._command:
+                        self._command["sequence_confirmed"] = True
+                if physical in (STANDBY, BOOTING) \
+                        and p.get("stage") == "shutdown":
+                    p["stage"] = "boot"
+                    p["deadline"] = max(p["deadline"],
+                                        now + self.boot_timeout_s)
+                    if self._command:
+                        self._command["detail"] = (
+                            "shutdown potwierdzony sygnałem zwrotnym; "
+                            "SBC startuje ponownie (po boot DISARMED)")
+            # Sam ACK + READY bez sekwencji/zmiany boot_id != sukces;
+            # armed True/nieznane też nie potwierdza restartu.
+            if physical == READY_DISARMED and snap.armed is False \
+                    and p["sequence_seen"]:
+                self._finish_command(True, "sygnał zwrotny po "
+                                     "sekwencji restartu: "
+                                     "READY/DISARMED")
+        if self._pending and p["sequence_seen"] and self._command:
+            self._command["sequence_confirmed"] = True
 
-    def _finish_command(self, confirmed, detail):
+    def _finish_command(self, confirmed, detail, timed_out=False):
         if self._command:
             self._command["confirmed"] = confirmed
             self._command["detail"] = detail
-            self._command["timed_out"] = not confirmed
+            self._command["timed_out"] = bool(timed_out)
+            if confirmed:
+                self._command["sequence_confirmed"] = True
         action = (self._pending or {}).get("action", "")
         self._pending = None
-        self._event("command_confirmed" if confirmed
-                    else "command_timeout", f"{action}: {detail}")
+        kind = "command_confirmed" if confirmed else (
+            "command_timeout" if timed_out else "command_failed")
+        self._event(kind, f"{action}: {detail}")
 
     def _check_timeout(self, physical, now):
-        """Timeout przejścia = FAULT + alarm; NIGDY odcięcie
-        zasilania (adapter nie ma takiej operacji)."""
-        if self._fault and physical in _TRANSITIONAL \
+        """Timeout przejścia/komendy = FAULT + alarm; NIGDY odcięcie
+        zasilania ani ponowna komenda (adapter nie ma takiej
+        operacji). Działa też przy zerwanym łączu (physical=None)."""
+        if self._fault_latched:
+            return False
+        effective = physical if physical is not None \
+            else self._prev_physical
+        if self._fault and effective in _TRANSITIONAL \
                 and not self._pending:
-            self.state = FAULT  # zatrzask do stabilnego stanu fizycznego
+            if physical is not None:
+                self.state = FAULT  # zatrzask do stabilnego stanu
             return True
         deadline = None
         if self._pending:
             deadline = self._pending["deadline"]
-        elif physical in _TRANSITIONAL and self._transition_since:
-            limit = self.boot_timeout_s if physical == BOOTING \
+        elif effective in _TRANSITIONAL and self._transition_since:
+            limit = self.boot_timeout_s if effective == BOOTING \
                 else self.shutdown_timeout_s
             deadline = self._transition_since + limit
         if deadline is None or now <= deadline:
             return False
-        if physical == BOOTING:
+        if effective == BOOTING or (self._pending and self._pending[
+                "action"] in ("wake", "restart")
+                and self._pending.get("stage") == "boot"):
             self._fault = ("timeout startu SBC — brak potwierdzenia "
                            "READY/DISARMED; zasilanie NIE zostało "
                            "odcięte, sprawdź SBC lokalnie")
-        elif physical == SHUTTING_DOWN:
+        elif effective == SHUTTING_DOWN or (self._pending and
+                                            self._pending["action"]
+                                            in ("shutdown",
+                                                "restart")):
             self._fault = ("timeout wyłączania — brak potwierdzenia "
                            "STANDBY; zasilanie NIE zostało odcięte "
                            "(zwłaszcza nie w ruchu), sprawdź SBC")
@@ -636,31 +804,99 @@ class PowerController:
             self._fault = ("brak potwierdzenia komendy w czasie; "
                            "zasilanie NIE zostało odcięte")
         if self._pending:
-            self._finish_command(False, self._fault)
-        self.state = FAULT
+            self._finish_command(False, self._fault, timed_out=True)
+        if physical is not None:
+            self.state = FAULT
         self._event("fault", self._fault)
         return True
 
     # -- komendy --------------------------------------------------------
     def _send(self, action, send_fn, timeout_s, actor, restart=False):
         command_id = "pow-" + secrets.token_urlsafe(9)
+        # Baseline sprzed komendy: potwierdzenie restartu wymaga
+        # sekwencji po komendzie albo zmiany boot_id względem niego.
+        baseline = self._snapshot if self._reachable else None
+        sent_at = self._now()
         ack = send_fn(command_id)
         now = self._now()
+        if isinstance(ack, dict):
+            accepted = bool(ack.get("accepted"))
+            ack_id = ack.get("command_id", command_id)
+            ack_detail = str(ack.get("detail") or "")
+        else:
+            accepted = bool(getattr(ack, "accepted", False))
+            ack_id = getattr(ack, "command_id", None)
+            ack_detail = str(getattr(ack, "detail", "") or "")
         self._command = {
             "id": command_id, "action": action, "actor": actor,
-            "ack_accepted": bool(ack.accepted),
+            "ack_accepted": accepted,
             "confirmed": None,   # None = oczekiwanie na sygnał zwrotny
             "timed_out": False,
-            "detail": ack.detail or "komenda wysłana; brak jeszcze "
+            "sequence_confirmed": False,
+            "detail": ack_detail or "komenda wysłana; brak jeszcze "
                                     "potwierdzenia fizycznego",
             "sent_at": datetime.fromtimestamp(
                 float(self._wall())).isoformat(timespec="seconds")}
-        self._pending = {"action": action, "command_id": command_id,
-                         "deadline": now + timeout_s,
-                         "stage": "shutdown" if restart else action}
+        if not accepted or ack_id != command_id:
+            # Odmowa ACK / ACK innej komendy != sukces: jawny błąd,
+            # confirmed=False, brak pending (nic się nie potwierdzi
+            # późniejszym odczytem) i brak ponownej komendy.
+            code = "ack_refused" if not accepted else "ack_id_mismatch"
+            detail = (
+                f"adapter odrzucił komendę {action} (ACK odmowa)"
+                if not accepted else
+                f"ACK komendy {action} ma inne id ({ack_id!r}) niż "
+                f"wysłane ({command_id!r})")
+            if ack_detail:
+                detail += f": {ack_detail}"
+            detail += "; stan fizyczny NIE potwierdzony"
+            self._command["confirmed"] = False
+            self._command["detail"] = detail
+            self._pending = None
+            self._event("command_rejected", f"{action}: {detail}",
+                        actor)
+            raise PowerError(code, detail)
+        self._pending = {
+            "action": action, "command_id": command_id,
+            "deadline": now + timeout_s,
+            "stage": "shutdown" if restart else action,
+            "sent_at": sent_at, "sequence_seen": False,
+            "baseline_state": baseline.physical_state if baseline
+            else self.state,
+            "baseline_boot_id": baseline.boot_id if baseline else None}
         self._event("command_sent", f"{action} ({command_id})", actor)
         self.refresh()
         return self.status()
+
+    def reset_fault(self, actor=""):
+        """Świadomy reset operatora zatrzasku FAULT (arm-after-boot).
+
+        Dozwolony dopiero po świeżym potwierdzeniu rozbrojenia
+        (``armed is False``); sam upływ czasu / kolejne refresh
+        zatrzasku nie zwalniają."""
+        with self._lock:
+            self._require_active()
+            self.refresh()
+            if not self._fault_latched:
+                raise PowerError(
+                    "no_latched_fault",
+                    "brak zatrzasku FAULT do zresetowania")
+            snap = self._snapshot if self._reachable else None
+            if not self._fault_disarm_confirmed or snap is None \
+                    or snap.armed is not False:
+                raise PowerError(
+                    "fault_reset_not_allowed",
+                    "reset FAULT odrzucony — brak świeżego "
+                    "potwierdzenia rozbrojenia (armed=false); "
+                    "zatrzask FAULT pozostaje")
+            self._fault = ""
+            self._fault_latched = False
+            self._fault_disarm_confirmed = False
+            self.state = snap.physical_state
+            self._event("fault_reset",
+                        "operator zresetował zatrzask FAULT po "
+                        "potwierdzonym rozbrojeniu", actor)
+            return self.status()
 
     def wake(self, actor=""):
         """Wybudź SBC ze STANDBY. Nie uzbraja; duplikat w BOOTING/
@@ -827,6 +1063,12 @@ class PowerController:
                 "battery_v": snap.battery_v if snap else None,
                 "charging": snap.charging if snap else None,
                 "fault": self._fault or None,
+                "fault_latched": self._fault_latched,
+                "fault_reset_ready": bool(
+                    self._fault_latched
+                    and self._fault_disarm_confirmed and fresh
+                    and snap is not None and snap.armed is False),
+                "boot_id": snap.boot_id if snap else None,
                 "command": dict(self._command) if self._command
                 else None,
                 "schedule": list(self.schedule),

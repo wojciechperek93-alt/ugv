@@ -459,16 +459,20 @@ class HomeControllerApp:
                 return 200, {"ok": True, "revoked": revoked}
             if method == "POST" and path in (
                     "/api/power/wake", "/api/power/shutdown",
-                    "/api/power/restart"):
+                    "/api/power/restart", "/api/power/reset-fault"):
                 action = path.rsplit("/", 1)[1]
-                permission = "wake" if action == "wake" else "shutdown"
+                # reset zatrzasku FAULT: świadoma decyzja admina,
+                # kontroler i tak wymaga świeżego armed=false
+                permission = "wake" if action == "wake" else (
+                    "admin" if action == "reset-fault" else "shutdown")
                 auth, err = self._require(headers, client_ip,
                                           permission, path)
                 if err:
                     return err
                 fn = {"wake": self.controller.wake,
                       "shutdown": self.controller.shutdown,
-                      "restart": self.controller.restart}[action]
+                      "restart": self.controller.restart,
+                      "reset-fault": self.controller.reset_fault}[action]
                 return self._command(
                     auth, action, data,
                     lambda actor, fn=fn: fn(actor=actor))
@@ -573,6 +577,7 @@ E-stopem.</p>
 <button id="wake">Wybudź SBC</button>
 <button id="shutdown">Wyłącz SBC (kontrolowanie)</button>
 <button id="restart">Restart SBC</button>
+<button id="reset-fault">Reset FAULT po rozbrojeniu (admin)</button>
 <p class="warn">Shutdown/restart tylko po potwierdzonym bezpiecznym
 zatrzymaniu i rozbrojeniu.</p></div>
 <div class="card"><h2>Harmonogram wake (nie arm)</h2>
@@ -602,7 +607,7 @@ p.last_known_state+")")+(p.fault?" · "+p.fault:"")+
 (p.inactive_reason?" · "+p.inactive_reason:"")+
 (p.command?" · komenda "+p.command.action+": "+
 (p.command.confirmed===true?"potwierdzona fizycznie":
-p.command.confirmed===false?"NIE potwierdzona (timeout)":
+p.command.confirmed===false?"NIE potwierdzona":
 "oczekiwanie na sygnał zwrotny"):"");
 $("#sched").textContent="Harmonogram: "+
 (p.schedule.map(s=>s.time).join(", ")||"brak");
@@ -624,6 +629,7 @@ catch(e){}sessionStorage.removeItem("ugv_power_session");refresh()};
 $("#wake").onclick=()=>act("wake");
 $("#shutdown").onclick=()=>act("shutdown");
 $("#restart").onclick=()=>act("restart");
+$("#reset-fault").onclick=()=>act("reset-fault");
 $("#sched-save").onclick=async()=>{const t=$("#sched-time").value;
 if(!t)return;try{await api("/api/power/schedule","POST",
 {...cmdBody(),schedule:[{id:"codzienny",time:t,
