@@ -35,6 +35,20 @@ except ImportError:
     serial = None
 
 
+def twist_to_cmd(linear_x, angular_z, max_speed, track_width):
+    """Twist -> (throttle, steer) ESP32, kinematyka differential drive.
+
+    v_left = v - omega*track/2, v_right = v + omega*track/2;
+    ESP32: speed = (L+R)/2, steer = (R-L)/2, normalizacja przez max_speed.
+    ESP32 dodatkowo ogranicza AUTO do PATROL_LIMIT komendy.
+    """
+    if not (math.isfinite(linear_x) and math.isfinite(angular_z)):
+        return None
+    throttle = linear_x / max_speed
+    steer = angular_z * track_width / (2.0 * max_speed)
+    return (max(-1.0, min(1.0, throttle)), max(-1.0, min(1.0, steer)))
+
+
 class UgvBridge(Node):
     def __init__(self):
         super().__init__("ugv_bridge")
@@ -52,10 +66,12 @@ class UgvBridge(Node):
 
         if serial is None:
             raise RuntimeError("Brak pyserial: pip install pyserial")
+        if self.max_speed <= 0 or self.track <= 0 or self.wheel_r <= 0:
+            raise ValueError("max_speed/track_width/wheel_radius muszą być > 0")
         self.ser = serial.Serial(
             self.get_parameter("port").value,
             self.get_parameter("baud").value,
-            timeout=0.1,
+            timeout=0.1, write_timeout=0.2,
         )
 
         self.cmd = (0.0, 0.0)
@@ -75,13 +91,15 @@ class UgvBridge(Node):
 
     def on_cmd_vel(self, msg: Twist):
         # NaN/inf odrzucamy w całości: min/max z NaN potrafi dać 100% komendy.
-        if not (math.isfinite(msg.linear.x) and math.isfinite(msg.angular.z)):
-            self.get_logger().warn("cmd_vel: NaN/inf, ignoruję",
+        cmd = twist_to_cmd(msg.linear.x, msg.angular.z,
+                           self.max_speed, self.track)
+        if cmd is None:  # NaN/inf: STOP od razu, nie kontynuuj poprzedniej
+            self.get_logger().warn("cmd_vel: NaN/inf, stop",
                                    throttle_duration_sec=5.0)
+            self.cmd = (0.0, 0.0)
+            self.cmd_time = time.monotonic()
             return
-        throttle = max(-1.0, min(1.0, msg.linear.x / self.max_speed))
-        steer = max(-1.0, min(1.0, msg.angular.z / self.max_yaw))
-        self.cmd = (throttle, steer)
+        self.cmd = cmd
         self.cmd_time = time.monotonic()
 
     def send_cmd(self):
@@ -111,7 +129,8 @@ class UgvBridge(Node):
         try:
             self.ser = serial.Serial(
                 self.get_parameter("port").value,
-                self.get_parameter("baud").value, timeout=0.1)
+                self.get_parameter("baud").value, timeout=0.1,
+                write_timeout=0.2)
             self.get_logger().info("Serial: połączono ponownie")
         except Exception as exc:
             self.get_logger().warn(f"Serial reconnect: {exc}",
@@ -125,6 +144,11 @@ class UgvBridge(Node):
                 if not raw.startswith("{"):
                     continue
                 tel = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                # Błąd danych != awaria portu: nie reconnectuj, tylko zgłoś.
+                self.get_logger().warn(f"Telemetria: zła ramka ({exc})",
+                                       throttle_duration_sec=5.0)
+                continue
             except Exception:
                 self.reconnect()  # bez tego: ciasna pętla 100% CPU na martwym porcie
                 continue

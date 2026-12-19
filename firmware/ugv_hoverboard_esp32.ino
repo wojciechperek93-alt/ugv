@@ -1,5 +1,5 @@
 /*
- * UGV patrolowy 4x4 — kontroler niskiego poziomu ESP32 (v3.5, wg założeń 2026-12-16)
+ * UGV patrolowy 4x4 — kontroler niskiego poziomu ESP32 (v3.6-dev, wg założeń 2026-12-16)
  *
  * Sprzęt:
  *  - 2x płyta hoverboarda z firmware EFeru hoverboard-firmware-hack-FOC
@@ -172,7 +172,7 @@ float rcThrottle() {
   return rcNorm(1);
 }
 bool rcNeutral() {  // gaz i skręt w martwej strefie
-  return abs((int)rcPulse[1] - 1500) < 60 && abs((int)rcPulse[0] - 1500) < 60;
+  return abs((int)rcPulse[1] - 1500) < 40 && abs((int)rcPulse[0] - 1500) < 40;  // = deadband rcNorm
 }
 
 // ---------------- Stan ----------------
@@ -192,17 +192,25 @@ void parseSbc() {
       int si = sbcLine.indexOf("\"steer\"");
       int tc = ti >= 0 ? sbcLine.indexOf(':', ti) : -1;
       int sc = si >= 0 ? sbcLine.indexOf(':', si) : -1;
-      if (tc >= 0 && sc >= 0) {
-        t = strtof(sbcLine.c_str() + tc + 1, nullptr);
-        s = strtof(sbcLine.c_str() + sc + 1, nullptr);
-        if (isfinite(t) && isfinite(s)) {  // NaN/inf z JSON nie przechodzi
-          sbcThrottle = constrain(t, -1, 1);
-          sbcSteer = constrain(s, -1, 1) * INV_STEER;
-          sbcLastMs = millis();
-        }
+      // Pełna walidacja: kompletna ramka {..}, obie liczby w całości
+      // (endptr na , lub }), zakres -1..1. Błędna ramka NIE odświeża timeoutu.
+      auto parseVal = [](const char *p, float &out) {
+        char *end = nullptr;
+        out = strtof(p, &end);
+        if (end == p || !isfinite(out) || out < -1.0f || out > 1.0f) return false;
+        while (*end == ' ') end++;
+        return *end == ',' || *end == '}';
+      };
+      if (tc >= 0 && sc >= 0 && sbcLine.startsWith("{") &&
+          sbcLine.endsWith("}") && parseVal(sbcLine.c_str() + tc + 1, t) &&
+          parseVal(sbcLine.c_str() + sc + 1, s)) {
+        sbcThrottle = t;
+        sbcSteer = s * INV_STEER;
+        sbcLastMs = millis();
       }
       sbcLine = "";
     } else if (sbcLine.length() < 128) sbcLine += c;
+    else sbcLine = "";  // przepełniona ramka: odrzuć w całości
   }
 }
 
@@ -264,6 +272,12 @@ void loop() {
   // a fs_guard (możliwy failsafe odbiornika) zatrzymuje WSZYSTKO, też AUTO.
   if (armedLatch && ((fbSeenF && !fbF) || (fbSeenR && !fbR))) faultLatch = true;
   if (armedLatch && fsGuard) faultLatch = true;
+  if (armedLatch && !rcFresh(2, now)) faultLatch = true;  // CH3 martwy != zwolniony
+  // Utrata SBC w AUTO: zatrzask, powrót danych nie wznawia jazdy sam.
+  static bool sbcSeen = false;
+  if (sbcLastMs != 0) sbcSeen = true;
+  if (armedLatch && rcSwitch(3, now) && sbcSeen &&
+      (now - sbcLastMs) >= SBC_FAILSAFE_MS) faultLatch = true;
 
   if (!rcOk || swEstop || mushLatch || faultLatch) armedLatch = false;
   if (ch5Down) {
@@ -275,10 +289,15 @@ void loop() {
   if (!rcOk) armReady = false;
   // Uzbrojenie następuje tylko w chwili, gdy drążki są neutralne —
   // CH5 w górę przy wciśniętym gazie nie uzbraja.
-  if (rcOk && armReady && rcSwitch(4, now) && rcNeutral() &&
-      !swEstop && !mushLatch && !faultLatch)
+  // Uzbrojenie wymaga: obu świeżych płyt, żywego CH3, neutralnych drążków.
+  // Pojawienie się brakującej płyty po fakcie nie odblokowuje jazdy.
+  if (rcOk && armReady && rcSwitch(4, now) && rcNeutral() && fbF && fbR &&
+      rcFresh(2, now) && !swEstop && !mushLatch && !faultLatch) {
     armedLatch = true;
-  if (ch5Down) armedLatch = false;
+    armReady = false;  // sekwencja skonsumowana, re-arm od nowa
+  }
+  // Każda pozycja CH5 inna niż aktywna (>1600) rozbraja, też środek 1400-1600.
+  if (!rcSwitch(4, now)) { armedLatch = false; if (!ch5Down) armReady = false; }
 
   bool estop = mushLatch || swEstop;
   bool armed = armedLatch && rcOk;
