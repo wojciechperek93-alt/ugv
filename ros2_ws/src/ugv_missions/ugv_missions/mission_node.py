@@ -29,10 +29,13 @@ from geometry_msgs.msg import PoseStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from sensor_msgs.msg import BatteryState, LaserScan
 from std_msgs.msg import String
+from tf2_ros import Buffer, TransformListener
 
 from .mission_logic import (LinkWatchdog, Mission, NavResult, State,
                             goal_response_action, yaw_to_quaternion)
+from .safety_gates import Geofence, SafetyGates, effective_require_gates
 
 _GOAL_STATUS = {
     GoalStatus.STATUS_SUCCEEDED: NavResult.SUCCEEDED,
@@ -52,6 +55,15 @@ class MissionNode(Node):
         self.declare_parameter("nav_server_wait_s", 60.0)
         # timeout pojedynczego celu; 0 = wyłączony (TBD wg terenu)
         self.declare_parameter("goal_timeout_s", 0.0)
+        # Bramki M3/Q3: w REAL niewyłączalne (require_gates=false jest
+        # ignorowane poza symulacją use_sim_time=true), AUTO fail-closed.
+        self.declare_parameter("require_gates", True)
+        self.declare_parameter("scan_frame_id", "")  # pusty = dowolny niepusty
+        self.declare_parameter("geofence_polygon", [0.0])  # płaska x,y,x,y...
+        self.declare_parameter("geofence_margin_m", 0.5)
+        self.declare_parameter("vehicle_radius_m", 0.45)
+        self.declare_parameter("energy_reserve_pct", 30.0)
+        self.declare_parameter("scan_topic", "/scan")
         try:
             self.declare_parameter("use_sim_time", False)
         except Exception:
@@ -62,11 +74,38 @@ class MissionNode(Node):
                 f"waypoints: długość {len(flat)} nie jest wielokrotnością 3")
             flat = flat[:len(flat) - len(flat) % 3]
         wps = [tuple(flat[i:i + 3]) for i in range(0, len(flat), 3)]
+        poly_flat = [float(v) for v in
+                     self.get_parameter("geofence_polygon").value]
+        polygon = [(poly_flat[i], poly_flat[i + 1])
+                   for i in range(0, len(poly_flat) - 1, 2)] \
+            if len(poly_flat) >= 6 else None
         try:
-            self.mission = Mission(wps)
+            use_sim_time = bool(self.get_parameter("use_sim_time").value)
+        except Exception:
+            use_sim_time = False
+        self._require_gates = effective_require_gates(
+            self.get_parameter("require_gates").value, use_sim_time)
+        if self._require_gates and not bool(
+                self.get_parameter("require_gates").value):
+            self.get_logger().warn(
+                "require_gates=false zignorowane w REAL "
+                "(bramki AUTO niewylaczalne poza symulacja)")
+        self.gates = SafetyGates(
+            Geofence(polygon,
+                     margin_m=float(self.get_parameter("geofence_margin_m").value),
+                     vehicle_radius_m=float(
+                         self.get_parameter("vehicle_radius_m").value)),
+            reserve_pct=float(self.get_parameter("energy_reserve_pct").value),
+            expected_scan_frame=str(
+                self.get_parameter("scan_frame_id").value) or None)
+        try:
+            self.mission = Mission(
+                wps, gates=self.gates,
+                require_gates=self._require_gates)
         except ValueError as exc:
             self.get_logger().error(f"waypoints: {exc}")
-            self.mission = Mission([])
+            self.mission = Mission([], gates=self.gates,
+                                   require_gates=self.mission_require_gates())
         self._nav = ActionClient(
             self, NavigateToPose,
             str(self.get_parameter("nav_action_name").value))
@@ -85,14 +124,90 @@ class MissionNode(Node):
         self._cancel_pending = False
         self._cancel_confirmed = None
         self.create_subscription(String, "/ugv/events", self.on_event, 10)
+        self.create_subscription(
+            LaserScan, str(self.get_parameter("scan_topic").value),
+            self._on_scan, 10)
+        self.create_subscription(BatteryState, "/battery_state",
+                                 self._on_battery, 10)
+        self._tf_buffer = Buffer()
+        self._tf_listener = TransformListener(self._tf_buffer, self)
         self.pub_status = self.create_publisher(String, "/ugv/mission_status", 10)
         self.pub_events = self.create_publisher(String, "/ugv/events", 10)
         self.pub_stop = self.create_publisher(
             Twist, str(self.get_parameter("stop_topic").value), 10)
         self.pub_stop_cmd = self.create_publisher(String, "/ugv/stop_cmd", 10)
+        # Stan bramek dla niezależnej bramki wyjściowej AUTO w moście:
+        # most odcina każde źródło /cmd_vel przy ok=false/braku stanu.
+        self.pub_safety_gate = self.create_publisher(
+            String, "/ugv/safety_gate", 10)
         self.create_timer(1.0, self._tick)
         self.get_logger().info(f"Misja: {len(wps)} waypointów, stan idle")
+        self._publish_safety_gate()  # start: bramka zamknięta do pomiarów
         self.publish_status()
+
+    def mission_require_gates(self):
+        return self._require_gates
+
+    def _stamp_monotonic(self, stamp):
+        """Stempel pomiaru (zegar ROS) -> monotonic wg jego wieku.
+
+        None dla stempla zerowego/brakującego: pomiar bez czasu nie
+        odświeża bramki (fail-closed)."""
+        try:
+            stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if stamp_ns <= 0:
+            return None
+        age_s = (self.get_clock().now().nanoseconds - stamp_ns) / 1e9
+        return time.monotonic() - age_s
+
+    def _publish_safety_gate(self):
+        pub = getattr(self, "pub_safety_gate", None)
+        if pub is None:
+            return
+        try:
+            ok, reason = self.gates.check(time.monotonic())
+        except Exception:
+            ok, reason = False, "blad_oceny_bramki"
+        pub.publish(String(data=json.dumps({
+            "ok": bool(ok), "reason": reason, "source": "mission_gates",
+            "stamp": self.get_clock().now().nanoseconds / 1e9})))
+
+    def _on_scan(self, msg):
+        # Pełny LaserScan + stempel pomiaru; walidacja w SafetyGates
+        # (ranges/kąty/zakres/frame), sam odbiór wiadomości nie wystarcza.
+        now = time.monotonic()
+        self.gates.update_scan({
+            "ranges": list(msg.ranges),
+            "angle_min": msg.angle_min, "angle_max": msg.angle_max,
+            "angle_increment": msg.angle_increment,
+            "range_min": msg.range_min, "range_max": msg.range_max,
+            "frame_id": msg.header.frame_id,
+        }, now, stamp=self._stamp_monotonic(msg.header.stamp))
+        self._publish_safety_gate()
+
+    def _on_battery(self, msg):
+        # BatteryState.percentage to ułamek 0..1; >1/NaN odrzuca bramka,
+        # nie przeliczamy procentów 0..100 na ułamek.
+        now = time.monotonic()
+        self.gates.update_energy(
+            msg.percentage, now,
+            stamp=self._stamp_monotonic(msg.header.stamp))
+        self._publish_safety_gate()
+
+    def _update_localization(self):
+        try:
+            tf = self._tf_buffer.lookup_transform(
+                str(self.get_parameter("frame_id").value),
+                "base_footprint", rclpy.time.Time())
+            t = tf.transform.translation
+            # Stempel TF, nie czas lookupu: stary TF nie odświeża bramki.
+            self.gates.update_tf(
+                t.x, t.y, self._stamp_monotonic(tf.header.stamp),
+                time.monotonic())
+        except Exception:
+            pass  # brak TF = lokalizacja nieaktualna = bramka zamknięta
 
     # --- wejścia ---------------------------------------------------------
     def on_cmd(self, msg):
@@ -184,6 +299,12 @@ class MissionNode(Node):
         self._goal_seq += 1
         self._pending_goal = (self._goal_seq, index, waypoint)
         self._pending_since = time.monotonic()
+        self._update_localization()
+        self._publish_safety_gate()
+        if not self.mission.tick_gates():
+            self.get_logger().warn(
+                f"Bramka AUTO: {self.mission.blocked_reason}")
+            self._execute_actions()
         self._try_send_pending()
 
     def _try_send_pending(self):
@@ -351,6 +472,12 @@ class MissionNode(Node):
             self._execute_actions()
         elif change == "ok":
             self.mission.link_restored()  # bez auto-resume
+        self._update_localization()
+        self._publish_safety_gate()
+        if not self.mission.tick_gates():
+            self.get_logger().warn(
+                f"Bramka AUTO: {self.mission.blocked_reason}")
+            self._execute_actions()
         self._try_send_pending()
         timeout = float(self.get_parameter("goal_timeout_s").value)
         if timeout > 0 and self._goal_sent_at is not None \

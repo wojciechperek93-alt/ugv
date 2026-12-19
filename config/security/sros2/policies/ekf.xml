@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SROS2 enclave /ekf (węzeł ekf_filter_node): jedyny właściciel TF
+     odom->base_footprint; /odom z mostu + /imu/data -> /odom_filtered. -->
+<policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <enclaves>
+    <enclave path="/ekf">
+      <profiles>
+        <profile ns="/" node="ekf_filter_node">
+          <topics publish="ALLOW">
+            <topic>/odom_filtered</topic>
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/diagnostics</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/odom</topic>
+            <topic>/imu/data</topic>
+            <topic>/gps/fix</topic>
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

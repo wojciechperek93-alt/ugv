@@ -8,23 +8,68 @@ ros_adapter — status /ugv/status + /odom + /battery_state +
 /ugv/mission_cmd (String JSON), jawny STOP /ugv/stop_cmd (String JSON).
 Bez ROS 2 status = unavailable (nie udajemy danych), komendy = 503.
 
-Bezpieczeństwo:
-- Autoryzacja: UGV_OPERATOR_TOKEN (nagłówek X-UGV-Token albo
-  Authorization: Bearer ...). Z tokenem całe /api/* wymaga tokenu
-  (403 bez/zły). Bez tokenu serwer wolno bindować TYLKO na loopback —
-  dotyczy demo i real; bind poza loopback bez tokenu = odmowa startu.
+Bezpieczeństwo (CYBER-2/3/5 + A2):
+- Role z env (bez domyślnych haseł, porównanie timing-safe):
+  UGV_VIEWER_TOKEN = odczyt, UGV_OPERATOR_TOKEN = sterowanie/misje,
+  UGV_ADMIN_TOKEN = ustawienia/adresy kamer/odwołanie sesji.
+  Identyczne tokeny dwóch ról = błąd konfiguracji (App/main odrzuca,
+  fail-closed). Brak UGV_ADMIN_TOKEN = brak operacji admina: operator
+  NIE dziedziczy admina.
+- Bootstrap/rotacja/odwołanie sesji spójnie: POST /api/session
+  wymienia token roli (nagłówek X-UGV-Token / Bearer) na krótkotrwałą
+  sesję X-UGV-Session (TTL UGV_SESSION_TTL_S, domyślnie 900 s),
+  wiązaną z IP i odciskiem tokenu; ponowny bootstrap ze starą sesją
+  atomowo ją odwołuje (rotacja), rotacja/zmiana tokenu roli
+  unieważnia sesje wydane na stary token. DELETE /api/session =
+  własna, admin DELETE /api/sessions = wszystkie. Limit nieudanych
+  logowań per IP (UGV_LOGIN_MAX_FAILURES/UGV_LOGIN_WINDOW_S, 429).
+- Komendy ruchu tylko z ważną sesją operatora (teleop niezerowy,
+  mission start/resume; jawne demo loopback bez tokenów = sesja
+  demo operatora). Sam token roli ruchu nie wykonuje — najpierw
+  bootstrap sesji. STOP działa zawsze, także bez sesji i bez tokenu
+  (ścieżka priorytetowa, poza limitem logowań/równoległości; nadal
+  Origin/Referer zgodny z Host). Teleop zerowy też zawsze.
+- REAL wymaga uwierzytelnienia także na loopback; real bez żadnego
+  tokenu w env = odmowa startu (main) i odmowa operacji (role None),
+  poza STOP. Tylko jawne DEMO bez tokenów, z loopback i Host
+  loopback, dostaje rolę operator. Bind poza loopback wymaga
+  skonfigurowanego tokenu.
+- Ścieżki danych domyślnie poza repo: UGV_STATE_DIR >
+  XDG_STATE_HOME/ugv > ~/.local/state/ugv (brak HOME: /var/lib/ugv);
+  demo w podkatalogu demo. data.json/events.db/security.jsonl nie
+  powstają w repo przy braku env; jawne --data/--events-db /
+  UGV_OPERATOR_DATA/UGV_OPERATOR_EVENTS_DB mają pierwszeństwo.
+- POST/DELETE: Origin/Referer zgodny z Host (jeśli obecny), nagłówek
+  tokenu/sesji (CSRF), Content-Type application/json, body <= 64 KiB
+  (413), timeout odczytu, limit równoległości (503) z wyjątkiem STOP
+  (ścieżka priorytetowa). Metody tylko GET/POST/DELETE (405).
+  Teleop/misja z timestampem klienta (ts, s lub ms) starszym niż 2 s
+  albo z przyszłości są odrzucane.
+- Nagłówki CSP/nosniff/frame DENY/no-referrer/no-store na każdej
+  odpowiedzi. Dziennik security (operator/security.py): JSONL 0600
+  z rotacją, bez sekretów; stan ochrony w /api/status i
+  /api/diagnostics (security: auth_required/role/sessions/
+  failed_logins).
 - Bind: --host/--port > UGV_OPERATOR_HOST/UGV_OPERATOR_PORT >
   127.0.0.1:8080 (real i demo).
 - Teleop tylko przy aktywnym RC (rc_ok ze statusu mostu, brak pola =
   False), komenda wygasa po 0,4 s bez odświeżenia (deadman).
-- STOP zawsze dostępny (z tokenem, jeśli ustawiony) i zatrzaskuje się;
+- STOP zawsze dostępny (też bez sesji/tokenu) i zatrzaskuje się;
   w real reset dopiero po potwierdzeniu neutralnego stanu. Brak
   samowznowienia misji po stopie/awarii; start przy zatrzasku = 403.
 - Monitoring/harmonogramy (M5) działają w demo i w real.
+- POWER (Issue #3): status zasilania SBC ze świeżością w /api/status
+  (pole power) i zakładce Zasilanie; wake/shutdown/restart/harmonogram
+  wake przez /api/power/* z nonce+idempotencją. W DEMO działa mock
+  kontrolera domowego; w REAL adapter jest jawnie nieaktywny bez
+  konfiguracji (503) — autorytetem przy wyłączonym SBC jest osobny
+  kontroler domowy power/home_controller.py (role wake/shutdown/
+  view/admin, VPN). Wake nie uzbraja; wyłączenie nie jest E-stopem.
 
 Uruchomienie: python3 operator/server.py [--host H] [--port 8080] [--real]
 """
-import argparse, hmac, ipaddress, json, math, os, sys, threading, time
+import argparse, base64, hashlib, hmac, ipaddress, json, math, os, re
+import sys, threading, time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,10 +85,45 @@ from ros_adapter import validate_waypoints  # noqa: E402
 import diagnostics as diag_mod  # noqa: E402
 import ptz as ptz_mod  # noqa: E402
 import demo_camera  # noqa: E402
+import security as sec_mod  # noqa: E402
+sys.path.insert(0, str(ROOT))
+from power.power_controller import (  # noqa: E402
+    PowerController, PowerError, ReplayGuard, create_adapter)
 
 DEADMAN_S = 0.4
-DATA = Path(__file__).parent / "data.json"
 TOKEN_HEADER = "X-UGV-Token"
+SESSION_HEADER = "X-UGV-Session"
+ROLES = {"viewer": 1, "operator": 2, "admin": 3}
+MAX_BODY_BYTES = 64 * 1024
+COMMAND_MAX_AGE_S = 2.0
+COMMAND_MAX_FUTURE_S = 0.5  # tolerancja skew zegara klienta
+
+
+def _env_num(name, default, lo, hi, cast=int):
+    try:
+        return max(lo, min(hi, cast(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def resolve_state_dir(env=None, real=False):
+    """Domyślny katalog danych panelu, zawsze poza repo:
+    UGV_STATE_DIR (dokładnie ten katalog) > XDG_STATE_HOME/ugv >
+    ~/.local/state/ugv > /var/lib/ugv (brak HOME). Demo bez jawnego
+    UGV_STATE_DIR używa podkatalogu demo (nie miesza się z REAL)."""
+    env = os.environ if env is None else env
+    explicit = env.get("UGV_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    base = sec_mod.default_state_dir(env)
+    return base if real else base / "demo"
+
+
+def default_data_paths(env=None, real=False):
+    """(data.json, events.db, security.jsonl) w katalogu stanu."""
+    state = resolve_state_dir(env=env, real=real)
+    return state / "data.json", state / "events.db", \
+        state / "security.jsonl"
 
 
 class ApiError(Exception):
@@ -86,8 +166,9 @@ def resolve_bind(host_cli=None, port_cli=None, real=False, token=None,
         raise ValueError(f"port poza zakresem: {port}")
     if not token and not is_loopback(host):
         raise ValueError(
-            f"bind {host} poza loopback wymaga UGV_OPERATOR_TOKEN "
-            f"({'real' if real else 'demo'} bez tokenu tylko localhost)")
+            f"bind {host} poza loopback wymaga tokenu roli "
+            f"(UGV_OPERATOR_TOKEN/UGV_ADMIN_TOKEN/UGV_VIEWER_TOKEN; "
+            f"{'real' if real else 'demo'} bez tokenu tylko localhost)")
     return host, port
 
 
@@ -217,22 +298,72 @@ class App:
     """Logika panelu niezależna od HTTP (testowalna z fake adapterem)."""
 
     def __init__(self, real=False, adapter=None, token=None,
-                 data_path=None, events_path=None, monitor=None):
+                 data_path=None, events_path=None, monitor=None,
+                 viewer_token=None, admin_token=None, session_ttl=None,
+                 login_max_failures=None, login_window_s=None,
+                 security_log_path=None, max_concurrent=None, env=None,
+                 power_controller=None):
         self.real = real
-        # token=None -> z env; token="" -> świadomie bez tokenu (testy/demo)
-        self.token = os.environ.get("UGV_OPERATOR_TOKEN", "") \
+        self._env = os.environ if env is None else env
+        # token=None -> z env; token="" -> świadomie bez tokenu operatora
+        # (testy/demo). Analogicznie viewer_token/admin_token.
+        self.token = self._env.get("UGV_OPERATOR_TOKEN", "") \
             if token is None else token
+        self.viewer_token = self._env.get("UGV_VIEWER_TOKEN", "") \
+            if viewer_token is None else viewer_token
+        self.admin_token = self._env.get("UGV_ADMIN_TOKEN", "") \
+            if admin_token is None else admin_token
+        self._validate_role_tokens(self._configured_tokens())
+        # Ścieżki danych: jawny argument > env > katalog stanu poza
+        # repo (UGV_STATE_DIR/XDG/~/.local/state/ugv[/demo]); nigdy
+        # operator/data.json ani operator/events.db z domyślnej ścieżki.
+        _def_data, _def_events, _def_seclog = default_data_paths(
+            env=self._env, real=real)
+        self.state_dir = _def_data.parent
+        self.data_path = Path(data_path or
+                              self._env.get("UGV_OPERATOR_DATA") or
+                              _def_data)
+        self.events_path = Path(events_path or
+                                self._env.get("UGV_OPERATOR_EVENTS_DB") or
+                                _def_events)
+        self.session_ttl = session_ttl if session_ttl is not None else \
+            _env_num("UGV_SESSION_TTL_S", 900, 1, 86400)
+        self.sessions = sec_mod.SessionStore(self.session_ttl)
+        self.login_limiter = sec_mod.LoginRateLimiter(
+            login_max_failures if login_max_failures is not None else
+            _env_num("UGV_LOGIN_MAX_FAILURES", 10, 1, 1000),
+            login_window_s if login_window_s is not None else
+            _env_num("UGV_LOGIN_WINDOW_S", 300, 1, 86400))
+        if security_log_path is None and \
+                not self._env.get("UGV_SECURITY_LOG"):
+            # jawna baza zdarzeń (testy): log obok niej; inaczej
+            # katalog stanu. Nigdy repo.
+            security_log_path = (self.events_path.parent /
+                                 "security.jsonl") if events_path or \
+                self._env.get("UGV_OPERATOR_EVENTS_DB") else _def_seclog
+        self.security_log = sec_mod.SecurityLog(
+            security_log_path, env=self._env)
+        self.max_concurrent = max_concurrent if max_concurrent is not None \
+            else _env_num("UGV_MAX_CONCURRENT", 16, 1, 256)
+        self.request_semaphore = threading.BoundedSemaphore(
+            self.max_concurrent)
+        self._last_teleop_log = 0.0
         self.vehicle = None if real else DemoVehicle()
+        # POWER: DEMO = mock kontrolera domowego (niezależny od demo
+        # pojazdu); REAL = jawnie nieaktywny bez konfiguracji —
+        # właściwy kontroler domowy działa poza SBC
+        # (power/home_controller.py).
+        self.power = power_controller or PowerController(
+            create_adapter("real" if real else "demo"))
+        self.power_replay = ReplayGuard()
         self.adapter = adapter
         if real and self.adapter is None:
             from ros_adapter import RosAdapter
             self.adapter = RosAdapter()
         # M5: historia zdarzeń + reguły/powiadomienia + harmonogramy
         self.monitor = monitor or Monitor(
-            EventStore(events_path or Path(__file__).parent / "events.db"),
-            Notifier())
-        self.scheduler = Scheduler(
-            state_path=events_path or Path(__file__).parent / "events.db")
+            EventStore(self.events_path), Notifier())
+        self.scheduler = Scheduler(state_path=self.events_path)
         self.ros_events = None
         if real:
             # Restart panelu REAL: zatrzask STOP od startu, bez
@@ -253,7 +384,6 @@ class App:
             except Exception:
                 pass
         self.monitor.emit("system", "Panel operatora uruchomiony")
-        self.data_path = Path(data_path) if data_path else DATA
         self.store = {"schedules": [], "settings": dict(SETTINGS_DEFAULTS)}
         if self.data_path.exists():
             try:
@@ -270,29 +400,221 @@ class App:
         self._monitor_sig_t = 0.0
 
     def save(self):
+        parent_existed = self.data_path.parent.exists()
+        self.data_path.parent.mkdir(parents=True, exist_ok=True)
+        if not parent_existed:
+            try:
+                os.chmod(self.data_path.parent, 0o700)
+            except OSError:
+                pass
         self.data_path.write_text(
             json.dumps(self.store, ensure_ascii=False, indent=1))
+        try:
+            os.chmod(self.data_path, 0o600)
+        except OSError:
+            pass
 
-    def role(self, headers):
-        """Rola: 'operator' (sterowanie), 'viewer' (tylko podgląd GET)
-        albo None. Tokeny wyłącznie z env: UGV_OPERATOR_TOKEN,
-        UGV_VIEWER_TOKEN. Bez tokenów (loopback/demo) rola operator."""
-        viewer = os.environ.get("UGV_VIEWER_TOKEN", "")
-        if not self.token and not viewer:
-            return "operator"
+    # -- uwierzytelnienie / role ----------------------------------------
+    def _configured_tokens(self):
+        return {"admin": self.admin_token, "operator": self.token,
+                "viewer": self.viewer_token}
+
+    @staticmethod
+    def _validate_role_tokens(tokens):
+        """Identyczne tokeny dwóch ról = błąd konfiguracji
+        (fail-closed): jeden sekret nie może dawać dwóch ról ani
+        podnosić niższej roli do wyższej."""
+        seen = {}
+        for role, value in tokens.items():
+            if not value:
+                continue
+            for other_role, other in seen.items():
+                if hmac.compare_digest(str(value), str(other)):
+                    raise ValueError(
+                        f"tokeny ról {other_role} i {role} są identyczne "
+                        "— każda rola wymaga odrębnego tokenu "
+                        "(UGV_VIEWER_TOKEN/UGV_OPERATOR_TOKEN/"
+                        "UGV_ADMIN_TOKEN)")
+            seen[role] = value
+
+    def rotate_tokens(self, viewer_token=None, operator_token=None,
+                      admin_token=None):
+        """Rotacja tokenów ról (None = bez zmian, "" = usunięcie):
+        waliduje odrębność, a sesje ról, których token się zmienił,
+        odwołuje. Zwraca liczbę odwołanych sesji."""
+        new = self._configured_tokens()
+        for role, value in (("viewer", viewer_token),
+                            ("operator", operator_token),
+                            ("admin", admin_token)):
+            if value is not None:
+                new[role] = value
+        self._validate_role_tokens(new)
+        changed = [role for role in new
+                   if new[role] != self._configured_tokens()[role]]
+        self.viewer_token = new["viewer"]
+        self.token = new["operator"]
+        self.admin_token = new["admin"]
+        revoked = sum(self.sessions.revoke_role(role) for role in changed)
+        if changed:
+            self.sec_log("config_change", what="token_rotation",
+                         roles=",".join(sorted(changed)),
+                         revoked_sessions=revoked)
+        return revoked
+
+    @property
+    def auth_required(self):
+        """REAL zawsze; DEMO tylko gdy skonfigurowano jakikolwiek token."""
+        return self.real or any(self._configured_tokens().values())
+
+    @property
+    def _demo_implicit(self):
+        return not self.real and not any(self._configured_tokens().values())
+
+    def _token_role(self, given):
+        if not given:
+            return None
+        matched = None
+        # porównaj ze wszystkimi tokenami (timing-safe, bez wycieku roli)
+        for role, configured in self._configured_tokens().items():
+            if configured and hmac.compare_digest(
+                    str(given), str(configured)):
+                matched = role
+        return matched
+
+    def _role_fingerprint(self, role):
+        """Odcisk bieżącego tokenu roli do wiązania sesji; demo bez
+        tokenów ma stały odcisk demo (po ustawieniu tokenu sesje demo
+        przestają działać)."""
+        configured = self._configured_tokens().get(role)
+        if configured:
+            return sec_mod.SessionStore.credential_fingerprint(configured)
+        if role == "operator" and self._demo_implicit:
+            return sec_mod.SessionStore.credential_fingerprint(
+                "ugv-demo-implicit-operator")
+        return None
+
+    @staticmethod
+    def _given_token(headers):
         given = headers.get(TOKEN_HEADER) or ""
         if not given:
             auth = headers.get("Authorization") or ""
             given = auth[7:] if auth.lower().startswith("bearer ") else ""
-        if self.token and given and hmac.compare_digest(given, self.token):
-            return "operator"
-        if viewer and given and hmac.compare_digest(given, viewer):
-            return "viewer"
-        return None
+        return given
 
-    def authorized(self, headers, write=False):
-        r = self.role(headers)
-        return r == "operator" if write else r is not None
+    def authenticate(self, headers, client_ip=None, host=None):
+        """{role, method} — sesja ma pierwszeństwo i nie ma fallbacku
+        na token (utrata/odwołanie sesji = brak sterowania). Sesja
+        działa tylko z IP bootstrapu i dopóki token jej roli się nie
+        zmienił (rotacja tokenu = odwołanie sesji). Jawne demo bez
+        tokenów: operator tylko z loopback i dla Host loopback
+        (ochrona przed DNS-rebinding). REAL bez tokenów: zawsze None."""
+        session_id = headers.get(SESSION_HEADER) or ""
+        if session_id:
+            entry = self.sessions.lookup_entry(session_id, ip=client_ip)
+            if entry is not None:
+                bound = entry.get("fingerprint")
+                current = self._role_fingerprint(entry["role"])
+                if bound is not None and (current is None or
+                                          not hmac.compare_digest(
+                                              str(bound), str(current))):
+                    self.sessions.revoke(session_id)
+                    entry = None
+            role = entry["role"] if entry else None
+            return {"role": role,
+                    "method": "session" if role else "session_invalid"}
+        given = self._given_token(headers)
+        if given:
+            role = self._token_role(given)
+            return {"role": role,
+                    "method": "token" if role else "token_invalid"}
+        if self._demo_implicit:
+            ip_ok = client_ip is None or is_loopback(str(client_ip))
+            host_name = re.sub(r":\d+$", "", str(host or "")).strip("[]")
+            host_ok = host is None or host_name in (
+                "localhost", "::1") or is_loopback(host_name)
+            if ip_ok and host_ok:
+                return {"role": "operator", "method": "demo"}
+        return {"role": None, "method": "none"}
+
+    def role(self, headers, client_ip=None, host=None):
+        return self.authenticate(headers, client_ip, host)["role"]
+
+    def role_satisfies(self, role, min_role):
+        """Ścisła hierarchia ról: operator NIE jest adminem, także gdy
+        UGV_ADMIN_TOKEN nie jest ustawiony (brak admina = brak
+        operacji admina)."""
+        if role is None:
+            return False
+        return ROLES.get(role, 0) >= ROLES[min_role]
+
+    def authorized(self, headers, write=False, min_role=None,
+                   client_ip=None, host=None):
+        role = self.role(headers, client_ip, host)
+        if min_role is None:
+            min_role = "operator" if write else "viewer"
+        return self.role_satisfies(role, min_role)
+
+    def security_status(self, role=None):
+        return {
+            "auth_required": self.auth_required,
+            "role": role,
+            "sessions": self.sessions.count(),
+            "failed_logins": self.login_limiter.recent_count(),
+            "failed_logins_total": self.login_limiter.total_failures,
+            "demo_implicit_operator": self._demo_implicit,
+            "admin_configured": bool(self.admin_token),
+            "session_ttl_s": self.session_ttl,
+        }
+
+    def sec_log(self, event, **fields):
+        """Dziennik security; awaria logu nigdy nie blokuje operacji
+        (w szczególności STOP)."""
+        try:
+            return self.security_log.log(event, **fields)
+        except Exception:
+            return False
+
+    # -- POWER (wake/shutdown/restart/harmonogram wake) ----------------
+    def power_status(self):
+        """Status POWER ze świeżością; REAL bez konfiguracji jawnie
+        nieaktywny (inactive_reason), bez fałszywego online."""
+        return self.power.refresh()
+
+    def power_command(self, action, data, actor="operator"):
+        """Komenda POWER z ochroną replay/duplikat (nonce + okno
+        czasu + idempotency_key), jak w kontrolerze domowym."""
+        data = data or {}
+        try:
+            verdict, cached = self.power_replay.check(
+                actor, f"power_{action}", data.get("nonce"),
+                data.get("ts"), data.get("idempotency_key"))
+        except PowerError as exc:
+            raise ApiError(exc.http_status, exc.message,
+                           {"code": exc.code,
+                            "power": self.power.status()}) from None
+        if verdict == "duplicate":
+            return {**cached, "duplicate": True}
+        try:
+            if action == "schedule":
+                entries = self.power.set_schedule(
+                    data.get("schedule"))
+                result = {"ok": True, "schedule": entries,
+                          "power": self.power.status()}
+            elif action in ("wake", "shutdown", "restart"):
+                fn = getattr(self.power, action)
+                result = {"ok": True, "power": fn(actor=actor)}
+            else:
+                raise ApiError(404, f"nieznana komenda POWER: {action}")
+        except PowerError as exc:
+            raise ApiError(exc.http_status, exc.message,
+                           {"code": exc.code,
+                            "power": self.power.status()}) from None
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.power_replay.record_result(
+            actor, f"power_{action}", data.get("idempotency_key"),
+            result)
+        return result
 
     def status(self):
         if self.real:
@@ -321,6 +643,8 @@ class App:
             st["active_alerts"] = len(self.monitor.store.active_alerts())
         except Exception:
             st["active_alerts"] = None
+        st["security"] = self.security_status()
+        st["power"] = self.power_status()
         return st
 
     def map_data(self):
@@ -349,7 +673,7 @@ class App:
                          "snapshot_url": f"/api/demo/camera/{i}.png",
                          "error": None}
             else:
-                probe = ptz_mod.probe_url(url) if url else {
+                probe = ptz_mod.probe_url(url, camera=i) if url else {
                     "available": False, "configured": False,
                     "error": "brak adresu"}
             out[f"camera{i}"] = {
@@ -359,24 +683,48 @@ class App:
         self._camera_probe, self._camera_probe_t = out, now
         return out
 
-    def diagnostics(self):
-        return diag_mod.build_diagnostics(
+    def diagnostics(self, role=None):
+        out = diag_mod.build_diagnostics(
             self.status(), self.store["settings"],
             cameras=self.cameras_status(),
             disk_path=self.monitor.store.path)
+        out["security"] = self.security_status(role)
+        return out
 
     def demo_person_event(self):
-        """DEMO: zdarzenie 'Wykryto osobę' z klatką dowodową z
-        symulowanej kamery (evidence = snapshot demo)."""
+        """DEMO: zdarzenie 'Wykryto osobę' z nieruchomą klatką z chwili
+        alarmu, zapisaną do prywatnego katalogu dowodów (jak REAL) —
+        nie link do bieżącego strumienia, który zmienia się po alarmie."""
         if self.real:
             raise ApiError(404, "demo/person niedostępne w trybie real")
+        now = time.time()
+        frame = demo_camera.render_frame(1, t=now)
+        ev_dir = Path(os.environ.get(
+            "UGV_EVIDENCE_DIR",
+            Path.home() / ".local" / "share" / "ugv" / "evidence"))
+        name = (time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+                + f"-{int(now * 1000) % 1000:03d}-demo-osoba.png")
+        try:
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(ev_dir, 0o700)
+            except OSError:
+                pass
+            fd = os.open(ev_dir / name,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, frame)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise ApiError(500, f"zapis klatki dowodowej nieudany: {exc}")
         return self.monitor.emit(
             "person_detected",
             "Wykryto osobę (DEMO — symulacja, kamera 1)",
             payload={"class": "osoba", "confidence": 0.92,
                      "uncertainty": 0.08, "source": "demo",
                      "location": None, "location_available": False,
-                     "evidence": {"image_url": "/api/demo/camera/1.png",
+                     "evidence": {"image_url": f"/api/evidence/{name}",
                                   "source": "demo"}})
 
     def ack_alert(self, event_id, action="ack", minutes=15):
@@ -395,6 +743,34 @@ class App:
                 "active_alerts": self.monitor.store.active_alerts()}
 
     # -- komendy ---------------------------------------------------------
+    @staticmethod
+    def check_freshness(data):
+        """Timestamp klienta (ts/timestamp/client_ts, s albo ms), jeśli
+        podany, musi być świeży: <=2 s wstecz, nie z przyszłości
+        (tolerancja skew 0,5 s). Brak timestampu = kompatybilność."""
+        raw = None
+        for key in ("ts", "timestamp", "client_ts"):
+            if isinstance(data, dict) and data.get(key) is not None:
+                raw = data[key]
+                break
+        if raw is None:
+            return
+        try:
+            ts = float(raw)
+        except (TypeError, ValueError):
+            raise ApiError(400, "timestamp komendy musi być liczbą") \
+                from None
+        if not math.isfinite(ts):
+            raise ApiError(400, "timestamp komendy musi być skończony")
+        if ts > 1e11:  # milisekundy
+            ts /= 1000.0
+        age = time.time() - ts
+        if age > COMMAND_MAX_AGE_S:
+            raise ApiError(409, f"komenda przeterminowana "
+                                f"({age:.1f} s > {COMMAND_MAX_AGE_S} s)")
+        if age < -COMMAND_MAX_FUTURE_S:
+            raise ApiError(409, "timestamp komendy z przyszłości")
+
     def stop(self):
         """STOP: demo zatrzask lokalny; real publikacja + zatrzask adaptera.
         Zwraca (kod HTTP, body): 200 potwierdzony, 202 opublikowany bez
@@ -606,41 +982,267 @@ APP = None
 HTML = (Path(__file__).parent / "index.html").read_text(encoding="utf-8")
 
 
+def _csp_header():
+    """CSP z hashami inline script/style z index.html (bez
+    'unsafe-inline' dla skryptów); kamery LAN jako img http(s),
+    dowód jako blob:. Inline handlery onerror usunięte z UI."""
+    def hashes(tag):
+        out = []
+        for block in re.findall(rf"<{tag}>(.*?)</{tag}>", HTML, re.S):
+            digest = hashlib.sha256(block.encode()).digest()
+            out.append("'sha256-" +
+                       base64.b64encode(digest).decode() + "'")
+        return " ".join(out) or "'unsafe-inline'"
+    return ("default-src 'self'; "
+            f"script-src 'self' {hashes('script')}; "
+            f"style-src 'self' {hashes('style')}; "
+            "img-src 'self' http: https: blob: data:; "
+            "connect-src 'self'; object-src 'none'; base-uri 'none'; "
+            "frame-ancestors 'none'; form-action 'self'")
+
+
+CSP_HEADER = _csp_header()
+# endpoint POST -> minimalna rola (admin >= operator >= viewer;
+# operator NIE jest adminem). /api/stop i ruch teleop/misji mają
+# osobne reguły w _post (STOP zawsze, ruch tylko z sesją).
+POST_ROLES = {
+    "/api/stop/reset": "operator",
+    "/api/teleop": "operator", "/api/mission": "operator",
+    "/api/schedules": "operator", "/api/events": "operator",
+    "/api/alerts/ack": "operator", "/api/ptz": "operator",
+    "/api/settings": "admin", "/api/demo/person": "operator",
+    "/api/demo/rc": "operator",
+    "/api/power/wake": "operator", "/api/power/shutdown": "operator",
+    "/api/power/restart": "operator", "/api/power/schedule": "operator",
+}
+
+
 def make_handler(app):
+    denied_log_times = {}
+    teleop_log_time = [0.0]
+
     class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            try:  # timeout odczytu żądania (slow-loris), nie tylko body
+                self.connection.settimeout(15)
+            except OSError:
+                pass
+
         def log_message(self, *a): pass
 
-        def send_json(self, obj, code=200):
+        # -- odpowiedzi z nagłówkami bezpieczeństwa ----------------------
+        def _security_headers(self):
+            self.send_header("Content-Security-Policy", CSP_HEADER)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+
+        def send_json(self, obj, code=200, extra_headers=None):
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type",
+                             "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers(); self.wfile.write(body)
+            self._security_headers()
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
-        def _authorized_or_403(self, write=False):
-            if app.authorized(self.headers, write=write):
-                return True
-            self.send_json(
-                {"ok": False,
-                 "error": f"brak lub zły token operatora "
-                          f"(nagłówek {TOKEN_HEADER})"}, 403)
-            return False
+        def send_bytes(self, body, ctype, code=200):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(body)
 
-        def do_GET(self):
-            path = urlparse(self.path).path
-            if path in ("/", "/index.html"):
-                body = HTML.encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers(); self.wfile.write(body)
+        # -- pomocnicze --------------------------------------------------
+        @property
+        def client_ip(self):
+            return self.client_address[0] if self.client_address else None
+
+        def _log_denied(self, path, reason, role=None):
+            key = (self.client_ip, path, reason)
+            now = time.monotonic()
+            if now - denied_log_times.get(key, 0) < 10:
                 return
+            denied_log_times[key] = now
+            app.sec_log("denied", ip=self.client_ip, path=path,
+                        reason=reason, role=role)
+
+        def _origin_host_ok(self, path):
+            """POST/DELETE: Origin/Referer (jeśli obecny) zgodny z Host."""
+            host = (self.headers.get("Host") or "").strip()
+            if not host or any(c in host for c in " \t\r\n/@"):
+                self._log_denied(path, "bad_host")
+                self.send_json({"ok": False, "error": "zły nagłówek Host"},
+                               400)
+                return False
+            for header in ("Origin", "Referer"):
+                value = self.headers.get(header)
+                if not value:
+                    continue
+                parsed = urlparse(value)
+                if parsed.scheme not in ("http", "https") or \
+                        (parsed.netloc or "").lower() != host.lower():
+                    self._log_denied(path, f"foreign_{header.lower()}")
+                    self.send_json(
+                        {"ok": False,
+                         "error": f"{header} niezgodny z Host (CSRF)"}, 403)
+                    return False
+            return True
+
+        def _require(self, min_role, path):
+            """Auth per operacja; zwraca auth dict albo None (odpowiedź
+            już wysłana). Zły token liczy się do limitu logowań; poprawny
+            token/sesja zawsze przechodzi (STOP nie jest blokowany
+            limitem prób z tego IP)."""
+            auth = app.authenticate(self.headers, self.client_ip,
+                                    self.headers.get("Host"))
+            if app.role_satisfies(auth["role"], min_role):
+                return auth
+            if auth["method"] == "token_invalid":
+                if app.login_limiter.is_limited(self.client_ip):
+                    self._log_denied(path, "login_rate_limited")
+                    self.send_json(
+                        {"ok": False,
+                         "error": "za dużo nieudanych prób logowania — "
+                                  "spróbuj później"}, 429,
+                        {"Retry-After": str(app.login_limiter.window_s)})
+                    return None
+                app.login_limiter.record_failure(
+                    self.client_ip, app._given_token(self.headers))
+                app.sec_log("login_fail", ip=self.client_ip, path=path)
+            else:
+                self._log_denied(path, auth["method"], auth["role"])
+            self.send_json(
+                {"ok": False, "auth_error": auth["role"] is None,
+                 "error": f"brak lub zły token / brak uprawnień "
+                          f"(wymagana rola {min_role}; nagłówek "
+                          f"{TOKEN_HEADER} albo {SESSION_HEADER})"}, 403)
+            return None
+
+        def _read_json_body(self, path):
+            """Content-Type/limit/timeout; zwraca dict albo None."""
+            ctype = (self.headers.get("Content-Type") or "") \
+                .split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._log_denied(path, "bad_content_type")
+                self.send_json(
+                    {"ok": False,
+                     "error": "Content-Type musi być application/json"},
+                    415)
+                return None
+            if self.headers.get("Transfer-Encoding"):
+                self.send_json({"ok": False,
+                                "error": "Transfer-Encoding niedozwolone"},
+                               400)
+                return None
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except (TypeError, ValueError):
+                length = -1
+            if length < 0:
+                self.send_json({"ok": False, "error": "zły Content-Length"},
+                               400)
+                return None
+            if length > MAX_BODY_BYTES:
+                self.close_connection = True
+                self._log_denied(path, "body_too_large")
+                self.send_json(
+                    {"ok": False,
+                     "error": f"body przekracza {MAX_BODY_BYTES} B"}, 413)
+                return None
+            try:
+                self.connection.settimeout(5)
+                raw = self.rfile.read(length) if length else b""
+            except (TimeoutError, OSError):
+                self.send_json({"ok": False,
+                                "error": "timeout odczytu body"}, 408)
+                return None
+            finally:
+                try:
+                    self.connection.settimeout(30)
+                except OSError:
+                    pass
+            try:
+                data = json.loads(raw or b"{}")
+                if not isinstance(data, dict):
+                    raise ValueError("body musi być obiektem JSON")
+            except Exception:
+                self.send_json({"ok": False, "error": "bad json"}, 400)
+                return None
+            return data
+
+        # -- routing ------------------------------------------------------
+        def _handle(self, method):
+            path = urlparse(self.path).path
+            # STOP: osobna ścieżka priorytetowa, poza limitem równoległości
+            priority = method == "POST" and path == "/api/stop"
+            acquired = False
+            if not priority:
+                acquired = app.request_semaphore.acquire(blocking=False)
+                if not acquired:
+                    return self.send_json(
+                        {"ok": False,
+                         "error": "panel przeciążony — spróbuj ponownie"},
+                        503, {"Retry-After": "1"})
+            try:
+                try:
+                    self.connection.settimeout(30)
+                except OSError:
+                    pass
+                if method == "GET":
+                    self._get(path)
+                elif method == "POST":
+                    self._post(path)
+                else:
+                    self._delete(path)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                if acquired:
+                    app.request_semaphore.release()
+
+        def do_GET(self): self._handle("GET")
+        def do_POST(self): self._handle("POST")
+        def do_DELETE(self): self._handle("DELETE")
+
+        def _method_not_allowed(self):
+            path = urlparse(self.path).path
+            self._log_denied(path, "method_not_allowed")
+            self.send_json({"ok": False, "error": "method not allowed"},
+                           405, {"Allow": "GET, POST, DELETE"})
+
+        do_PUT = do_PATCH = do_HEAD = do_OPTIONS = do_TRACE = \
+            lambda self: self._method_not_allowed()
+
+        def _get(self, path):
+            if path in ("/", "/index.html"):
+                return self.send_bytes(HTML.encode(),
+                                       "text/html; charset=utf-8")
             if not path.startswith("/api/"):
-                return self.send_json({"ok": False, "error": "not found"}, 404)
-            if not self._authorized_or_403():
+                return self.send_json({"ok": False, "error": "not found"},
+                                      404)
+            if app.real and path.startswith("/api/demo/camera/"):
+                # REAL: brak fałszywego feedu (404 także bez auth —
+                # nie ujawnia żadnych danych pojazdu)
+                return self.send_json(
+                    {"ok": False,
+                     "error": "brak obrazu: kamery demo niedostępne "
+                              "w trybie real"}, 404)
+            auth = self._require("viewer", path)
+            if auth is None:
                 return
             if path == "/api/status":
-                self.send_json(app.status())
+                st = app.status()
+                st["security"] = app.security_status(auth["role"])
+                self.send_json(st)
             elif path == "/api/config":
                 self.send_json(app.store)
             elif path == "/api/events":
@@ -648,7 +1250,8 @@ def make_handler(app):
                 try:
                     limit = max(1, min(1000, int(q.get("limit", [100])[0])))
                 except ValueError:
-                    return self.send_json({"ok": False, "error": "zły limit"}, 400)
+                    return self.send_json({"ok": False,
+                                           "error": "zły limit"}, 400)
                 self.send_json({"events": app.monitor.store.list(
                     limit=limit, kind=q.get("kind", [None])[0],
                     min_priority=q.get("min_priority", [None])[0])})
@@ -659,7 +1262,7 @@ def make_handler(app):
             elif path == "/api/alerts":
                 self.send_json({"alerts": app.monitor.store.active_alerts()})
             elif path == "/api/diagnostics":
-                self.send_json(app.diagnostics())
+                self.send_json(app.diagnostics(role=auth["role"]))
             elif path == "/api/cameras":
                 self.send_json({"cameras": app.cameras_status()})
             elif path.startswith("/api/evidence/"):
@@ -681,35 +1284,21 @@ def make_handler(app):
                 body = fpath.read_bytes()
                 ctype = {".jpg": "image/jpeg", ".png": "image/png"}.get(
                     fpath.suffix.lower(), "application/octet-stream")
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "private, no-store")
-                self.end_headers(); self.wfile.write(body)
+                self.send_bytes(body, ctype)
             elif path.startswith("/api/demo/camera/"):
-                # Symulowane kamery tylko w DEMO; REAL = 404 (brak obrazu).
-                if app.real:
-                    return self.send_json(
-                        {"ok": False,
-                         "error": "brak obrazu: kamery demo niedostępne "
-                                  "w trybie real"}, 404)
                 name = path[len("/api/demo/camera/"):]
                 cam, _, ext = name.partition(".")
                 if cam not in ("1", "2") or ext not in ("png", "mjpeg"):
-                    return self.send_json({"ok": False, "error": "not found"}, 404)
+                    return self.send_json({"ok": False,
+                                           "error": "not found"}, 404)
                 if ext == "png":
-                    body = demo_camera.render_frame(int(cam))
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers(); self.wfile.write(body)
-                    return
+                    return self.send_bytes(
+                        demo_camera.render_frame(int(cam)), "image/png")
                 self.send_response(200)
                 self.send_header(
                     "Content-Type",
                     "multipart/x-mixed-replace; boundary=ugvdemo")
-                self.send_header("Cache-Control", "no-store")
+                self._security_headers()
                 self.end_headers()
                 try:
                     while True:
@@ -726,44 +1315,195 @@ def make_handler(app):
             elif path == "/api/ptz/status":
                 self.send_json({"ptz": ptz_mod.ptz_status(
                     app.store["settings"])})
+            elif path == "/api/power/status":
+                self.send_json({"ok": True,
+                                "power": app.power_status()})
+            elif path == "/api/power/schedule":
+                self.send_json({"ok": True,
+                                "schedule": app.power.schedule})
             else:
                 self.send_json({"ok": False, "error": "not found"}, 404)
 
-        def do_POST(self):
-            path = urlparse(self.path).path
-            if not path.startswith("/api/"):
-                return self.send_json({"ok": False, "error": "not found"}, 404)
-            if not self._authorized_or_403(write=True):
+        def _post_session(self, path):
+            """POST /api/session: token roli -> krótkotrwała sesja."""
+            if app.login_limiter.is_limited(self.client_ip):
+                self._log_denied(path, "login_rate_limited")
+                return self.send_json(
+                    {"ok": False,
+                     "error": "za dużo nieudanych prób logowania — "
+                              "spróbuj później"}, 429,
+                    {"Retry-After": str(app.login_limiter.window_s)})
+            data = self._read_json_body(path)
+            if data is None:
                 return
+            given = app._given_token(self.headers) or \
+                str(data.get("token") or "")
+            role = app._token_role(given) if given else None
+            if role is None and not given:
+                # jawne demo bez tokenów: sesja operatora z loopback
+                # (stara sesja w nagłówku = rotacja, nie przeszkoda)
+                auth = app.authenticate({}, self.client_ip,
+                                        self.headers.get("Host"))
+                if auth["method"] == "demo":
+                    role = auth["role"]
+            if role is None:
+                app.login_limiter.record_failure(self.client_ip, given)
+                app.sec_log("login_fail", ip=self.client_ip, path=path)
+                return self.send_json(
+                    {"ok": False, "error": "brak lub zły token roli"}, 403)
+            # Rotacja: bootstrap z tokenem przy ważnej sesji tej samej
+            # roli atomowo odwołuje starą sesję. Zły token starej
+            # sesji nie odwołuje; token innej roli jej nie rotuje.
+            old_id = self.headers.get(SESSION_HEADER) or ""
+            old = app.sessions.lookup_entry(old_id, ip=self.client_ip) \
+                if old_id else None
+            rotated = bool(old and old["role"] == role)
+            session_id, expires = app.sessions.create(
+                role, self.client_ip,
+                fingerprint=app._role_fingerprint(role),
+                replace_id=old_id if rotated else None)
+            app.sec_log("login_ok", ip=self.client_ip, role=role,
+                        rotated=rotated)
+            self.send_json({"ok": True, "session_id": session_id,
+                            "role": role, "expires_at": expires,
+                            "ttl_s": app.session_ttl, "rotated": rotated,
+                            "header": SESSION_HEADER})
+
+        def _discard_body_lenient(self):
+            """STOP: treść body nie może zablokować zatrzymania —
+            odrzuć ją bez walidacji JSON/Content-Type."""
             try:
                 length = int(self.headers.get("Content-Length", 0))
-                data = json.loads(self.rfile.read(length) or b"{}")
-                if not isinstance(data, dict):
-                    raise ValueError("body musi być obiektem JSON")
-            except Exception:
-                return self.send_json({"ok": False, "error": "bad json"}, 400)
+            except (TypeError, ValueError):
+                length = 0
+            if length <= 0:
+                return
+            if length > MAX_BODY_BYTES:
+                self.close_connection = True
+                return
             try:
-                if path == "/api/stop":  # STOP zawsze (po autoryzacji)
-                    code, body = app.stop()
-                    return self.send_json(body, code)
+                self.connection.settimeout(5)
+                self.rfile.read(length)
+            except (TimeoutError, OSError):
+                self.close_connection = True
+            finally:
+                try:
+                    self.connection.settimeout(30)
+                except OSError:
+                    pass
+
+        @staticmethod
+        def _teleop_is_zero(data):
+            try:
+                return float(data.get("throttle", 0)) == 0.0 and \
+                    float(data.get("steer", 0)) == 0.0
+            except (TypeError, ValueError):
+                return False
+
+        def _is_motion_command(self, path, data):
+            if path == "/api/teleop":
+                return not self._teleop_is_zero(data)
+            if path == "/api/mission":
+                return data.get("action") in ("start", "resume")
+            return False
+
+        def _post(self, path):
+            if not path.startswith("/api/"):
+                return self.send_json({"ok": False, "error": "not found"},
+                                      404)
+            if not self._origin_host_ok(path):
+                return
+            if path == "/api/session":
+                return self._post_session(path)
+            if path == "/api/stop":
+                # STOP zawsze: bez sesji, bez tokenu, poza limitem
+                # logowań (Origin/Host sprawdzone wyżej). Zatrzymanie
+                # jest kierunkiem bezpiecznym.
+                self._discard_body_lenient()
+                auth = app.authenticate(self.headers, self.client_ip,
+                                        self.headers.get("Host"))
+                code, body = app.stop()
+                app.sec_log("command", ip=self.client_ip,
+                            role=auth["role"] or "unauthenticated",
+                            method=auth["method"], command="stop",
+                            result=code)
+                return self.send_json(body, code)
+            if path in ("/api/teleop", "/api/mission"):
+                data = self._read_json_body(path)
+                if data is None:
+                    return
+                if path == "/api/teleop" and self._teleop_is_zero(data):
+                    # Komenda zerowa = zatrzymanie: zawsze, jak STOP.
+                    try:
+                        return self.send_json(app.teleop(0.0, 0.0))
+                    except ApiError as exc:
+                        return self.send_json(
+                            {"ok": False, "error": exc.message,
+                             **exc.extra}, exc.code)
+                auth = self._require("operator", path)
+                if auth is None:
+                    return
+                if self._is_motion_command(path, data) and \
+                        auth["method"] not in ("session", "demo"):
+                    # Ruch tylko z ważną sesją: sam token roli służy
+                    # do bootstrapu sesji, nie do sterowania.
+                    self._log_denied(path, "session_required",
+                                     auth["role"])
+                    return self.send_json(
+                        {"ok": False, "auth_error": False,
+                         "session_required": True,
+                         "error": "komenda ruchu wymaga ważnej sesji "
+                                  "operatora — najpierw POST /api/session "
+                                  f"z tokenem roli, potem nagłówek "
+                                  f"{SESSION_HEADER}"}, 403)
+            else:
+                auth = self._require(POST_ROLES.get(path, "operator"),
+                                     path)
+                if auth is None:
+                    return
+                data = self._read_json_body(path)
+                if data is None:
+                    return
+            try:
                 if path == "/api/stop/reset":
                     code, body = app.reset_stop()
+                    app.sec_log("command", ip=self.client_ip,
+                                role=auth["role"], command="stop_reset",
+                                result=code)
                     return self.send_json(body, code)
                 if path == "/api/teleop":
-                    return self.send_json(app.teleop(data.get("throttle", 0),
-                                                     data.get("steer", 0)))
+                    app.check_freshness(data)
+                    result = app.teleop(data.get("throttle", 0),
+                                        data.get("steer", 0))
+                    now = time.monotonic()
+                    if (data.get("throttle") or data.get("steer")) and \
+                            now - teleop_log_time[0] > 10:
+                        teleop_log_time[0] = now
+                        app.sec_log("command", ip=self.client_ip,
+                                    role=auth["role"], command="teleop")
+                    return self.send_json(result)
                 if path == "/api/mission":
-                    return self.send_json(app.mission(data.get("action"),
-                                                      data.get("waypoints")))
+                    app.check_freshness(data)
+                    result = app.mission(data.get("action"),
+                                         data.get("waypoints"))
+                    app.sec_log("command", ip=self.client_ip,
+                                role=auth["role"], command="mission",
+                                action=str(data.get("action"))[:40])
+                    return self.send_json(result)
                 if path == "/api/schedules":
                     try:
                         schedules = [validate_schedule(x)
                                      for x in data.get("schedules", [])]
                     except (ValueError, AttributeError) as exc:
-                        return self.send_json({"ok": False, "error": str(exc)}, 400)
+                        return self.send_json({"ok": False,
+                                               "error": str(exc)}, 400)
                     app.store["schedules"] = schedules
                     app.save()
-                    return self.send_json({"ok": True, "schedules": schedules})
+                    app.sec_log("config_change", ip=self.client_ip,
+                                role=auth["role"], what="schedules",
+                                count=len(schedules))
+                    return self.send_json({"ok": True,
+                                           "schedules": schedules})
                 if path == "/api/events":
                     # Zdarzenie percepcji/ROS albo resync bufora offline:
                     # pełny payload normalizowany jak /ugv/events,
@@ -799,16 +1539,22 @@ def make_handler(app):
                     except RuntimeError as exc:
                         return self.send_json({"ok": False,
                                                "error": str(exc)}, 502)
+                    app.sec_log("command", ip=self.client_ip,
+                                role=auth["role"], command="ptz",
+                                camera=data.get("camera"),
+                                action=str(data.get("action"))[:40])
                     return self.send_json(r)
                 if path == "/api/settings":
                     allowed = {k: str(v)[:500] for k, v in data.items()
                                if k in SETTINGS_DEFAULTS}
                     try:
+                        entries = ptz_mod.parse_allowlist()
                         for key in ("camera1", "camera2", "ptz1_url",
                                     "ptz2_url"):
                             if key in allowed:
                                 allowed[key] = ptz_mod.validate_url(
-                                    allowed[key], key)
+                                    allowed[key], key,
+                                    enforce_allowlist=bool(entries))
                         for key in ("ptz1_type", "ptz2_type"):
                             if key in allowed and allowed[key].lower() \
                                     not in ("", "http", "onvif"):
@@ -819,15 +1565,29 @@ def make_handler(app):
                                                "error": str(exc)}, 400)
                     app.store["settings"].update(allowed); app.save()
                     app._camera_probe = {}
+                    app.sec_log("config_change", ip=self.client_ip,
+                                role=auth["role"], what="settings",
+                                keys=",".join(sorted(allowed)))
+                    app.sec_log("update", ip=self.client_ip,
+                                role=auth["role"], what="settings")
                     return self.send_json({"ok": True,
                                            "settings": app.store["settings"]})
                 if path == "/api/demo/person":
                     return self.send_json(app.demo_person_event())
+                if path.startswith("/api/power/"):
+                    action = path.rsplit("/", 1)[1]
+                    result = app.power_command(action, data,
+                                               actor=auth["role"])
+                    app.sec_log("command", ip=self.client_ip,
+                                role=auth["role"],
+                                command=f"power_{action}")
+                    return self.send_json(result)
                 if path == "/api/demo/rc":  # tylko demo: symulacja utraty RC
                     if not app.vehicle:
                         return self.send_json(
                             {"ok": False,
-                             "error": "demo/rc niedostępne w trybie real"}, 404)
+                             "error": "demo/rc niedostępne w trybie real"},
+                            404)
                     app.vehicle.rc_ok = bool(data.get("rc_ok", True))
                     return self.send_json({"ok": True})
             except ApiError as exc:
@@ -835,7 +1595,40 @@ def make_handler(app):
                                        **exc.extra}, exc.code)
             self.send_json({"ok": False, "error": "not found"}, 404)
 
+        def _delete(self, path):
+            if not path.startswith("/api/"):
+                return self.send_json({"ok": False, "error": "not found"},
+                                      404)
+            if not self._origin_host_ok(path):
+                return
+            if path == "/api/session":
+                session_id = self.headers.get(SESSION_HEADER) or ""
+                role = app.sessions.lookup(session_id, ip=self.client_ip)
+                if role is None:
+                    self._log_denied(path, "session_invalid")
+                    return self.send_json(
+                        {"ok": False,
+                         "error": "brak aktywnej sesji do odwołania"}, 403)
+                app.sessions.revoke(session_id, ip=self.client_ip)
+                app.sec_log("session_revoke", ip=self.client_ip, role=role,
+                            scope="own")
+                return self.send_json({"ok": True, "revoked": 1})
+            if path == "/api/sessions":
+                auth = self._require("admin", path)
+                if auth is None:
+                    return
+                revoked = app.sessions.revoke_all()
+                app.sec_log("session_revoke", ip=self.client_ip,
+                            role=auth["role"], scope="all",
+                            count=revoked)
+                return self.send_json({"ok": True, "revoked": revoked})
+            auth = self._require("viewer", path)
+            if auth is None:
+                return
+            self.send_json({"ok": False, "error": "not found"}, 404)
+
     return Handler
+
 
 
 class _GlobalAppProxy:
@@ -863,24 +1656,44 @@ def main(argv=None):
                     help="domyślnie UGV_OPERATOR_HOST lub 127.0.0.1; "
                          "poza loopback wymaga UGV_OPERATOR_TOKEN")
     ap.add_argument("--real", action="store_true", help="ROS 2 zamiast demo")
-    ap.add_argument("--data", default=os.environ.get("UGV_OPERATOR_DATA"),
-                    help="plik configu panelu (harmonogramy/ustawienia)")
-    ap.add_argument("--events-db",
-                    default=os.environ.get("UGV_OPERATOR_EVENTS_DB"),
-                    help="plik SQLite historii zdarzeń")
+    ap.add_argument("--data", default=None,
+                    help="plik configu panelu (domyślnie "
+                         "UGV_OPERATOR_DATA albo katalog stanu: "
+                         "UGV_STATE_DIR/XDG_STATE_HOME/ugv/"
+                         "~/.local/state/ugv, demo: podkatalog demo)")
+    ap.add_argument("--events-db", default=None,
+                    help="plik SQLite historii zdarzeń (domyślnie "
+                         "UGV_OPERATOR_EVENTS_DB albo katalog stanu)")
     args = ap.parse_args(argv)
-    token = os.environ.get("UGV_OPERATOR_TOKEN", "")
+    tokens = {role: os.environ.get(env, "") for role, env in (
+        ("viewer", "UGV_VIEWER_TOKEN"), ("operator", "UGV_OPERATOR_TOKEN"),
+        ("admin", "UGV_ADMIN_TOKEN"))}
     try:
-        host, port = resolve_bind(args.host, args.port, real=args.real,
-                                  token=token)
+        App._validate_role_tokens(tokens)
     except ValueError as exc:
         ap.error(str(exc))
-    APP = App(real=args.real, token=token, data_path=args.data,
-              events_path=args.events_db)
+    if args.real and not any(tokens.values()):
+        ap.error("tryb REAL wymaga uwierzytelnienia także na loopback: "
+                 "ustaw UGV_OPERATOR_TOKEN (i opcjonalnie "
+                 "UGV_VIEWER_TOKEN/UGV_ADMIN_TOKEN); brak domyślnych haseł")
+    try:
+        host, port = resolve_bind(
+            args.host, args.port, real=args.real,
+            token=next((t for t in tokens.values() if t), ""))
+    except ValueError as exc:
+        ap.error(str(exc))
+    try:
+        APP = App(real=args.real, token=tokens["operator"],
+                  viewer_token=tokens["viewer"],
+                  admin_token=tokens["admin"],
+                  data_path=args.data, events_path=args.events_db)
+    except ValueError as exc:
+        ap.error(str(exc))
     APP.start_background()  # demo tick + monitoring także w real
+    roles = ",".join(r for r, t in tokens.items() if t) or \
+        "brak (jawne DEMO, tylko loopback)"
     print(f"Centrum operatorskie: http://{host}:{port} "
-          f"({'REAL/ROS2' if args.real else 'DEMO'}, "
-          f"autoryzacja tokenem: {'tak' if token else 'nie (loopback)'})")
+          f"({'REAL/ROS2' if args.real else 'DEMO'}, role tokenów: {roles})")
     try:
         make_server(host, port, APP).serve_forever()
     finally:

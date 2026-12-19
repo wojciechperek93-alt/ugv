@@ -2,7 +2,15 @@
 # repo w /home/ugv/ugv, workspace ROS 2 w /home/ugv/ugv/ros2_ws
 # (budowa: ./install.sh --ros2). Sekrety/bind wyłącznie w
 # /etc/ugv/panel.env (chmod 600): UGV_OPERATOR_TOKEN, UGV_VIEWER_TOKEN,
-# UGV_OPERATOR_HOST, UGV_OPERATOR_PORT, UGV_EVIDENCE_DIR.
+# UGV_OPERATOR_HOST, UGV_OPERATOR_PORT. EnvironmentFile jest PO
+# Environment=, więc panel.env może nadpisać ścieżki danych — wtedy
+# nowa ścieżka musi też dostać ReadWritePaths (drop-in), inaczej
+# ProtectSystem=strict zablokuje zapis.
+# Dane panelu: /var/lib/ugv-panel (StateDirectory: data.json,
+# events.db, evidence/), logi: /var/log/ugv-panel (LogsDirectory).
+# Repo i home są read-only — panel NIE pisze do operator/ w repo.
+# Profil chroniony SROS2: enclave /operator_panel, ExecStartPre
+# fail-closed (brak kluczy = panel nie startuje = brak sterowania).
 # Start panelu nie wznawia misji: STOP zatrzask, ruch po resecie+RC.
 [Unit]
 Description=UGV panel operatorski (real)
@@ -15,13 +23,35 @@ User=ugv
 WorkingDirectory=/home/ugv/ugv
 Environment=ROS_DISTRO=humble
 Environment=ROS_DOMAIN_ID=0
+Environment=UGV_PROTECTED_PROFILE=1
+Environment=ROS_SECURITY_ENABLE=true
+Environment=ROS_SECURITY_STRATEGY=Enforce
+Environment=ROS_SECURITY_KEYSTORE=/etc/ugv/sros2_keystore
+Environment=ROS_SECURITY_ENCLAVE_OVERRIDE=/operator_panel
+Environment=UGV_OPERATOR_DATA=/var/lib/ugv-panel/data.json
+Environment=UGV_OPERATOR_EVENTS_DB=/var/lib/ugv-panel/events.db
+Environment=UGV_EVIDENCE_DIR=/var/lib/ugv-panel/evidence
+Environment=ROS_LOG_DIR=/var/log/ugv-panel/ros
 EnvironmentFile=-/etc/ugv/panel.env
+StateDirectory=ugv-panel ugv-panel/evidence
+LogsDirectory=ugv-panel ugv-panel/ros
+ReadWritePaths=/var/lib/ugv-panel /var/log/ugv-panel
+ExecStartPre=/home/ugv/ugv/scripts/check_sros2_profile.sh /operator_panel
 ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv/ros2_ws/install/setup.bash && exec python3 operator/server.py --real'
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=ugv-panel
+
+# CYBER-3 hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+CapabilityBoundingSet=
+LockPersonality=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target

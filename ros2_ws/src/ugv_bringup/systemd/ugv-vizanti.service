@@ -2,6 +2,9 @@
 # vizanti_server i tego unitu: ros2_ws/SIEC_I_VIZANTI.md oraz
 # ros2_ws/INSTALACJA_SBC.md. Dostęp tylko LAN/VPN, nigdy publicznie.
 # Dostosuj User/ścieżki/ROS_DISTRO do SBC (22.04 -> humble, 24.04 -> jazzy).
+# Profil chroniony SROS2: enclave /vizanti (tylko diagnostyka, zero
+# publikacji komend), ExecStartPre fail-closed. Dane/logi:
+# /var/lib/ugv-vizanti, /var/log/ugv-vizanti (ProtectSystem=strict).
 [Unit]
 Description=UGV Vizanti web panel (rosbridge)
 After=network-online.target ugv.service
@@ -13,6 +16,16 @@ User=ugv
 WorkingDirectory=/home/ugv/ugv/ros2_ws
 Environment=ROS_DISTRO=humble
 Environment=ROS_DOMAIN_ID=0
+Environment=UGV_PROTECTED_PROFILE=1
+Environment=ROS_SECURITY_ENABLE=true
+Environment=ROS_SECURITY_STRATEGY=Enforce
+Environment=ROS_SECURITY_KEYSTORE=/etc/ugv/sros2_keystore
+Environment=ROS_SECURITY_ENCLAVE_OVERRIDE=/vizanti
+Environment=ROS_LOG_DIR=/var/log/ugv-vizanti/ros
+StateDirectory=ugv-vizanti
+LogsDirectory=ugv-vizanti ugv-vizanti/ros
+ReadWritePaths=/var/lib/ugv-vizanti /var/log/ugv-vizanti
+ExecStartPre=/home/ugv/ugv/scripts/check_sros2_profile.sh /vizanti
 ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv/ros2_ws/install/setup.bash && exec ros2 launch vizanti_server vizanti_server.launch.py'
 Restart=on-failure
 RestartSec=5
@@ -21,6 +34,15 @@ TimeoutStopSec=15
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=ugv-vizanti
+
+# CYBER-3 hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+CapabilityBoundingSet=
+LockPersonality=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target

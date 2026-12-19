@@ -63,7 +63,8 @@ def main():
             body = page.inner_text("body")
             assert "DEMO" in body and "Pulpit" in body, body[:400]
             assert "warstwa occupancy" in body  # mapa demo oznaczona
-            assert "Kamera 1" in body and "niedostępna" in body
+            # kamery DEMO: symulowany obraz oznaczony, nie "brak obrazu"
+            assert "Kamera 1" in body and "SYMULACJA" in body.upper()
             page.screenshot(path=str(out / "q1-pulpit-desktop.png"))
 
             # misja + trasa

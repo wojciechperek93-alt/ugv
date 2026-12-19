@@ -5,6 +5,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 # Nazwa argumentu -> domyślna wartość (zgodna z ugv.urdf.xacro / bridge.yaml).
@@ -30,4 +31,5 @@ def generate_launch_description():
          for name, value in XACRO_ARGS.items()] +
         [Node(package="robot_state_publisher",
               executable="robot_state_publisher",
-              parameters=[{"robot_description": Command(command)}])])
+              parameters=[{"robot_description": ParameterValue(
+                  Command(command), value_type=str)}])])

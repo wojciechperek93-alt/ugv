@@ -1,0 +1,9 @@
+# Maska keepout Nav2 — TBD: wygenerować z pomiaru granic posesji
+# (image: keepout_mask.pgm, wolny obszar = dozwolony). Bez maski
+# profil REAL/AUTO nie startuje (bramka geofence fail-closed).
+image: keepout_mask.pgm
+resolution: 0.05
+origin: [0.0, 0.0, 0.0]
+negate: 0
+occupied_thresh: 0.65
+free_thresh: 0.196

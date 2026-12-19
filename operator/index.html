@@ -96,11 +96,16 @@ background:var(--panel2);color:var(--text);cursor:pointer}
 "use strict";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// Liczba z telemetrii albo "—": dynamiczne pola NIGDY nie trafiają do
+// innerHTML bez esc()/num()/textContent (telemetria jest niezaufana).
+const num=(v,fallback="—")=>Number.isFinite(Number(v))&&v!==null&&v!==""?String(Number(v)):fallback;
+function safeCamUrl(u){try{const url=new URL(u,location.origin);
+ return["http:","https:"].includes(url.protocol)?url.href:""}catch(e){return""}}
 let ST={},CFG={schedules:[],settings:{}},MAP=null,CAMS={},PTZ={},DIAG=null,ALERTS=[];
-const TABS=["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zdarzenia","Diagnostyka","Ustawienia"];
+const TABS=["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Zdarzenia","Diagnostyka","Ustawienia"];
 // Zakładki z formularzami/deadmanem i pulpit (obraz kamer) NIE są
 // przebudowywane co 1 s — aktualizowane są tylko pola dynamiczne.
-const PRESERVE=new Set(["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Diagnostyka","Ustawienia"]);
+const PRESERVE=new Set(["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Diagnostyka","Ustawienia"]);
 let tab="Pulpit",renderedTab=null,lastMsg="";
 const STATE_PL={ARMED:"Uzbrojony",DISARMED:"Rozbrojony",ESTOP:"STOP awaryjny",
  FAULT:"Awaria (FAULT)",UNAVAILABLE:"Niedostępny"};
@@ -133,15 +138,22 @@ function showError(e,prefix="Błąd: "){const code=e&&e.status?`HTTP ${e.status}
  showMsg(prefix+code+((e&&e.message)||e),"err")}
 async function api(p,m="GET",body){
  const headers={"Content-Type":"application/json"};
+ const session=sessionStorage.getItem("ugv_session");
  const token=sessionStorage.getItem("ugv_token");
- if(token)headers["X-UGV-Token"]=token;
+ if(session)headers["X-UGV-Session"]=session;
+ else if(token)headers["X-UGV-Token"]=token;
  let r;
  try{r=await fetch(p,{method:m,headers,keepalive:true,
   body:body!==undefined?JSON.stringify(body):undefined})}
  catch(e){const err=new Error("brak połączenia z panelem ("+e.message+")");
   err.network=true;throw err}
  const data=await r.json().catch(()=>({}));
- if(!r.ok){const e=new Error(data.error||("żądanie odrzucone ("+r.status+")"));
+ if(!r.ok){if(r.status===403&&data.auth_error&&
+   sessionStorage.getItem("ugv_session")){
+   // sesja wygasła/odwołana: utrata sesji = brak sterowania, bez
+   // fallbacku na token (token usunięty po wymianie na sesję)
+   sessionStorage.removeItem("ugv_session");deadman.stop()}
+  const e=new Error(data.error||("żądanie odrzucone ("+r.status+")"));
   e.status=r.status;throw e}
  return data}
 // --- bufor offline: TYLKO potwierdzenia/wyciszenia alertów ---
@@ -190,7 +202,7 @@ function createDeadman(opts){
  return{start,stop,isActive:()=>active,hasTimer:()=>timer!==null}}
 // DEADMAN-END
 const deadman=createDeadman({intervalMs:150,
- send:(t,s)=>api("/api/teleop","POST",{throttle:t,steer:s}),
+ send:(t,s)=>api("/api/teleop","POST",{throttle:t,steer:s,ts:Date.now()/1000}),
  onError:e=>showError(e,"Teleop zatrzymany: ")});
 document.addEventListener("visibilitychange",()=>{
  if(document.visibilityState==="hidden")deadman.stop()});
@@ -213,18 +225,30 @@ function alertLocation(p){
  if(loc.lat!=null&&loc.lon!=null)parts.push(`${loc.lat}, ${loc.lon}`);
  if(loc.frame_id)parts.push("układ: "+loc.frame_id);
  return parts.length?"lokalizacja: "+parts.join(", "):"lokalizacja: niedostępne"}
-let evidenceBlob={url:null,blob:null};
+let evidenceBlob={url:null,blob:null,token:null,session:null};
 async function loadEvidence(img){
- // Chroniony dowód: fetch z X-UGV-Token -> blob URL (img src bez
- // nagłówka dostałby 403). Cache jednego blobu, stary zwalniany.
- if(!img)return;const url=img.dataset.evidence;if(!url)return;
- if(evidenceBlob.url===url&&evidenceBlob.blob){img.src=evidenceBlob.blob;return}
- const headers={};const token=localStorage.getItem("ugv_token");
- if(token)headers["X-UGV-Token"]=token;
- try{const r=await fetch(url,{headers});if(!r.ok)throw new Error(r.status);
-  const blob=URL.createObjectURL(await r.blob());
+ // Tylko lokalny endpoint dowodow: token nie moze trafic do obcego origin.
+ if(!img)return;const value=img.dataset.evidence;if(!value)return;
+ const token=sessionStorage.getItem("ugv_token")||"";
+ const session=sessionStorage.getItem("ugv_session")||"";
+ if(evidenceBlob.token!==token||evidenceBlob.session!==session){
   if(evidenceBlob.blob)URL.revokeObjectURL(evidenceBlob.blob);
-  evidenceBlob={url,blob};img.src=blob}
+  evidenceBlob={url:null,blob:null,token,session}}
+ try{
+  const url=new URL(value,location.origin);
+  if(url.origin!==location.origin||!url.pathname.startsWith("/api/evidence/"))
+   throw new Error("nieprawidłowy adres dowodu");
+  if(evidenceBlob.url===url.href&&evidenceBlob.blob){img.src=evidenceBlob.blob;return}
+  const headers={};if(session)headers["X-UGV-Session"]=session;
+  else if(token)headers["X-UGV-Token"]=token;
+  const r=await fetch(url.href,{headers,redirect:"error",cache:"no-store"});
+  if(!r.ok)throw new Error(r.status);
+  const blob=URL.createObjectURL(await r.blob());
+  if((sessionStorage.getItem("ugv_token")||"")!==token||
+     (sessionStorage.getItem("ugv_session")||"")!==session){
+   URL.revokeObjectURL(blob);return}
+  if(evidenceBlob.blob)URL.revokeObjectURL(evidenceBlob.blob);
+  evidenceBlob={url:url.href,blob,token,session};img.src=blob}
  catch(e){img.alt="Klatka dowodowa niedostępna ("+e.message+")"}}
 function renderAlerts(){
  const b=$("#alert-banner");
@@ -292,16 +316,17 @@ function missionText(){const m=ST.mission||{};
  const stPL={idle:"bezczynna",running:"w trakcie",paused:"pauza",
   unavailable:"niedostępna",done:"zakończona",fault:"awaria"}[m.state]||m.state||"—";
  return `Stan: <b>${esc(stPL)}</b>, waypoint `+
-  `${m.waypoints&&m.waypoints.length?((m.idx||0)+1):0}/${total}`}
+  `${esc(m.waypoints&&m.waypoints.length?(Number(num(m.idx,0))+1):0)}/${esc(num(total,0))}`}
 function camCard(i){
- const s=CFG.settings||{},url=s["camera"+i],model=s["camera"+i+"_model"];
- const demo=!url&&ST&&(ST.demo||ST.source_label==="DEMO");
+ const s=CFG.settings||{},rawUrl=s["camera"+i],url=safeCamUrl(rawUrl||""),
+  model=s["camera"+i+"_model"];
+ const demo=!rawUrl&&ST&&(ST.demo||ST.source_label==="DEMO");
  return card(`Kamera ${i}${model?" — "+model:""}${demo?" (DEMO — symulacja)":""}`,
   (url?`<img class="cam" src="${esc(url)}" alt="Obraz z kamery ${i}"
-     onerror="this.alt='Kamera ${i}: obraz niedostępny'">`
+     data-cam-alt="Kamera ${i}: obraz niedostępny">`
    :demo?`<img class="cam" src="/api/demo/camera/${i}.mjpeg"
      alt="Symulowany obraz kamery ${i} (DEMO)"
-     onerror="this.alt='Kamera ${i} DEMO: obraz niedostępny'">
+     data-cam-alt="Kamera ${i} DEMO: obraz niedostępny">
      <p class="hint">Obraz symulowany (DEMO) — nie jest to prawdziwa kamera.</p>
      ${i===1?'<button class="btn" id="btn-demo-person">Symuluj wykrycie osoby (DEMO)</button>':""}`
     :`<p>Kamera ${i}: brak adresu — brak obrazu.</p>`)+
@@ -316,10 +341,25 @@ function telemetryHtml(){
  return `Stan: <b>${esc(STATE_PL[ST.state]||ST.state||"—")}</b> · `+
   `${esc(MODE_PL[ST.mode]||ST.mode||"")}<br>`+
   `RC: ${ST.rc_ok?"aktywne":"BRAK"} · uzbrojony: ${ST.armed?"tak":"nie"}<br>`+
-  `Bateria: ${ST.battery_pct??"brak danych"}${ST.battery_pct!=null?"%":""} · `+
-  `prędkość: ${ST.speed_ms??"brak danych"}${ST.speed_ms!=null?" m/s":""}<br>`+
-  `Pozycja: x=${ST.x??"—"} y=${ST.y??"—"} yaw=${ST.yaw??"—"}`+
+  `Bateria: ${esc(num(ST.battery_pct,"brak danych"))}${ST.battery_pct!=null?"%":""} · `+
+  `prędkość: ${esc(num(ST.speed_ms,"brak danych"))}${ST.speed_ms!=null?" m/s":""}<br>`+
+  `Pozycja: x=${esc(num(ST.x))} y=${esc(num(ST.y))} yaw=${esc(num(ST.yaw))}`+
   (ST.stop_reason?`<br><span class="warn">Blokada: ${esc(ST.stop_reason)}</span>`:"")}
+function powerHtml(){const p=ST.power||{};
+ const cmd=p.command?`<br>Ostatnia komenda ${esc(p.command.action)}: `+
+  (p.command.confirmed===true?"potwierdzona fizycznie (sygnał zwrotny)":
+   p.command.confirmed===false?"NIE potwierdzona (timeout — zasilanie nie odcięte)":
+   "przyjęta, oczekiwanie na potwierdzenie fizyczne"):"";
+ return `Stan POWER: <b>${esc(p.state_label_pl||p.state||"brak danych")}</b> · `+
+  `tryb: ${p.demo?"DEMO (mock kontrolera domowego)":"REAL"}<br>`+
+  (p.online?`online — dane sprzed ${esc(num(p.age_s))} s`
+   :`BRAK świeżego potwierdzenia — ostatni znany stan: ${esc(p.last_known_state||"UNKNOWN")}`)+
+  `<br>Uzbrojony: ${p.armed===null||p.armed===undefined?"nieznane":p.armed?"tak":"nie"}`+
+  (p.low_voltage?"<br><span class=\"warn\">Niskie napięcie pakietu — wake zablokowany.</span>":"")+
+  (p.fault?`<br><span class="warn">${esc(p.fault)}</span>`:"")+
+  (p.inactive_reason?`<br><span class="warn">${esc(p.inactive_reason)}</span>`:"")+
+  cmd+
+  `<br>Harmonogram wake: ${esc((p.schedule||[]).map(s=>s.time).join(", ")||"brak")}`}
 function updateDynamic(){
  const set=(id,html)=>{const el=$(id);if(el)el.innerHTML=html};
  if(tab==="Pulpit"){
@@ -333,6 +373,7 @@ function updateDynamic(){
  if(tab==="Status"){
   set("#status-body",telemetryHtml());
   set("#status-mission",missionText())}
+ if(tab==="Zasilanie")set("#power-body",powerHtml());
  if(tab==="Mapa"){set("#map-legend",mapInfoText());drawMap()}
  if(tab==="Kamery")updateCamBadges();
  if(tab==="Misje"){set("#mission-state",missionText());
@@ -344,11 +385,11 @@ function updateDynamic(){
    :ST.rc_ok?"RC aktywne — teleop dostępny":"BRAK RC — teleop zablokowany"}}
 function mapInfoText(){
  const g=MAP&&MAP.map;
- const layer=g?`warstwa occupancy: ${esc(g.source||"ROS")} (${g.width}×${g.height}, `+
-   `${g.resolution} m/komórkę, wiek ${g.age_s??"—"} s)`
+ const layer=g?`warstwa occupancy: ${esc(g.source||"ROS")} (${esc(num(g.width))}×${esc(num(g.height))}, `+
+   `${esc(num(g.resolution))} m/komórkę, wiek ${esc(num(g.age_s))} s)`
   :"warstwa occupancy: niedostępna (brak /map)";
- return `Pozycja: x=${ST.x??"—"}, y=${ST.y??"—"}, yaw=${ST.yaw??"—"} · `+
-  `waypointy: ${((ST.mission||{}).waypoints||[]).length} · ${layer} · `+
+ return `Pozycja: x=${esc(num(ST.x))}, y=${esc(num(ST.y))}, yaw=${esc(num(ST.yaw))} · `+
+  `waypointy: ${esc(((ST.mission||{}).waypoints||[]).length)} · ${layer} · `+
   `niebieski trójkąt = pojazd, linia = trajektoria`}
 function renderDiag(){
  const el=$("#diag-body");if(!el||!DIAG)return;
@@ -356,7 +397,7 @@ function renderDiag(){
   `<span class="hint">${esc(DIAG.block.hint)}</span></p><div class="diag">`+
   DIAG.items.map(it=>`<div class="item ${esc(it.state)}">
    <b>${esc(it.label)}</b>: ${esc(it.state_pl)}<br>${esc(it.value)}`+
-   (it.age_s!=null?`<br><span class="hint">dane sprzed ${it.age_s} s</span>`:"")+
+   (it.age_s!=null?`<br><span class="hint">dane sprzed ${esc(num(it.age_s))} s</span>`:"")+
    (it.hint?`<br><span class="hint">${esc(it.hint)}</span>`:"")+
    `</div>`).join("")+"</div>"}
 function render(force=false){
@@ -428,6 +469,20 @@ function render(force=false){
    <div class="days">${["Pon","Wt","Śr","Czw","Pt","Sob","Niedz"].map((d,i)=>
     `<label><input type="checkbox" class="sday" value="${i}" checked>${d}</label>`).join("")}</div>
    <button class="btn" id="btn-add-sched">Dodaj harmonogram</button>`);
+ else if(tab=="Zasilanie")v.innerHTML=card("Zasilanie SBC (POWER)",
+  `<div id="power-body">${powerHtml()}</div>
+   <button class="btn" id="btn-power-wake">Wybudź SBC</button>
+   <button class="btn" id="btn-power-shutdown">Wyłącz SBC (kontrolowanie)</button>
+   <button class="btn" id="btn-power-restart">Restart SBC</button>
+   <label>Godzina codziennego wake<input id="power-sched-time" type="time"></label>
+   <button class="btn" id="btn-power-schedule">Zapisz harmonogram wake</button>
+   <p class="hint">Wake wyłącznie uruchamia elektronikę — nie uzbraja
+   napędu; po boot zawsze DISARMED, arm tylko odrębną sekwencją RC.
+   Shutdown/restart tylko po potwierdzonym bezpiecznym zatrzymaniu
+   i rozbrojeniu; wyłączenie nie jest E-stopem. W DEMO działa mock;
+   w REAL przy wyłączonym SBC autorytetem jest osobny kontroler domowy
+   (power/home_controller.py, tylko VPN, role wake/shutdown/view/admin)
+   — ten panel na SBC nie udaje zdalnego wake.</p>`);
  else if(tab=="Zdarzenia"){v.innerHTML=card("Historia zdarzeń",
    '<button class="btn" id="btn-ev-refresh">Odśwież</button><div id="ev">Ładowanie…</div>');
   loadEvents()}
@@ -457,14 +512,17 @@ function render(force=false){
    <label>PTZ 2 profil ONVIF<input id="s_ptz2_profile" value="${esc(s.ptz2_profile||"")}"></label>
    <button class="btn" id="btn-save-settings">Zapisz ustawienia</button>
    <p class="hint">Poświadczenia kamer/PTZ tylko w zmiennych środowiskowych
-   serwera (UGV_PTZ_USER/UGV_PTZ_PASSWORD), nigdy w URL.</p>
+   serwera (UGV_CAMERA1_USER/UGV_CAMERA1_PASS, UGV_CAMERA2_USER/
+   UGV_CAMERA2_PASS), nigdy w URL. Adresy kamer muszą być na
+   allowliście UGV_CAMERA_ALLOWLIST.</p>
    <h4>Token operatora (tryb real / dostęp z LAN)</h4>
    <label>Token<input id="s_token" type="password" autocomplete="off"
-    placeholder="${sessionStorage.getItem("ugv_token")?"ustawiony w tej sesji przeglądarki":"brak — wpisz UGV_OPERATOR_TOKEN"}"></label>
+    placeholder="${sessionStorage.getItem("ugv_session")?"sesja aktywna w tej karcie":sessionStorage.getItem("ugv_token")?"ustawiony w tej sesji przeglądarki":"brak — wpisz token roli"}"></label>
    <button class="btn" id="btn-save-token">Zapisz token i połącz</button>
    <button class="btn" id="btn-clear-token">Usuń token z sesji</button>
-   <p class="hint">Token jest trzymany tylko w sessionStorage tej karty
-   i wysyłany nagłówkiem X-UGV-Token; nie jest zapisywany na serwerze.</p>`)}
+   <p class="hint">Token jest wymieniany na krótkotrwałą sesję
+   (X-UGV-Session) i usuwany z sessionStorage tej karty; sesja żyje
+   tylko w sessionStorage i wygasa po stronie serwera.</p>`)}
  bindView();updateDynamic();
  if(tab==="Pulpit"||tab==="Mapa")refreshMap();
  if(tab==="Pulpit"||tab==="Kamery"||tab==="Diagnostyka")refreshCams()}
@@ -558,7 +616,7 @@ async function missionAction(a){
    if(JSON.stringify(parsed.map(w=>[w[0],w[1]]))!==JSON.stringify(cur)){
     showMsg("Trasa w polu różni się od zapisanej — najpierw „Zapisz trasę”.","warn");
     return}}}
- try{const r=await api("/api/mission","POST",{action:a});
+ try{const r=await api("/api/mission","POST",{action:a,ts:Date.now()/1000});
   showMsg(r.awaiting_confirmation
    ?`Komenda misji „${a}” opublikowana — oczekiwanie na potwierdzenie /ugv/mission_status.`
    :`Misja: ${a} (stan: ${(r.mission||{}).state||"—"}).`,"ok")}
@@ -566,7 +624,7 @@ async function missionAction(a){
  refresh()}
 async function saveRoute(){let wps;
  try{wps=parseWaypoints($("#wp-text").value)}catch(e){showError(e);return}
- try{const r=await api("/api/mission","POST",{action:"waypoints",waypoints:wps});
+ try{const r=await api("/api/mission","POST",{action:"waypoints",waypoints:wps,ts:Date.now()/1000});
   showMsg(r.awaiting_confirmation
    ?`Trasa (${wps.length} waypointów) opublikowana na /ugv/mission_cmd — oczekiwanie na /ugv/mission_status.`
    :`Trasa zapisana: ${wps.length} waypointów.`,"ok")}
@@ -595,14 +653,53 @@ async function saveSettings(){
   CFG.settings=r.settings;$("#name").textContent=r.settings.name||"UGV";
   showMsg("Ustawienia zapisane.","ok");refreshCams()}
  catch(e){showError(e,"Ustawienia NIE zapisane: ")}}
+async function exchangeToken(t){
+ // Token -> krótkotrwała sesja; po wymianie token znika z przeglądarki.
+ const r=await fetch("/api/session",{method:"POST",
+  headers:{"Content-Type":"application/json","X-UGV-Token":t},
+  body:"{}",cache:"no-store"});
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok||!data.session_id)throw new Error(
+  data.error||("logowanie odrzucone ("+r.status+")"));
+ sessionStorage.setItem("ugv_session",data.session_id);
+ sessionStorage.removeItem("ugv_token");
+ return data}
 async function saveToken(){const t=$("#s_token").value.trim();
- if(t)sessionStorage.setItem("ugv_token",t);else sessionStorage.removeItem("ugv_token");
  $("#s_token").value="";
- try{CFG=await api("/api/config");$("#name").textContent=CFG.settings?.name||"UGV";
-  showMsg(t?"Token przyjęty — połączono z panelem.":"Token usunięty z sesji.","ok");
+ if(!t){await clearAuth();showMsg("Token/sesja usunięte.","ok");return}
+ try{const sess=await exchangeToken(t);
+  CFG=await api("/api/config");$("#name").textContent=CFG.settings?.name||"UGV";
+  showMsg(`Zalogowano (rola ${sess.role}) — sesja ważna `+
+   `${Math.round(sess.ttl_s/60)} min, token usunięty z karty.`,"ok");
   render(true);refresh();refreshAlerts()}
- catch(e){showError(e,"Token odrzucony / brak połączenia: ")}}
+ catch(e){sessionStorage.removeItem("ugv_session");
+  showError(e,"Token odrzucony / brak połączenia: ")}}
+async function clearAuth(){
+ const session=sessionStorage.getItem("ugv_session");
+ sessionStorage.removeItem("ugv_session");
+ sessionStorage.removeItem("ugv_token");
+ deadman.stop();
+ if(session){try{await fetch("/api/session",{method:"DELETE",
+   headers:{"X-UGV-Session":session},cache:"no-store"})}catch(e){}}}
+function powerCmdBody(){const id=()=>crypto.randomUUID?crypto.randomUUID():
+ Date.now()+"-"+Math.random().toString(36).slice(2);
+ return{nonce:id(),idempotency_key:id(),ts:Date.now()/1000}}
+async function powerAction(a){
+ try{const r=await api("/api/power/"+a,"POST",powerCmdBody());
+  showMsg(`POWER ${a}: komenda przyjęta (stan ${(r.power||{}).state||"—"}) — `+
+   "potwierdzenie fizyczne pokaże status POWER.","ok")}
+ catch(e){showError(e,`POWER ${a} odrzucone: `)}
+ refresh()}
+async function savePowerSchedule(){const t=$("#power-sched-time").value;
+ if(!t){showMsg("Harmonogram wake: podaj godzinę.","warn");return}
+ try{await api("/api/power/schedule","POST",{...powerCmdBody(),
+  schedule:[{id:"codzienny",time:t,days:[0,1,2,3,4,5,6],enabled:true}]});
+  showMsg("Harmonogram wake zapisany (wake nie uzbraja napędu).","ok")}
+ catch(e){showError(e,"Harmonogram wake NIE zapisany: ")}
+ refresh()}
 function bindView(){
+ document.querySelectorAll("img.cam[data-cam-alt]").forEach(img=>
+  img.addEventListener("error",()=>{img.alt=img.dataset.camAlt}));
  document.querySelectorAll("[data-t]").forEach(b=>{
   const[t,s]=b.dataset.t.split(",").map(Number);
   b.addEventListener("pointerdown",e=>{e.preventDefault();deadman.start(t,s)});
@@ -634,10 +731,14 @@ function bindView(){
   const ta=$("#wp-text");ta.value+=(ta.value.trim()?"\n":"")+`${ST.x}, ${ST.y}`});
  on("#btn-clear-route",()=>{$("#wp-text").value=""});
  on("#btn-add-sched",addSched);
+ on("#btn-power-wake",()=>powerAction("wake"));
+ on("#btn-power-shutdown",()=>powerAction("shutdown"));
+ on("#btn-power-restart",()=>powerAction("restart"));
+ on("#btn-power-schedule",savePowerSchedule);
  on("#btn-save-settings",saveSettings);
  on("#btn-save-token",saveToken);
- on("#btn-clear-token",()=>{sessionStorage.removeItem("ugv_token");
-  showMsg("Token usunięty z sesji.","ok")})}
+ on("#btn-clear-token",async()=>{await clearAuth();
+  showMsg("Sesja odwołana i usunięta z karty.","ok")})}
 $("#stop").onclick=async()=>{deadman.stop(false);
  try{const r=await api("/api/stop","POST",{});
   if(r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
@@ -646,7 +747,10 @@ $("#stop").onclick=async()=>{deadman.stop(false);
  catch(e){showError(e,"⛔ STOP NIE potwierdzony przez serwer: ")}
  refresh()};
 queueWrite(queueRead());
-(async()=>{try{CFG=await api("/api/config");
+(async()=>{const legacyToken=sessionStorage.getItem("ugv_token");
+ if(legacyToken&&!sessionStorage.getItem("ugv_session")){
+  try{await exchangeToken(legacyToken)}catch(e){/* api() pokaże błąd */}}
+ try{CFG=await api("/api/config");
   $("#name").textContent=CFG.settings?.name||"UGV"}
  catch(e){showError(e,"Konfiguracja niedostępna (token w Ustawieniach?): ")}
  refresh();refreshAlerts();refreshMap();refreshCams();flushQueue();

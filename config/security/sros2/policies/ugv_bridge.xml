@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SROS2 enclave /ugv_bridge (węzeł ugv_bridge): jedyny odbiorca komend
+     ruchu do ESP32; publikuje status/odometrię, NIE publikuje TF. -->
+<policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <enclaves>
+    <enclave path="/ugv_bridge">
+      <profiles>
+        <profile ns="/" node="ugv_bridge">
+          <topics publish="ALLOW">
+            <topic>/ugv/status</topic>
+            <topic>/ugv/link_status</topic>
+            <topic>/battery_state</topic>
+            <topic>/odom</topic>
+            <topic>/diagnostics</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/cmd_vel</topic>
+            <topic>/cmd_vel_teleop</topic>
+            <topic>/ugv/stop_cmd</topic>
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

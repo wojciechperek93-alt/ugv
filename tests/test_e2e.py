@@ -64,7 +64,7 @@ def post(port, path, body, token=None):
         f"http://127.0.0.1:{port}{path}",
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json",
-                 **({"X-UGV-Token": token} if token else {})})
+                 **({"X-UGV-Session": token[8:]} if token and token.startswith("session:") else {"X-UGV-Token": token} if token else {})})
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read() or b"{}")
@@ -93,10 +93,13 @@ def test_e2e():
             code, _ = post(port, "/api/mission",
                            {"action": "start", "waypoints": [[1, 0]]})
             assert code == 403, code
+            # sesja operatora (ruch tylko z ważną sesją)
+            code, sess = post(port, "/api/session", {}, token="sekret-test")
+            assert code == 200 and sess["session_id"], (code, sess)
             # panel -> misja -> nawigacja -> napęd mock
             code, body = post(port, "/api/mission",
                               {"action": "start", "waypoints": [[1, 0], [2, 0]]},
-                              token="sekret-test")
+                              token="session:" + sess["session_id"])
             assert code == 200, (code, body)
             assert adapter.mission_obj.state == State.RUNNING
             assert adapter.esp.telemetry()["x"] > 0  # napęd ruszył

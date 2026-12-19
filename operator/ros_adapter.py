@@ -627,6 +627,21 @@ class RosAdapter:
         with self.lock:
             if self.stop_latch and action in ("start", "resume"):
                 raise PermissionError("STOP aktywny — reset STOP przed startem misji")
+            if action in ("start", "resume"):
+                # Bramka rezerwy energii (M3/Q3): ręczny start/resume tak
+                # samo jak planowy — niska/nieznana energia = odmowa.
+                import os as _os
+                reserve = float(_os.environ.get("UGV_ENERGY_RESERVE_PCT", "30"))
+                batt = self.battery_pct if (
+                    self.battery_pct is not None
+                    and self.clock() - self.battery_t <= BATTERY_FRESH_S) else None
+                if batt is None and self._status_fresh_locked():
+                    raw_b = (self.last or {}).get("battery_pct")
+                    if isinstance(raw_b, (int, float)) and math.isfinite(raw_b):
+                        batt = float(raw_b)
+                if batt is None or batt < reserve:
+                    raise PermissionError(
+                        "energia poniżej rezerwy lub nieznana — start/resume zablokowany")
             if action in ("start", "resume", "waypoints") and \
                     not self._status_fresh_locked():
                 raise PermissionError(

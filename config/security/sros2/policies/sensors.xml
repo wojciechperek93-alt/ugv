@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SROS2 enclave /sensors: sterowniki z sensors.launch.py (nazwy
+     węzłów *_driver). Tylko publikacja pomiarów; driver jawny z YAML
+     musi używać jednej z tych nazw węzłów albo dopisać profil tutaj. -->
+<policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <enclaves>
+    <enclave path="/sensors">
+      <profiles>
+        <profile ns="/" node="lidar_driver">
+          <topics publish="ALLOW">
+            <topic>/scan</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+        <profile ns="/" node="imu_driver">
+          <topics publish="ALLOW">
+            <topic>/imu/data</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+        <profile ns="/" node="gps_driver">
+          <topics publish="ALLOW">
+            <topic>/gps/fix</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+        <profile ns="/" node="camera_driver">
+          <topics publish="ALLOW">
+            <topic>/camera/image_raw</topic>
+            <topic>/camera/camera_info</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+        <profile ns="/" node="mmwave_driver">
+          <topics publish="ALLOW">
+            <topic>/mmwave/targets</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+        <profile ns="/" node="thermal_driver">
+          <topics publish="ALLOW">
+            <topic>/thermal/image_raw</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

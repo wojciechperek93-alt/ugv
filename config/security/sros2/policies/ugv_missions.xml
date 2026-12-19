@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SROS2 enclave /ugv_missions (węzeł ugv_mission z missions.launch.py):
+     klient akcji Nav2 NavigateToPose; stop = zerowy /cmd_vel + stop_cmd. -->
+<policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <enclaves>
+    <enclave path="/ugv_missions">
+      <profiles>
+        <profile ns="/" node="ugv_mission">
+          <topics publish="ALLOW">
+            <topic>/ugv/mission_status</topic>
+            <topic>/ugv/events</topic>
+            <topic>/ugv/stop_cmd</topic>
+            <topic>/cmd_vel</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/ugv/mission_cmd</topic>
+            <topic>/ugv/status</topic>
+            <topic>/ugv/link_status</topic>
+            <topic>/ugv/events</topic>
+            <topic>/scan</topic>
+            <topic>/battery_state</topic>
+            <topic>/odom_filtered</topic>
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="ALLOW">
+            <action>/navigate_to_pose</action>
+            <action>/navigate_through_poses</action>
+          </actions>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

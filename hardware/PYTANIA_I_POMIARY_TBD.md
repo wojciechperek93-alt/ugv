@@ -82,6 +82,29 @@ Zasady:
 | H6 | Lampy, sygnalizacja stanu i oznaczenia pojazdu (kierunek jazdy, E-stop, napięcie pakietu, limit ładunku) | Oględziny w dzień i po zmroku z odległości roboczej operatora | Stan pojazdu (uzbrojony/stop/ładowanie) rozpoznawalny bez panelu; oznaczenia trwałe i czytelne | TBD / NIEWYKONANE | — / — |
 | H7 | Osłony ruchomych części: koła, przewody silników, ostre krawędzie ramy | Oględziny i próba dostępu palcem/sondą w miejsca ruchome przy wyłączonym napędzie | Brak dostępu do ruchomych części w normalnej obsłudze albo ryzyko ocenione i zapisane wraz ze środkiem zaradczym | TBD / NIEWYKONANE | — / — |
 
+## POWER — zdalne wybudzanie/wyłączanie SBC (sekcja P)
+
+Powiązane: `power/README.md`, `hardware/POWER_SCHEMAT.md`. REAL POWER
+w oprogramowaniu pozostaje nieaktywny (`hardware_params_confirmed`
+nieustawione), dopóki pozycje P1–P10 nie zostaną zamknięte pomiarami.
+Kandydat routera RUT901: zasilanie 9–30 V, wyjście OC maks. 30 V/300 mA
+wg dokumentacji producenta — do potwierdzenia dla konkretnego
+egzemplarza. Nigdy router wprost do szyny 48 V, nigdy OC do napędu/
+stycznika trakcyjnego.
+
+| ID | Decyzja / pomiar | Metoda | Kryterium akceptacji (ustalić przed pomiarem) | Status | Osoba / data |
+|---|---|---|---|---|---|
+| P1 | Router docelowy i interfejs wake: model/wariant (kandydat RUT901), typ wyjścia OC, sposób sterowania przez VPN, zachowanie OC po restarcie routera | Identyfikacja egzemplarza, dokumentacja producenta, próba sterowania OC na stanowisku bez podłączenia do pojazdu, obserwacja OC przy restarcie/zaniku zasilania routera | Interfejs udokumentowany dla tego egzemplarza; OC w spoczynku i po restarcie routera w stanie bezpiecznym (SBC OFF); brak impulsu wake przy starcie routera | TBD / NIEWYKONANE | — / — |
+| P2 | Obciążenie wyjścia OC: napięcie i prąd w stanie aktywnym/spoczynkowym układu izolacji | Pomiar multimetrem/oscyloskopem na stanowisku z docelowym rezystorem ograniczającym i transoptorem | Napięcie i prąd OC z zapasem ustalonym przed pomiarem poniżej granic producenta (30 V/300 mA dla RUT901); brak przekroczenia przy stanach przejściowych | TBD / NIEWYKONANE | — / — |
+| P3 | DC/DC gałęzi czuwania: zakres wejścia vs rzeczywisty pakiet (A: 10S ≤42 V; B: 12S ≤50,4 V + przejściowe/rekuperacja), wyjście 9–30 V, prąd, zabezpieczenia | Dobór wg kart katalogowych i pomiarów szyny (C1/D5); pomiar wyjścia pod obciążeniem routera przy min./maks. napięciu pakietu, osobno A+B | Zakres wejścia obejmuje maks. napięcie szyny z zapasem ustalonym przed doborem; wyjście w zakresie routera pod obciążeniem; własny bezpiecznik gałęzi (C2) | TBD / NIEWYKONANE | — / — |
+| P4 | Układ wykonawczy wake SBC: element (przekaźnik/MOSFET), obciążalność, stan domyślny, brak samopodtrzymania | Dobór wg zmierzonego poboru SBC (H3); testy: brak sygnału, zanik sterowania, restart routera, powrót zasilania gałęzi | Załącza wyłącznie zasilanie SBC (nie napęd/stycznik trakcyjny); przy braku sterowania zawsze OFF; po powrocie zasilania STANDBY bez autostartu SBC | TBD / NIEWYKONANE | — / — |
+| P5 | Sygnał zwrotny POWER: źródło potwierdzenia fizycznego READY/DISARMED i STANDBY (napięcie szyny SBC / heartbeat / inne) | Projekt toru pomiaru, test rozróżnienia komenda vs stan fizyczny, test braku sygnału (odłączenie) | Kontroler potwierdza stan tylko sygnałem zwrotnym; brak/przeterminowanie sygnału = UNKNOWN, nigdy fałszywe online; czasy boot/shutdown zmierzone jako podstawa timeoutów | TBD / NIEWYKONANE | — / — |
+| P6 | Potwierdzenie bezpiecznego zatrzymania i rozbrojenia przed shutdown/restart: źródło sygnału (ESP32/RC/SBC), gotowość usług/zapisu danych | Testy na klockach: shutdown/restart w ruchu i przy uzbrojeniu odrzucone; shutdown po postoju i rozbrojeniu wykonany; brak sygnału = odmowa | Żadne zdalne wyłączenie bez jawnego potwierdzenia postoju + rozbrojenia + gotowości usług; timeout nie odcina zasilania; wyłączenie nie jest E-stopem (E5) | TBD / NIEWYKONANE | — / — |
+| P7 | Pobór standby gałęzi czuwania (router + DC/DC + moduł + nadzór) osobno dla wariantu A i B | Pomiar prądu/mocy na wejściu gałęzi w STANDBY (router zalogowany do sieci/VPN i bez zasięgu), zapis warunków i czasu uśredniania | Pobór zmierzony (nie katalogowy) i wpisany do `hardware/POWER_SCHEMAT.md`; czas czuwania do rezerwy obliczony z energii użytecznej pakietu | TBD / NIEWYKONANE | — / — |
+| P8 | Nadzór niskiego napięcia i rezerwa energii: progi blokady wake i odcięcia czuwania, histereza, zachowanie po naładowaniu | Dobór progów wg chemii pakietu (B1) i rezerwy z P7 przed testem; próba obniżania napięcia zasilaczem stanowiskowym / kontrolowanym rozładowaniem | Wake zablokowany poniżej progu rezerwy; odcięcie czuwania przed głębokim rozładowaniem; powrót napięcia nie startuje SBC samoczynnie; progi zapisane | TBD / NIEWYKONANE | — / — |
+| P9 | Lokalne OFF gałęzi czuwania i bezpiecznik gałęzi: element, miejsce, oznaczenie | Oględziny i próba: lokalne OFF odcina czuwanie, zdalny wake niemożliwy, ponowne załączenie = STANDBY; weryfikacja oznaczeń bezpiecznika DC | Lokalne OFF ma pierwszeństwo i jest jednoznacznie oznaczone; bezpiecznik o napięciu znamionowym DC powyżej maks. szyny, fizycznie przy pakiecie | TBD / NIEWYKONANE | — / — |
+| P10 | Testy stanowiskowe POWER end-to-end wg `hardware/POWER_SCHEMAT.md` (wake, shutdown, restart, zerwanie łącza, zanik/odzyskanie prądu, niskie napięcie, niezależność E-stop/RC) | Sekwencje na stanowisku, koła uniesione/zablokowane, zapis dziennika kontrolera domowego i telemetrii; kryteria liczbowe (czasy, progi) ustalone przed testami | Wszystkie sekwencje zgodne z kontraktem: brak ARM po boot, brak autostartu, brak fałszywego online, brak odcięcia zasilania przy timeout; dopiero potem wolno ustawić `hardware_params_confirmed: true` | TBD / NIEWYKONANE | — / — |
+
 ## Jak zamykać pozycję
 
 1. Ustal kryterium liczbowe (jeśli potrzebne) i wpisz je w kolumnie kryterium

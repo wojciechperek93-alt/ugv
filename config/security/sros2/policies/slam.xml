@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SROS2 enclave /slam (węzeł slam_toolbox): producent /map i TF
+     map->odom; konsumuje /scan i TF. Bez komend ruchu. -->
+<policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <enclaves>
+    <enclave path="/slam">
+      <profiles>
+        <profile ns="/" node="slam_toolbox">
+          <topics publish="ALLOW">
+            <topic>/map</topic>
+            <topic>/map_metadata</topic>
+            <topic>/pose</topic>
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/scan</topic>
+            <topic>/odom_filtered</topic>
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="ALLOW">
+            <service>/slam_toolbox/change_state</service>
+            <service>/slam_toolbox/get_state</service>
+            <service>/slam_toolbox/get_available_states</service>
+            <service>/slam_toolbox/get_available_transitions</service>
+            <service>/slam_toolbox/get_transition_graph</service>
+            <service>/slam_toolbox/dynamic_map</service>
+            <service>/slam_toolbox/serialize_map</service>
+            <service>/slam_toolbox/deserialize_map</service>
+            <service>/slam_toolbox/save_map</service>
+          </services>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

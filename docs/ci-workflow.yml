@@ -1,18 +1,26 @@
-# CI: przenieś do .github/workflows/ci.yml w UI repo (integracja Muse nie ma uprawnienia workflows — uruchomienie w GitHub NIEWYKONANO).
-# Manualnie lokalnie: ./install.sh --dev-tests oraz pio run -e esp32-c3 -e esp32-s3
+# CI (CYBER-4): przenieś do .github/workflows/ci.yml w UI repo — aktywacja
+# TBD właściciela (integracja nie ma uprawnienia workflows; uruchomienie
+# w GitHub NIEWYKONANO). Manualnie: ./install.sh --dev-tests
 name: CI
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   host-tests:
     runs-on: ubuntu-latest
     steps:
+      # Actions przypięte do wersji; przypięcie do SHA: TBD przy aktywacji
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install pyyaml
+      - run: pip install "pyyaml==6.0.2"
+      - name: Skan sekretów
+        run: python3 scripts/scan_secrets.py .
+      - name: SBOM
+        run: python3 scripts/generate_sbom.py /tmp/sbom.json && test -s /tmp/sbom.json
       - name: Testy Python
         run: |
-          for t in tests/test_*.py; do case "$t" in *browser*) echo "skip $t (Playwright osobno)";; *) python3 "$t";; esac; done
+          for t in tests/test_*.py; do case "$t" in *browser*) echo "skip $t (Playwright osobno, SKIP != PASS)";; *) python3 "$t";; esac; done
       - name: Test logiki C++ (UBSan/ASan)
         run: |
           g++ -std=c++17 -fsanitize=address,undefined tests/test_control_logic.cpp -o /tmp/tcl
@@ -32,5 +40,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install platformio
+      - run: pip install "platformio==6.1.16"
       - run: pio run -e esp32-c3 -e esp32-s3

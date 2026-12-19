@@ -72,10 +72,30 @@ case "$ACTION" in
     echo "Instalacja usług systemd/udev (wymaga sudo, wykonujesz świadomie):"
     sudo cp ros2_ws/src/ugv_bringup/systemd/ugv.service /etc/systemd/system/
     sudo cp ros2_ws/src/ugv_bringup/systemd/ugv-panel.service /etc/systemd/system/
+    sudo cp ros2_ws/src/ugv_bringup/systemd/ugv-vizanti.service /etc/systemd/system/
     sudo cp ros2_ws/src/ugv_bringup/systemd/99-ugv-esp32.rules /etc/udev/rules.d/
+    sudo install -d -m 750 -o ugv -g ugv /etc/ugv
+    chmod +x scripts/check_sros2_profile.sh
     sudo systemctl daemon-reload && sudo udevadm control --reload
+    # SROS2 fail-closed: unity mają ExecStartPre=check_sros2_profile.sh
+    # i ROS_SECURITY_*=Enforce; bez keystore usługi NIE wystartują
+    # (brak kluczy = brak sterowania). Provisioning POZA repo, raz:
+    if [ ! -d /etc/ugv/sros2_keystore ]; then
+      echo "UWAGA: brak /etc/ugv/sros2_keystore — usługi nie wystartują (fail-closed)."
+      echo "Provisioning SROS2 (na SBC, jako użytkownik ugv):"
+      echo "  ros2 security create_keystore /etc/ugv/sros2_keystore"
+      for enc in ugv_bridge ugv_missions ugv_perception nav2 slam ekf sensors description operator_panel vizanti; do
+        echo "  ros2 security create_enclave /etc/ugv/sros2_keystore /$enc"
+        echo "  ros2 security generate_artifacts -k /etc/ugv/sros2_keystore -e /$enc -p config/security/sros2/policies/$enc.xml"
+      done
+      echo "  chmod 700 /etc/ugv/sros2_keystore"
+    else
+      echo "Keystore SROS2 obecny: /etc/ugv/sros2_keystore (artefakty sprawdzi ExecStartPre)."
+    fi
+    echo "Dane/logi usług: StateDirectory/LogsDirectory (/var/lib/ugv*, /var/log/ugv*) — zgodne z ProtectSystem=strict."
     echo "Włącz autostart: sudo systemctl enable --now ugv.service ugv-panel.service"
     echo "Panel REAL: sekrety/bind w /etc/ugv/panel.env (EnvironmentFile, chmod 600), nie w repo."
+    echo "Opcje bringupu/AUTO: /etc/ugv/ugv.env (UGV_ENABLE_*, UGV_KEEPOUT_CONFIRMED — bez potwierdzenia maski brak AUTO)."
     echo "Restart usługi nie powoduje ruchu: panel/most startują z zatrzaskiem STOP.";;
   install)
     if [ "$MODE" = ros2 ]; then

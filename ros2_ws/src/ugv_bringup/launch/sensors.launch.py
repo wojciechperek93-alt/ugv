@@ -198,6 +198,10 @@ def plan_sensors(config, env=None, overrides=None, use_sim_time=False):
             continue
         node["parameters"].update(cfg.get("driver_params") or {})
         node["parameters"]["use_sim_time"] = bool(use_sim_time)
+        # SROS2: wszystkie sterowniki w enclave /sensors (polityka
+        # config/security/sros2/policies/sensors.xml, profil per
+        # nazwa węzła *_driver).
+        node["enclave"] = "/sensors"
         entry.update(status="enabled", reason=reason, node=node)
         plan.append(entry)
     return plan
@@ -230,7 +234,9 @@ def _launch(context, *args, **kwargs):
             actions.append(Node(
                 package=node["package"], executable=node["executable"],
                 name=node["name"], parameters=[node["parameters"]],
-                remappings=node["remappings"], output="screen"))
+                remappings=node["remappings"], output="screen",
+                additional_env={
+                    "ROS_SECURITY_ENCLAVE_OVERRIDE": node["enclave"]}))
     return actions
 
 

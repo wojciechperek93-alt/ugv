@@ -162,6 +162,8 @@ def stop_reason(tel, tel_age, source):
         return "brak feedbacku płyty EFeru"
     if source == "stop_teleop_latch":
         return "STOP po teleopie (zatrzask; wymagane nowe polecenie)"
+    if source == "stop_auto_gate":
+        return "bramka bezpieczenstwa AUTO zamknieta/brak jej stanu"
     if source not in ("nav", "teleop"):
         return "brak świeżego /cmd_vel"
     return None
@@ -254,6 +256,131 @@ class StopLatches:
         return True
 
 
+# --- Niezależna bramka wyjściowa AUTO -----------------------------------
+# W trybie AUTO każda niezerowa komenda z SBC idzie przez ten most:
+# /cmd_vel (Nav2, misja albo dowolny inny węzeł omijający misję) ORAZ
+# /cmd_vel_teleop (panel/teleop SBC) — bramka obejmuje oba źródła, bez
+# wyjątku dla teleopa. Stan bramek (geofence/lokalizacja/skan/energia)
+# publikuje węzeł misji na /ugv/safety_gate; brak stanu, stan
+# nieświeży/nieprawidłowy albo awaria oceny bramki = niezerowe komendy
+# SBC zablokowane (fail-closed). Komenda zerowa i STOP nigdy nie są
+# blokowane. RC/manual (CH4) i E-stop działają w ESP32 poza mostem
+# i pozostają niezależne od tej bramki.
+AUTO_GATE_SOURCES = ("mission_gates", "safety_gates")
+AUTO_GATE_TIMEOUT_S = 2.0
+
+
+def validate_auto_gate(data, now_stamp=None,
+                       max_age_s=AUTO_GATE_TIMEOUT_S):
+    """Ścisły kontrakt /ugv/safety_gate -> (poprawna_ramka, ok, powód).
+
+    Wymaga: {"ok": bool, "source": "mission_gates", "stamp": <s>,
+    "reason": str}. Stempel z przyszłości albo starszy niż max_age_s
+    (względem zegara ROS mostu) = ramka odrzucona."""
+    if not isinstance(data, dict):
+        return False, False, "bramka: ramka nie jest obiektem"
+    if not isinstance(data.get("ok"), bool):
+        return False, False, "bramka: brak bool ok"
+    if data.get("source") not in AUTO_GATE_SOURCES:
+        return False, False, "bramka: nieznane zrodlo stanu"
+    stamp = data.get("stamp")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) \
+            or not math.isfinite(stamp):
+        return False, False, "bramka: brak/zly stamp"
+    if now_stamp is not None:
+        if isinstance(now_stamp, bool) \
+                or not isinstance(now_stamp, (int, float)) \
+                or not math.isfinite(now_stamp):
+            return False, False, "bramka: brak zegara do oceny stempla"
+        age = float(now_stamp) - float(stamp)
+        if age < -0.5 or age > max_age_s:
+            return False, False, "bramka: stempel nieaktualny/przyszly"
+    reason = data.get("reason", "")
+    if not isinstance(reason, str):
+        return False, False, "bramka: zly reason"
+    return True, data["ok"], reason
+
+
+class AutoGateState:
+    """Ostatni stan bramki AUTO + świeżość odbioru (monotonic).
+
+    Start: zamknięta. Nieprawidłowa ramka zamyka bramkę od razu;
+    brak świeżych ramek dłużej niż timeout też ją zamyka."""
+
+    def __init__(self, timeout_s=AUTO_GATE_TIMEOUT_S):
+        self.timeout_s = float(timeout_s)
+        self.ok = False
+        self.reason = "brak stanu bramki AUTO"
+        self.receipt_t = None
+
+    def update(self, data, now, now_stamp=None):
+        """True gdy ramka poprawna i przyjęta; zła ramka = zamknięta."""
+        try:
+            valid, ok, reason = validate_auto_gate(
+                data, now_stamp=now_stamp, max_age_s=self.timeout_s)
+        except Exception:
+            valid, ok, reason = False, False, "bramka: blad walidacji"
+        if not valid or isinstance(now, bool) \
+                or not isinstance(now, (int, float)) \
+                or not math.isfinite(now):
+            self.ok = False
+            self.reason = reason if not valid else "bramka: zly czas odbioru"
+            self.receipt_t = None
+            return False
+        self.ok = ok
+        self.reason = reason
+        self.receipt_t = float(now)
+        return True
+
+    def age_s(self, now):
+        if self.receipt_t is None or isinstance(now, bool) \
+                or not isinstance(now, (int, float)) \
+                or not math.isfinite(now):
+            return None
+        return float(now) - self.receipt_t
+
+    def is_ok(self, now):
+        """Fail-closed: tylko jawne świeże ok=True otwiera AUTO."""
+        try:
+            age = self.age_s(now)
+            return bool(self.ok is True and age is not None
+                        and 0.0 <= age <= self.timeout_s)
+        except Exception:
+            return False
+
+
+def _is_zero_cmd(cmd):
+    """True tylko dla poprawnej komendy (throttle, steer) == (0, 0);
+    komenda niezerowa, NaN/inf albo o złym kształcie = niezerowa
+    (fail-closed przy zamkniętej bramce)."""
+    try:
+        values = tuple(cmd)
+    except TypeError:
+        return False
+    return len(values) == 2 and all(
+        not isinstance(v, bool) and isinstance(v, (int, float))
+        and math.isfinite(v) and float(v) == 0.0 for v in values)
+
+
+def gated_arbitrate(now, teleop, teleop_t, nav, nav_t,
+                    teleop_timeout=0.5, cmd_timeout=0.4,
+                    teleop_stop=False, auto_gate_ok=False):
+    """Arbitraż z bramką AUTO na wyjściu mostu: przy zamkniętej bramce
+    KAŻDA niezerowa komenda SBC — z /cmd_vel (Nav2/misja/inne źródło)
+    i z /cmd_vel_teleop (panel/teleop), bez wyjątku — daje STOP
+    ("stop_auto_gate"), a nie ruch. Komenda zerowa z obu źródeł zawsze
+    przechodzi, a zatrzask STOP po teleopie / jawny STOP nigdy nie są
+    blokowane. RC/manual i E-stop są w ESP32, poza tym arbitrażem."""
+    cmd, stop, source = arbitrate(now, teleop, teleop_t, nav, nav_t,
+                                  teleop_timeout, cmd_timeout,
+                                  teleop_stop=teleop_stop)
+    if auto_gate_ok is True or source not in ("teleop", "nav"):
+        return cmd, stop, source
+    if _is_zero_cmd(cmd):
+        return (0.0, 0.0), 0, source
+    return (0.0, 0.0), 1, "stop_auto_gate"
+
+
 class UgvBridge(Node):
     def __init__(self):
         super().__init__("ugv_bridge")
@@ -268,6 +395,10 @@ class UgvBridge(Node):
         # albo "unknown" = nie publikuj procentu. Bez configu bezpiecznie
         # "unknown"; bridge.yaml ustawia profil zamontowanego pakietu.
         self.declare_parameter("battery_profile", "unknown")
+        # Świeżość stanu bramki AUTO (/ugv/safety_gate z węzła misji);
+        # brak/nieświeży stan = niezerowe komendy SBC (/cmd_vel
+        # i /cmd_vel_teleop) zablokowane; zero/STOP zawsze przechodzą.
+        self.declare_parameter("auto_gate_timeout_s", AUTO_GATE_TIMEOUT_S)
         for w in ("fl", "fr", "rl", "rr"):
             self.declare_parameter(f"sign_{w}", 1)  # kalibracja znaku RPM koła
         
@@ -290,6 +421,11 @@ class UgvBridge(Node):
         self.teleop = None; self.teleop_time = 0.0
         self.teleop_stop = False  # jawny STOP z teleopa (np. NaN)
         self.stop_latches = StopLatches()  # zatrzaski /ugv/stop_cmd per źródło
+        gate_timeout = self.get_parameter("auto_gate_timeout_s").value
+        self.auto_gate = AutoGateState(
+            gate_timeout if isinstance(gate_timeout, (int, float))
+            and math.isfinite(gate_timeout) and gate_timeout > 0
+            else AUTO_GATE_TIMEOUT_S)
         self.last_tel = None; self.last_tel_time = 0.0
         self.source = "stop"
         self.x = self.y = self.yaw = 0.0
@@ -300,6 +436,8 @@ class UgvBridge(Node):
                                  self.on_teleop, 10)
         self.create_subscription(String, "/ugv/stop_cmd",
                                  self.on_stop_cmd, 10)
+        self.create_subscription(String, "/ugv/safety_gate",
+                                 self.on_auto_gate, 10)
         self.status_pub = self.create_publisher(String, "/ugv/status", 10)
         self.link_pub = self.create_publisher(String, "/ugv/link_status", 10)
         self._link_state = None
@@ -345,6 +483,20 @@ class UgvBridge(Node):
             self.teleop_stop = False
         self.teleop_time = time.monotonic()
 
+    def on_auto_gate(self, msg):
+        # Stan bramki AUTO z węzła misji; zła/nieświeża ramka zamyka
+        # bramkę (AutoGateState), nie zostawia poprzedniego "ok".
+        try:
+            data = json.loads(msg.data)
+        except (ValueError, TypeError, AttributeError):
+            data = None
+        now_stamp = self.get_clock().now().nanoseconds / 1e9
+        if not self.auto_gate.update(data, time.monotonic(),
+                                     now_stamp=now_stamp):
+            self.get_logger().warn(
+                f"/ugv/safety_gate: odrzucona ramka ({self.auto_gate.reason})",
+                throttle_duration_sec=5.0)
+
     @property
     def panel_stop(self):
         return self.stop_latches.active
@@ -385,6 +537,12 @@ class UgvBridge(Node):
             "fs_guard": bool(fresh_valid and tel["fs_guard"]),
             "auto_ready": bool(ready),
             "drive_available": bool(ready),
+            "auto_gate_ok": bool(self.auto_gate.is_ok(time.monotonic())),
+            "auto_gate_reason": self.auto_gate.reason,
+            "auto_gate_age_s": (round(self.auto_gate.age_s(
+                time.monotonic()), 2)
+                if self.auto_gate.age_s(time.monotonic()) is not None
+                else None),
             "battery_profile": str(
                 self.get_parameter("battery_profile").value),
         }
@@ -423,12 +581,20 @@ class UgvBridge(Node):
         if self.panel_stop:
             (throttle, steer), stop, self.source = (0.0, 0.0), 1, "stop_panel"
         else:
-            (throttle, steer), stop, self.source = arbitrate(
+            # Bramka wyjściowa AUTO na arbitrażu: obejmuje każde źródło
+            # /cmd_vel i /cmd_vel_teleop; awaria/brak stanu bramki =
+            # stop dla niezerowych komend SBC (zero/STOP przechodzą,
+            # zatrzask STOP panelu powyżej ma pierwszeństwo).
+            try:
+                gate_ok = self.auto_gate.is_ok(now)
+            except Exception:
+                gate_ok = False
+            (throttle, steer), stop, self.source = gated_arbitrate(
             now, self.teleop, self.teleop_time,
             self.cmd, self.cmd_time,
             self.get_parameter("teleop_timeout").value,
             self.get_parameter("cmd_timeout").value,
-            teleop_stop=self.teleop_stop)
+            teleop_stop=self.teleop_stop, auto_gate_ok=gate_ok)
         line = json.dumps({"throttle": throttle, "steer": steer,
                            "stop": stop}, separators=(",", ":")) + "\n"
         try:
