@@ -99,7 +99,7 @@ const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&
 // Liczba z telemetrii albo "—": dynamiczne pola NIGDY nie trafiają do
 // innerHTML bez esc()/num()/textContent (telemetria jest niezaufana).
 const num=(v,fallback="—")=>Number.isFinite(Number(v))&&v!==null&&v!==""?String(Number(v)):fallback;
-function safeCamUrl(u){try{const url=new URL(u,location.origin);
+function safeCamUrl(u){if(!u||!String(u).trim())return"";try{const url=new URL(u,location.origin);
  return["http:","https:"].includes(url.protocol)?url.href:""}catch(e){return""}}
 let ST={},CFG={schedules:[],settings:{}},MAP=null,CAMS={},PTZ={},DIAG=null,ALERTS=[];
 const TABS=["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Zdarzenia","Diagnostyka","Ustawienia"];
@@ -250,6 +250,36 @@ async function loadEvidence(img){
   if(evidenceBlob.blob)URL.revokeObjectURL(evidenceBlob.blob);
   evidenceBlob={url:url.href,blob,token,session};img.src=blob}
  catch(e){img.alt="Klatka dowodowa niedostępna ("+e.message+")"}}
+
+let demoCamTimer=null,demoCamBlobs={};
+function stopDemoCams(){if(demoCamTimer){clearInterval(demoCamTimer);
+ demoCamTimer=null}
+ Object.values(demoCamBlobs).forEach(b=>URL.revokeObjectURL(b));
+ demoCamBlobs={}}
+async function loadDemoFrame(img){
+ const i=img.dataset.demoCam;
+ const token=sessionStorage.getItem("ugv_token")||"";
+ const session=sessionStorage.getItem("ugv_session")||"";
+ const headers={};if(session)headers["X-UGV-Session"]=session;
+ else if(token)headers["X-UGV-Token"]=token;
+ try{
+  const r=await fetch(`/api/demo/camera/${i}.png`,
+   {headers,redirect:"error",cache:"no-store"});
+  if(!r.ok)throw new Error(r.status);
+  const blob=URL.createObjectURL(await r.blob());
+  if((sessionStorage.getItem("ugv_token")||"")!==token||
+     (sessionStorage.getItem("ugv_session")||"")!==session||
+     !document.contains(img)){URL.revokeObjectURL(blob);return}
+  if(demoCamBlobs[i])URL.revokeObjectURL(demoCamBlobs[i]);
+  demoCamBlobs[i]=blob;img.src=blob}
+ catch(e){img.alt=img.dataset.camAlt+" ("+e.message+")"}}
+function startDemoCams(){
+ stopDemoCams();
+ const imgs=[...document.querySelectorAll("img[data-demo-cam]")];
+ if(!imgs.length)return;
+ const tick=()=>imgs.forEach(img=>{if(document.contains(img))
+  loadDemoFrame(img)});
+ tick();demoCamTimer=setInterval(tick,700)}
 function renderAlerts(){
  const b=$("#alert-banner");
  if(!ALERTS.length){b.className="";b.innerHTML="";return}
@@ -324,7 +354,7 @@ function camCard(i){
  return card(`Kamera ${i}${model?" — "+model:""}${demo?" (DEMO — symulacja)":""}`,
   (url?`<img class="cam" src="${esc(url)}" alt="Obraz z kamery ${i}"
      data-cam-alt="Kamera ${i}: obraz niedostępny">`
-   :demo?`<img class="cam" src="/api/demo/camera/${i}.mjpeg"
+   :demo?`<img class="cam" data-demo-cam="${i}"
      alt="Symulowany obraz kamery ${i} (DEMO)"
      data-cam-alt="Kamera ${i} DEMO: obraz niedostępny">
      <p class="hint">Obraz symulowany (DEMO) — nie jest to prawdziwa kamera.</p>
@@ -404,7 +434,7 @@ function render(force=false){
  TABS.forEach(t=>{const b=$("#tab-"+t);b.className=t==tab?"on":"";
   b.setAttribute("aria-selected",String(t==tab))});
  if(!force&&renderedTab===tab&&PRESERVE.has(tab)){updateDynamic();return}
- deadman.stop();
+ deadman.stop();stopDemoCams();
  renderedTab=tab;
  const v=$("#view");
  if(tab=="Pulpit")v.innerHTML=`<div class="wall">
@@ -555,7 +585,12 @@ async function loadEvents(){
     (p.confidence!=null?` · pewność ${Math.round(p.confidence*100)}%`:"")+
     ` · ${esc(alertLocation(p))}`+
     (e.acked?" · potwierdzone":e.muted_until&&e.muted_until*1000>Date.now()
-      ?" · wyciszone":"")+(e.notified?" 📲":"")+"</li>"}).join("")+"</ul>"}
+      ?" · wyciszone":"")+(e.notified?" 📲":"")+
+    ((p.evidence&&p.evidence.image_url)
+      ?`<br><img class="evidence" data-evidence="${esc(p.evidence.image_url)}"
+         alt="Klatka dowodowa zdarzenia">`
+      :" · klatka/dowód: niedostępne")+"</li>"}).join("")+"</ul>";
+  el.querySelectorAll("img.evidence").forEach(loadEvidence)}
  catch(e){const el=$("#ev");if(el)el.textContent="Nie udało się pobrać zdarzeń.";
   showError(e)}}
 function drawMap(){const cv=$("#map");if(!cv)return;const c=cv.getContext("2d");
@@ -698,6 +733,7 @@ async function savePowerSchedule(){const t=$("#power-sched-time").value;
  catch(e){showError(e,"Harmonogram wake NIE zapisany: ")}
  refresh()}
 function bindView(){
+ startDemoCams();
  document.querySelectorAll("img.cam[data-cam-alt]").forEach(img=>
   img.addEventListener("error",()=>{img.alt=img.dataset.camAlt}));
  document.querySelectorAll("[data-t]").forEach(b=>{

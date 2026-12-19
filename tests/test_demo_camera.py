@@ -95,7 +95,12 @@ def test_demo_person_event_has_evidence():
 
 def test_ui_contract():
     html = (ROOT / "operator" / "index.html").read_text()
-    assert "/api/demo/camera/${i}.mjpeg" in html
+    # Klatki DEMO tylko przez autoryzowany fetch PNG (nagłówki sesji),
+    # nigdy bezpośredni <img src> bez autoryzacji ani token w URL.
+    assert "/api/demo/camera/${i}.png" in html
+    assert 'src="/api/demo/camera/' not in html
+    assert "data-demo-cam" in html
+    assert 'if(!u||!String(u).trim())return""' in html  # pusty adres
     assert "Obraz symulowany (DEMO)" in html
     assert "brak obrazu" in html  # REAL bez kamery
     assert "btn-demo-person" in html
