@@ -71,8 +71,11 @@ function render(){TABS.forEach(t=>$("#tab-"+t).className=t==tab?"on":"");
    <button class="btn" onclick="delSched(${i})">usuń</button></p>`).join("")||"Brak"}</div>
    <input id="stime" type="time"><input id="sname" placeholder="Nazwa patrolu">
    <button class="btn" onclick="addSched()">Dodaj</button>`);
- else if(tab=="Zdarzenia")v.innerHTML=card("Zdarzenia",
-  "<ul>"+(ST.events||[]).slice().reverse().map(e=>`<li>${e.t} [${e.kind}] ${e.msg}</li>`).join("")+"</ul>");
+ else if(tab=="Zdarzenia"){v.innerHTML=card("Historia zdarzeń (M5)",'<div id="ev">Ładowanie…</div>');
+  Promise.all([api("/api/events?limit=100"),api("/api/notifications")]).then(([d,n])=>{
+   $("#ev").innerHTML="<p>Powiadomienia: "+Object.entries(n.channels||{})
+    .map(([k,v])=>k+"="+v).join(", ")+"</p><ul>"+
+    (d.events||[]).map(e=>`<li>${e.t} [${e.priority}/${e.kind}] ${e.msg}${e.notified?" 📲":""}</li>`).join("")+"</ul>"})}
  else if(tab=="Ustawienia"){let s=CFG.settings||{};v.innerHTML=card("Ustawienia",
   `Nazwa<input id="s_name" value="${s.name||""}">Kamera 1 URL<input id="s_camera1" value="${s.camera1||""}">
    Kamera 2 URL<input id="s_camera2" value="${s.camera2||""}">

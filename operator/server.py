@@ -18,7 +18,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "sim"))
+sys.path.insert(0, str(Path(__file__).parent))
 from mock_esp32 import MockEsp32  # noqa: E402
+from monitoring import (EventStore, Monitor, Notifier, Scheduler,  # noqa: E402
+                        validate_schedule)
 
 DEADMAN_S = 0.4
 DATA = Path(__file__).parent / "data.json"
@@ -100,6 +103,11 @@ class App:
         if real:
             from ros_adapter import RosAdapter
             self.adapter = RosAdapter()
+        # M5: historia zdarzeń + reguły/powiadomienia + harmonogramy
+        self.monitor = Monitor(
+            EventStore(Path(__file__).parent / "events.db"), Notifier())
+        self.scheduler = Scheduler()
+        self.monitor.emit("system", "Panel operatora uruchomiony")
         self.store = {"schedules": [], "settings":
                       {"camera1": "", "camera2": "", "name": "UGV patrolowy"}}
         if DATA.exists():
@@ -143,6 +151,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(APP.status())
         elif self.path == "/api/config":
             self.send_json(APP.store)
+        elif self.path.startswith("/api/events"):
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            self.send_json({"events": APP.monitor.store.list(
+                limit=int(q.get("limit", [100])[0]),
+                kind=q.get("kind", [None])[0],
+                min_priority=q.get("min_priority", [None])[0])})
+        elif self.path == "/api/notifications":
+            self.send_json(APP.monitor.notifier.status())
         else:
             self.send_json({"error": "not found"}, 404)
 
@@ -158,6 +175,7 @@ class Handler(BaseHTTPRequestHandler):
                     v.stop_latch = True; v.teleop = (0, 0)
                     if v.mission["state"] == "running": v.mission["state"] = "paused"
                     v.event("stop", "STOP operatora (zatrzask)")
+                APP.monitor.emit("estop", "STOP operatora (zatrzask)")
             elif APP.adapter: APP.adapter.stop()
             return self.send_json({"ok": True, "stop_latch": True})
         if self.path == "/api/stop/reset":
@@ -196,8 +214,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, "mission": v.mission})
             return self.send_json({"error": "misje real: przez ROS 2/Nav2 (M3)"}, 501)
         if self.path == "/api/schedules":
-            APP.store["schedules"] = data.get("schedules", [])
-            APP.save(); return self.send_json({"ok": True})
+            try:
+                APP.store["schedules"] = [validate_schedule(x)
+                                          for x in data.get("schedules", [])]
+            except ValueError as exc:
+                return self.send_json({"error": str(exc)}, 400)
+            APP.save(); return self.send_json({"ok": True,
+                                               "schedules": APP.store["schedules"]})
+        if self.path == "/api/events":  # zdarzenie z percepcji/ROS (M3/M5)
+            kind = str(data.get("kind", "system"))
+            r = APP.monitor.emit(kind, str(data.get("msg", kind)))
+            return self.send_json({"ok": True, **r})
         if self.path == "/api/settings":
             APP.store["settings"].update(data); APP.save()
             return self.send_json({"ok": True, "settings": APP.store["settings"]})
@@ -217,8 +244,24 @@ def main():
     APP = App(real=args.real)
     if APP.vehicle:
         def loop():
+            from datetime import datetime
+            n = 0
             while True:
-                APP.vehicle.tick(); time.sleep(0.1)
+                APP.vehicle.tick(); n += 1
+                if n % 10:  # monitoring/harmonogram co ~1 s, tick co 0,1 s
+                    time.sleep(0.1); continue
+                st = APP.vehicle.status()
+                APP.monitor.check_status(st)
+                for sch in APP.scheduler.due(APP.store["schedules"],
+                                             datetime.now(), st):
+                    with APP.vehicle.lock:
+                        if not APP.vehicle.stop_latch:
+                            APP.vehicle.mission["state"] = "running"
+                            APP.vehicle.event("misja",
+                                              f"Patrol z harmonogramu: {sch['name']}")
+                    APP.monitor.emit("mission_started",
+                                     f"Patrol z harmonogramu: {sch['name']}")
+                time.sleep(0.1)
         threading.Thread(target=loop, daemon=True).start()
     print(f"Centrum operatorskie: http://{args.host}:{args.port} "
           f"({'REAL/ROS2' if args.real else 'DEMO'})")
