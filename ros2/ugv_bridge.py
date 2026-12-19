@@ -35,6 +35,18 @@ except ImportError:
     serial = None
 
 
+def valid_telemetry(tel):
+    if not isinstance(tel, dict):
+        return False
+    for key in ("rpm_fl", "rpm_fr", "rpm_rl", "rpm_rr", "vbat_f", "vbat_r"):
+        v = tel.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False
+        if not math.isfinite(v):
+            return False
+    return tel.get("fb_f") in (0, 1) and tel.get("fb_r") in (0, 1)
+
+
 def twist_to_cmd(linear_x, angular_z, max_speed, track_width):
     """Twist -> (throttle, steer) ESP32, kinematyka differential drive.
 
@@ -57,16 +69,17 @@ class UgvBridge(Node):
         self.declare_parameter("wheel_radius", 0.0825)  # koło 6,5"
         self.declare_parameter("track_width", 0.55)     # ZMIERZ
         self.declare_parameter("max_speed", 5.5)        # m/s ~20 km/h
-        self.declare_parameter("max_yaw_rate", 1.5)     # rad/s
-
+        for w in ("fl", "fr", "rl", "rr"):
+            self.declare_parameter(f"sign_{w}", 1)  # kalibracja znaku RPM koła
+        
         self.wheel_r = self.get_parameter("wheel_radius").value
         self.track = self.get_parameter("track_width").value
         self.max_speed = self.get_parameter("max_speed").value
-        self.max_yaw = self.get_parameter("max_yaw_rate").value
 
         if serial is None:
             raise RuntimeError("Brak pyserial: pip install pyserial")
-        if self.max_speed <= 0 or self.track <= 0 or self.wheel_r <= 0:
+        if not all(math.isfinite(v) and v > 0
+                   for v in (self.max_speed, self.track, self.wheel_r)):
             raise ValueError("max_speed/track_width/wheel_radius muszą być > 0")
         self.ser = serial.Serial(
             self.get_parameter("port").value,
@@ -152,8 +165,16 @@ class UgvBridge(Node):
             except Exception:
                 self.reconnect()  # bez tego: ciasna pętla 100% CPU na martwym porcie
                 continue
-            self.publish_odom(tel)
-            self.publish_battery(tel)
+            if not valid_telemetry(tel):
+                self.get_logger().warn("Telemetria: zły schemat/wartości",
+                                       throttle_duration_sec=5.0)
+                continue
+            try:
+                self.publish_odom(tel)
+                self.publish_battery(tel)
+            except Exception as exc:  # zła telemetria nie zabija wątku
+                self.get_logger().warn(f"Telemetria: {exc}",
+                                       throttle_duration_sec=5.0)
 
     def publish_odom(self, tel):
         # Stare RPM po odpięciu płyty NIE mogą dalej całkować pozycji.
@@ -164,8 +185,10 @@ class UgvBridge(Node):
         def rpm_to_ms(rpm):
             return rpm * 2 * math.pi * self.wheel_r / 60.0
 
-        v_left = rpm_to_ms((tel.get("rpm_fl", 0) + tel.get("rpm_rl", 0)) / 2)
-        v_right = rpm_to_ms((tel.get("rpm_fr", 0) + tel.get("rpm_rr", 0)) / 2)
+        s = {w: self.get_parameter(f"sign_{w}").value
+             for w in ("fl", "fr", "rl", "rr")}
+        v_left = rpm_to_ms((s["fl"] * tel["rpm_fl"] + s["rl"] * tel["rpm_rl"]) / 2)
+        v_right = rpm_to_ms((s["fr"] * tel["rpm_fr"] + s["rr"] * tel["rpm_rr"]) / 2)
         v = (v_left + v_right) / 2
         omega = (v_right - v_left) / self.track
 
