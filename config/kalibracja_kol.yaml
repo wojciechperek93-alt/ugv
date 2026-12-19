@@ -1,0 +1,15 @@
+# Kalibracja per koło UGV — wartości startowe, do pomiaru na klockach (TBD)
+ugv_bridge:
+  ros__parameters:
+    wheel_radius: 0.0825        # 6.5" koło; zmierzyć pod obciążeniem TBD
+    track_width: 0.55           # rozstaw stron; zmierzyć TBD
+    max_speed: 5.5              # m/s ~20 km/h; zweryfikować RPM TBD
+    sign_fl: 1                  # znaki RPM per koło: +1/-1, kalibracja TBD
+    sign_fr: 1
+    sign_rl: 1
+    sign_rr: 1
+firmware:
+  inv_front: 1                  # INV_FRONT w firmware; kierunek płyty TBD
+  inv_rear: 1                   # INV_REAR
+  inv_steer: 1                  # INV_STEER
+  patrol_limit: 0.4             # limit KOMENDY AUTO, nie gwarantowana prędkość

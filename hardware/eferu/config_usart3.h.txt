@@ -1,0 +1,10 @@
+// Szablon parametrów EFeru — wariant USART3 (kabel sideboard: prawy krótki)
+// Przenieś do config.h swojej wersji EFeru i zweryfikuj nazwy opcji
+// z dokumentacją tej wersji. Wersja/commit EFeru: TBD (zapisać!)
+#define CONTROL_SERIAL_USART3
+#define FEEDBACK_SERIAL_USART3
+// #define ENABLE_ODOMETRY        // MUSI być wyłączone (ramka 18 B)
+// #define SPD_MODE               // rozważyć; zweryfikować skalowanie na klockach
+// Timeout UART: 0,5-1 s (nazwa opcji wg wersji upstream: TBD)
+// Limity prądu silnika/baterii: TBD po pomiarach (start ostrożnie)
+// Limit RPM: ~1000; kalibracja napięcia baterii: 10S teraz, 12S po weryfikacji
