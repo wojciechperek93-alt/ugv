@@ -1,0 +1,51 @@
+# Końcowy test ROS 2 Jazzy / Nav2 NavigateToPose na danych
+# syntetycznych (bez fizycznego pojazdu). Jednorazowy workflow.
+#
+# AKTYWACJA (integracja Muse nie ma uprawnienia workflows):
+# utwórz przez UI GitHuba plik .github/workflows/nav2-e2e.yml
+# z dokładnie tą treścią (skopiuj cały ten plik), na gałęzi
+# nav2-e2e-workflow albo main. Potem: Actions -> "Nav2 E2E
+# (syntetyczny)" -> Run workflow. Zielony przebieg = PASS,
+# czerwony = FAIL (przyczyna w logu kroku testu i artefaktach).
+name: Nav2 E2E (syntetyczny)
+on:
+  workflow_dispatch:
+  push:
+    branches: [nav2-e2e-workflow]
+permissions:
+  contents: read
+jobs:
+  nav2-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalacja ROS 2 Jazzy + Nav2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl gnupg lsb-release
+          sudo curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key -o /usr/share/keyrings/ros-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo $UBUNTU_CODENAME) main" | sudo tee /etc/apt/sources.list.d/ros2.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y \
+            ros-jazzy-ros-base \
+            ros-jazzy-nav2-bringup \
+            ros-jazzy-nav2-map-server \
+            ros-jazzy-slam-toolbox \
+            python3-colcon-common-extensions
+      - name: Colcon build workspace
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          cd ros2_ws && colcon build --symlink-install
+      - name: Test Nav2 NavigateToPose (dane syntetyczne)
+        id: nav2_test
+        run: bash tests/nav2_e2e/run_nav2_e2e.sh
+      - name: Artefakty logów
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nav2-e2e-logi
+          path: |
+            /tmp/nav2_e2e_launch.log
+            ros2_ws/log/
+          if-no-files-found: ignore
