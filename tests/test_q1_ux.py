@@ -118,11 +118,11 @@ def test_ros_adapter_map_trajectory_diagnostics():
     node = FakeNode()
     adapter = RosAdapter(node=node, map_msg_type=object,
                          diag_msg_type=object)
-    assert "/ugv/map" in node.subs and "/diagnostics" in node.subs
+    assert "/map" in node.subs and "/diagnostics" in node.subs
     w, h = 320, 200
     data = [0] * (w * h)
     data[10 * w + 10] = 100
-    node.subs["/ugv/map"](SimpleNamespace(
+    node.subs["/map"](SimpleNamespace(
         header=SimpleNamespace(frame_id="map"),
         info=SimpleNamespace(width=w, height=h, resolution=0.05,
                              origin=SimpleNamespace(
@@ -140,7 +140,7 @@ def test_ros_adapter_map_trajectory_diagnostics():
                         values=[SimpleNamespace(key="hz", value="5")])]))
     st = adapter.status()
     assert st["map"]["width"] <= 160 and 100 in st["map"]["data"]
-    assert st["map"]["source"] == "/ugv/map"
+    assert st["map"]["source"] == "/map"
     assert st["trajectory"] == [] and st["position_known"] is False  # brak TF odom->map: ukryte
     assert st["diagnostics"]["lidar"]["level"] == 1
     assert st["freshness"]["map_age_s"] is not None

@@ -187,7 +187,7 @@ class DemoVehicle:
 
 def demo_map():
     """Syntetyczna mapa occupancy DEMO (oznaczona source=demo): hala
-    20x16 m, ściany na obwodzie i przeszkody; nigdy nie udaje /ugv/map."""
+    20x16 m, ściany na obwodzie i przeszkody; nigdy nie udaje /map."""
     w, h, res = 40, 32, 0.5
     data = [0] * (w * h)
     for r in range(h):

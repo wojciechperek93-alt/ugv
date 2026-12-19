@@ -120,7 +120,10 @@ class DetectionNode(Node):
                         "evidence_max_files").value),
                     max_age_days=float(self.get_parameter(
                         "evidence_max_age_days").value),
-                    kind=str(event.get("type") or "zdarzenie"))
+                    kind=str(event.get("type") or "zdarzenie"),
+                    width=getattr(msg, "width", None),
+                    height=getattr(msg, "height", None),
+                    step=getattr(msg, "step", None))
             except Exception as exc:
                 self.last_error = f"zapis dowodu: {exc}"
             attach_evidence(event, frame_name, location=None)

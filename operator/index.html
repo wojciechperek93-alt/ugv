@@ -213,6 +213,19 @@ function alertLocation(p){
  if(loc.lat!=null&&loc.lon!=null)parts.push(`${loc.lat}, ${loc.lon}`);
  if(loc.frame_id)parts.push("układ: "+loc.frame_id);
  return parts.length?"lokalizacja: "+parts.join(", "):"lokalizacja: niedostępne"}
+let evidenceBlob={url:null,blob:null};
+async function loadEvidence(img){
+ // Chroniony dowód: fetch z X-UGV-Token -> blob URL (img src bez
+ // nagłówka dostałby 403). Cache jednego blobu, stary zwalniany.
+ if(!img)return;const url=img.dataset.evidence;if(!url)return;
+ if(evidenceBlob.url===url&&evidenceBlob.blob){img.src=evidenceBlob.blob;return}
+ const headers={};const token=localStorage.getItem("ugv_token");
+ if(token)headers["X-UGV-Token"]=token;
+ try{const r=await fetch(url,{headers});if(!r.ok)throw new Error(r.status);
+  const blob=URL.createObjectURL(await r.blob());
+  if(evidenceBlob.blob)URL.revokeObjectURL(evidenceBlob.blob);
+  evidenceBlob={url,blob};img.src=blob}
+ catch(e){img.alt="Klatka dowodowa niedostępna ("+e.message+")"}}
 function renderAlerts(){
  const b=$("#alert-banner");
  if(!ALERTS.length){b.className="";b.innerHTML="";return}
@@ -226,11 +239,12 @@ function renderAlerts(){
   `${esc(a.msg)}<br>pewność: ${conf} · niepewność: ${unc} · `+
   `${esc(alertLocation(p))} · klatka/dowód: ${ev?"dostępny":"niedostępne"}`+
   (ALERTS.length>1?`<br>+ ${ALERTS.length-1} kolejnych alertów`:"")+
-  (ev?`<img class="evidence" src="${esc(ev)}" alt="Klatka dowodowa alertu">`:"")+
+  (ev?`<img class="evidence" data-evidence="${esc(ev)}" alt="Klatka dowodowa alertu">`:"")+
   `<br><button class="btn" id="alert-ack">Potwierdzam</button>
    <button class="btn" id="alert-mute">Wycisz na 15 min</button>
    <span class="hint">Potwierdzenie jest trwałe (serwer) — alert nie wróci
    po odświeżeniu. Brak automatycznych działań pojazdu.</span>`;
+ loadEvidence(b.querySelector("img.evidence"));
  $("#alert-ack").onclick=()=>ackAlert(a.id,"ack");
  $("#alert-mute").onclick=()=>ackAlert(a.id,"mute");
  if(soundOn&&!sounded.has(a.id)){sounded.add(a.id);beep()}}
@@ -326,7 +340,7 @@ function mapInfoText(){
  const g=MAP&&MAP.map;
  const layer=g?`warstwa occupancy: ${esc(g.source||"ROS")} (${g.width}×${g.height}, `+
    `${g.resolution} m/komórkę, wiek ${g.age_s??"—"} s)`
-  :"warstwa occupancy: niedostępna (brak /ugv/map)";
+  :"warstwa occupancy: niedostępna (brak /map)";
  return `Pozycja: x=${ST.x??"—"}, y=${ST.y??"—"}, yaw=${ST.yaw??"—"} · `+
   `waypointy: ${((ST.mission||{}).waypoints||[]).length} · ${layer} · `+
   `niebieski trójkąt = pojazd, linia = trajektoria`}

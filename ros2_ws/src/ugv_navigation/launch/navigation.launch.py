@@ -46,9 +46,9 @@ def plan_navigation(mode="mapping", use_sim_time=False, map_file=""):
         slam = {"package": "slam_toolbox",
                 "executable": _SLAM_EXECUTABLE[mode],
                 "name": "slam_toolbox", "parameters": params,
-                # Panel subskrybuje /ugv/map (QoS transient_local);
-                # producent slam_toolbox publikuje /map -> remap.
-                "remappings": [("/map", "/ugv/map")]}
+                # Standardowy /map: producent slam_toolbox, Nav2
+                # static_layer i panel (QoS transient_local) zgodne.
+                "remappings": []}
     return {
         "mode": mode,
         "use_sim_time": bool(use_sim_time),

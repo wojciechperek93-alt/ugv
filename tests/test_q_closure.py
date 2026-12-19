@@ -41,8 +41,8 @@ def map_msg():
 node = FakeNode()
 ad = RosAdapter(node=node, map_msg_type=object, diag_msg_type=object)
 assert MAP_QOS["durability"] == "transient_local"
-assert node.qos["/ugv/map"] is MAP_QOS
-node.subs["/ugv/map"](map_msg())
+assert node.qos["/map"] is MAP_QOS
+node.subs["/map"](map_msg())
 node.subs["/odom"](odom(1.0, 2.0))
 st = ad.status()
 assert st["position_known"] is False and st["x"] is None and st["y"] is None, st
@@ -50,14 +50,14 @@ assert st["trajectory"] == []
 node2 = FakeNode()
 ad2 = RosAdapter(node=node2, map_msg_type=object, diag_msg_type=object,
                  tf_lookup=lambda m, o: (10.0, 20.0, 0.0))
-node2.subs["/ugv/map"](map_msg())
+node2.subs["/map"](map_msg())
 node2.subs["/odom"](odom(1.0, 2.0))
 st2 = ad2.status()
 assert st2["position_known"] and (st2["x"], st2["y"]) == (11.0, 22.0), st2
 assert st2["position_frame"] == "map" and st2["trajectory"] == [[11.0, 22.0]]
 # launch remap producenta
 nav = (ROOT / "ros2_ws/src/ugv_navigation/launch/navigation.launch.py").read_text()
-assert '("/map", "/ugv/map")' in nav and "remappings=slam" in nav
+assert '"/ugv/map"' not in nav  # standardowy /map dla Nav2+panelu
 html = (ROOT / "operator/index.html").read_text()
 assert "ST.x??0" not in html and "Pozycja pojazdu nieznana" in html
 print("1 mapa QoS/TF/ukryta pozycja: OK")

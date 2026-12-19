@@ -6,21 +6,62 @@ depth); sam frame_id NIE jest lokalizacją — bez wiarygodnej pozycji
 zdarzenie ma location=None i location_available=False.
 """
 import os
+import struct
 import time
+import zlib
 from pathlib import Path
 
 DEFAULT_DIR = Path.home() / ".local" / "share" / "ugv" / "evidence"
-_EXT = {"jpeg": ".jpg", "jpg": ".jpg", "png": ".png",
-        "rgb8": ".rgb", "bgr8": ".bgr", "mono8": ".gray"}
+_EXT = {"jpeg": ".jpg", "jpg": ".jpg", "png": ".png"}
+_RAW = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4, "mono8": 1}
+
+
+def _png_chunk(tag, data):
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def raw_to_png(data, encoding, width, height, step=None):
+    """Surowe piksele rgb8/bgr8/rgba8/bgra8/mono8 -> PNG (stdlib).
+    Zwraca bytes albo None przy złych wymiarach/danych."""
+    enc = str(encoding).lower().split(";")[0].strip()
+    ch = _RAW.get(enc)
+    if not ch or not width or not height:
+        return None
+    width, height = int(width), int(height)
+    step = int(step) if step else width * ch
+    if width <= 0 or height <= 0 or step < width * ch \
+            or len(data) < step * (height - 1) + width * ch:
+        return None
+    color = {1: 0, 3: 2, 4: 6}[ch]
+    rows = []
+    for y in range(height):
+        row = bytearray(data[y * step:y * step + width * ch])
+        if enc.startswith("bgr"):  # BGR(A) -> RGB(A)
+            for i in range(0, len(row), ch):
+                row[i], row[i + 2] = row[i + 2], row[i]
+        rows.append(b"\x00" + bytes(row))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(b"".join(rows)))
+            + _png_chunk(b"IEND", b""))
 
 
 def save_evidence_frame(data, encoding="jpeg", directory=None,
                         max_files=200, max_age_days=30, now=None,
-                        kind="zdarzenie"):
+                        kind="zdarzenie", width=None, height=None,
+                        step=None):
     """Zapisz klatkę; zwraca nazwę pliku albo None (brak danych).
-    data: bytes (JPEG/PNG z kamery albo surowe piksele wg encoding)."""
+    JPEG/PNG zapisywane wprost; surowe rgb8/bgr8/mono8 konwertowane
+    do PNG (przeglądarkowy) — wymaga width/height, inaczej None."""
     if not data:
         return None
+    enc = str(encoding).lower().split(";")[0].strip()
+    if enc in _RAW:
+        data = raw_to_png(data, enc, width, height, step)
+        if data is None:
+            return None
+        encoding = "png"
     now = time.time() if now is None else now
     d = Path(directory) if directory else DEFAULT_DIR
     d.mkdir(parents=True, exist_ok=True)

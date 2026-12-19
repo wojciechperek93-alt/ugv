@@ -80,13 +80,18 @@ def _location(p):
         v = _num(loc.get(src, p.get(src)))
         if v is not None and dst not in out:
             out[dst] = round(v, 6)
+    # Sam frame_id/zone NIE jest lokalizacją osoby: wymagane współrzędne.
+    if not (("x" in out and "y" in out) or ("lat" in out and "lon" in out)):
+        return None
+    if p.get("location_available") is False:
+        return None
     frame = loc.get("frame_id") or p.get("frame_id") or p.get("frame")
     if frame:
         out["frame_id"] = str(frame)[:64]
     zone = loc.get("zone") or p.get("zone") or p.get("area")
     if zone:
         out["zone"] = str(zone)[:128]
-    return out or None
+    return out
 
 
 def normalize_ros_event(payload):
@@ -114,10 +119,12 @@ def normalize_ros_event(payload):
         unc = max(0.0, min(1.0, unc))
     elif conf is not None:
         unc = round(1.0 - conf, 4)
-    ev = payload.get("evidence") if isinstance(
-        payload.get("evidence"), dict) else {}
+    raw_ev = payload.get("evidence")
+    ev = raw_ev if isinstance(raw_ev, dict) else {}
+    # Producent (attach_evidence) wysyła evidence jako string URL.
     evidence_url = _safe_url(
-        ev.get("image_url") or ev.get("frame_url") or ev.get("url")
+        (raw_ev if isinstance(raw_ev, str) else None)
+        or ev.get("image_url") or ev.get("frame_url") or ev.get("url")
         or payload.get("image_url") or payload.get("frame_url")
         or payload.get("snapshot_url") or payload.get("evidence_url"))
     evidence = None

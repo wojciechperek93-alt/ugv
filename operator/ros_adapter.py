@@ -158,7 +158,7 @@ class RosAdapter:
         self.mission_raw, self.mission_t = None, 0.0
         self.route = []                             # ostatnia trasa z panelu
         self.events = []
-        self.map_grid, self.map_t = None, 0.0      # /ugv/map OccupancyGrid
+        self.map_grid, self.map_t = None, 0.0      # /map OccupancyGrid
         self.trajectory = []                       # ślad z /odom
         self.diagnostics, self.diag_t = {}, 0.0    # /diagnostics
         self.detection, self.detection_t = None, 0.0  # /ugv/detection_status
@@ -197,7 +197,7 @@ class RosAdapter:
             # (w testach hosta wstrzykiwane jawnie map_msg_type=...).
             map_type = map_msg_type or OccupancyGrid
             if map_type is not None:
-                self.node.create_subscription(map_type, "/ugv/map",
+                self.node.create_subscription(map_type, "/map",
                                               self._on_map, MAP_QOS)
             diag_type = diag_msg_type or DiagnosticArray
             if diag_type is not None:
@@ -333,7 +333,7 @@ class RosAdapter:
                 "origin": [float(_get(origin, "x", default=0) or 0),
                            float(_get(origin, "y", default=0) or 0)],
                 "frame_id": str(frame), "data": cells,
-                "source": "/ugv/map"}
+                "source": "/map"}
             self.map_t = self.clock()
 
     def _on_diagnostics(self, msg):

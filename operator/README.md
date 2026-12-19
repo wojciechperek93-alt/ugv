@@ -96,7 +96,7 @@ monitoring w real i logika deadman UI (node, jeśli dostępny).
 
 ## Q1: pulpit, alerty, diagnostyka, PTZ
 - **Pulpit** (widok startowy, ekran ścienny): dostępność kamer, mapa
-  z warstwą occupancy (`/ugv/map` OccupancyGrid przez `ros_adapter`,
+  z warstwą occupancy (`/map` OccupancyGrid przez `ros_adapter`,
   downsampling do ~160×160; demo: syntetyczna mapa oznaczona `demo`),
   pozycja/trajektoria/waypointy, misja, telemetria, alert — jeden widok.
   `GET /api/map` zwraca siatkę osobno od statusu 1 Hz.
