@@ -8,8 +8,10 @@ Wykonano na hoście (2026-12-19):
 - `g++ -std=c++17 -fsanitize=address,undefined tests/test_control_logic.cpp` OK
 - walidacja YAML/XML OK
 - PlatformIO ESP32-C3 i ESP32-S3: patrz raport PR (kompilacja lokalna)
-- CI: `.github/workflows/ci.yml` (host + firmware) — wynik CI na GitHubie
-  do potwierdzenia po pushu.
+- CI: `docs/ci-workflow.yml` — integracja GitHub odrzuciła push do
+  `.github/workflows/` (403, brak uprawnienia workflows); Wojtek może
+  przenieść plik do `.github/workflows/ci.yml` w UI repo. Do tego czasu
+  CI na GitHubie: NIEWYKONANO.
 
 NIEWYKONANO (brak środowiska/sprzętu; polecenia docelowe):
 - Gazebo/ROS 2 runtime: `colcon build && ros2 launch ugv_bringup ugv.launch.py`
