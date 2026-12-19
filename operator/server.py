@@ -366,17 +366,39 @@ class App:
             disk_path=self.monitor.store.path)
 
     def demo_person_event(self):
-        """DEMO: zdarzenie 'Wykryto osobę' z klatką dowodową z
-        symulowanej kamery (evidence = snapshot demo)."""
+        """DEMO: zdarzenie 'Wykryto osobę' z nieruchomą klatką z chwili
+        alarmu, zapisaną do prywatnego katalogu dowodów (jak REAL) —
+        nie link do bieżącego strumienia, który zmienia się po alarmie."""
         if self.real:
             raise ApiError(404, "demo/person niedostępne w trybie real")
+        now = time.time()
+        frame = demo_camera.render_frame(1, t=now)
+        ev_dir = Path(os.environ.get(
+            "UGV_EVIDENCE_DIR",
+            Path.home() / ".local" / "share" / "ugv" / "evidence"))
+        name = (time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+                + f"-{int(now * 1000) % 1000:03d}-demo-osoba.png")
+        try:
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(ev_dir, 0o700)
+            except OSError:
+                pass
+            fd = os.open(ev_dir / name,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, frame)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise ApiError(500, f"zapis klatki dowodowej nieudany: {exc}")
         return self.monitor.emit(
             "person_detected",
             "Wykryto osobę (DEMO — symulacja, kamera 1)",
             payload={"class": "osoba", "confidence": 0.92,
                      "uncertainty": 0.08, "source": "demo",
                      "location": None, "location_available": False,
-                     "evidence": {"image_url": "/api/demo/camera/1.png",
+                     "evidence": {"image_url": f"/api/evidence/{name}",
                                   "source": "demo"}})
 
     def ack_alert(self, event_id, action="ack", minutes=15):

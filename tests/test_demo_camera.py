@@ -1,5 +1,5 @@
 """Demo kamery: symulowany obraz w DEMO, brak fałszywego feedu w REAL."""
-import json, sys, tempfile, threading, urllib.request, urllib.error
+import json, os, sys, tempfile, threading, time, urllib.request, urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -65,16 +65,32 @@ def test_real_no_camera_no_fake_feed():
 
 
 def test_demo_person_event_has_evidence():
-    app = make_app()
-    code, _, body = http(app, "/api/demo/person", method="POST")
-    assert code == 200
-    alerts = app.monitor.store.active_alerts()
-    assert alerts and alerts[0]["kind"] == "person_detected"
-    payload = alerts[0].get("payload") or {}
-    if isinstance(payload, str):
-        payload = json.loads(payload)
-    assert payload["evidence"]["image_url"] == "/api/demo/camera/1.png"
-    assert payload["source"] == "demo"
+    # Klatka dowodowa = nieruchomy zapis z chwili alarmu w prywatnym
+    # katalogu dowodów (/api/evidence/...), nie bieżący strumień demo.
+    ev = Path(tempfile.mkdtemp())
+    os.environ["UGV_EVIDENCE_DIR"] = str(ev)
+    try:
+        app = make_app()
+        code, _, body = http(app, "/api/demo/person", method="POST")
+        assert code == 200
+        alerts = app.monitor.store.active_alerts()
+        assert alerts and alerts[0]["kind"] == "person_detected"
+        payload = alerts[0].get("payload") or {}
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        url = payload["evidence"]["image_url"]
+        assert url.startswith("/api/evidence/") and url.endswith(".png"), url
+        assert payload["source"] == "demo"
+        saved = ev / url.rsplit("/", 1)[1]
+        assert saved.is_file() and saved.read_bytes().startswith(b"\x89PNG")
+        assert saved.stat().st_mode & 0o777 == 0o600
+        code1, _, frame1 = http(app, url)
+        time.sleep(1.1)  # bieżąca klatka demo zmieniłaby się (czas/osoba)
+        code2, _, frame2 = http(app, url)
+        assert code1 == code2 == 200
+        assert frame1 == frame2 == saved.read_bytes()  # nieruchoma klatka
+    finally:
+        del os.environ["UGV_EVIDENCE_DIR"]
 
 
 def test_ui_contract():

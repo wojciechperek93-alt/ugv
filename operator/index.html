@@ -213,18 +213,27 @@ function alertLocation(p){
  if(loc.lat!=null&&loc.lon!=null)parts.push(`${loc.lat}, ${loc.lon}`);
  if(loc.frame_id)parts.push("układ: "+loc.frame_id);
  return parts.length?"lokalizacja: "+parts.join(", "):"lokalizacja: niedostępne"}
-let evidenceBlob={url:null,blob:null};
+let evidenceBlob={url:null,blob:null,token:null};
 async function loadEvidence(img){
- // Chroniony dowód: fetch z X-UGV-Token -> blob URL (img src bez
- // nagłówka dostałby 403). Cache jednego blobu, stary zwalniany.
- if(!img)return;const url=img.dataset.evidence;if(!url)return;
- if(evidenceBlob.url===url&&evidenceBlob.blob){img.src=evidenceBlob.blob;return}
- const headers={};const token=localStorage.getItem("ugv_token");
- if(token)headers["X-UGV-Token"]=token;
- try{const r=await fetch(url,{headers});if(!r.ok)throw new Error(r.status);
-  const blob=URL.createObjectURL(await r.blob());
+ // Tylko lokalny endpoint dowodow: token nie moze trafic do obcego origin.
+ if(!img)return;const value=img.dataset.evidence;if(!value)return;
+ const token=sessionStorage.getItem("ugv_token")||"";
+ if(evidenceBlob.token!==token){
   if(evidenceBlob.blob)URL.revokeObjectURL(evidenceBlob.blob);
-  evidenceBlob={url,blob};img.src=blob}
+  evidenceBlob={url:null,blob:null,token}}
+ try{
+  const url=new URL(value,location.origin);
+  if(url.origin!==location.origin||!url.pathname.startsWith("/api/evidence/"))
+   throw new Error("nieprawidłowy adres dowodu");
+  if(evidenceBlob.url===url.href&&evidenceBlob.blob){img.src=evidenceBlob.blob;return}
+  const headers={};if(token)headers["X-UGV-Token"]=token;
+  const r=await fetch(url.href,{headers,redirect:"error",cache:"no-store"});
+  if(!r.ok)throw new Error(r.status);
+  const blob=URL.createObjectURL(await r.blob());
+  if((sessionStorage.getItem("ugv_token")||"")!==token){
+   URL.revokeObjectURL(blob);return}
+  if(evidenceBlob.blob)URL.revokeObjectURL(evidenceBlob.blob);
+  evidenceBlob={url:url.href,blob,token};img.src=blob}
  catch(e){img.alt="Klatka dowodowa niedostępna ("+e.message+")"}}
 function renderAlerts(){
  const b=$("#alert-banner");

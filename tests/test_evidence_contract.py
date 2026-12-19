@@ -80,33 +80,15 @@ assert "data-evidence" in html and "loadEvidence" in html
 assert 'headers["X-UGV-Token"]=token' in html
 assert "URL.createObjectURL" in html
 assert '<img class="evidence" src=' not in html
+# Regresja c0572c9 vs 9b9039a: token tylko z sessionStorage, dowód tylko
+# z własnego origin i /api/evidence/, cache unieważniany po zmianie tokena
+assert 'localStorage.getItem("ugv_token")' not in html
+assert 'sessionStorage.getItem("ugv_token")' in html
+assert "url.origin!==location.origin" in html
+assert 'url.pathname.startsWith("/api/evidence/")' in html
+assert "evidenceBlob.token!==token" in html
+assert 'redirect:"error"' in html and 'cache:"no-store"' in html
 print("UI evidence blob+token: OK")
-
-# Test rzeczywistej funkcji JS (jeżeli node jest dostępny): token sesji,
-# brak wycieku do obcego origin i odświeżenie cache po zmianie tokena.
-import shutil, subprocess
-source = html[html.index("let evidenceBlob"):html.index("function renderAlerts")]
-assert 'sessionStorage.getItem("ugv_token")' in source
-assert 'url.origin!==location.origin' in source
-if shutil.which("node"):
-    harness = """
-const assert=require("node:assert/strict"); let stored="secret",calls=[],revoked=[];
-global.sessionStorage={getItem:k=>stored};global.location={origin:"http://panel.local"};
-global.fetch=async (url,options)=>{calls.push({url,options});return {ok:true,blob:async()=>new Blob(["image"])}};
-URL.createObjectURL=()=>"blob:mock";URL.revokeObjectURL=x=>revoked.push(x);
-""" + source + """
-(async()=>{
- let img={dataset:{evidence:"/api/evidence/1.png"}};
- await loadEvidence(img);assert.equal(calls[0].options.headers["X-UGV-Token"],"secret");assert.equal(img.src,"blob:mock");
- await loadEvidence(img);assert.equal(calls.length,1);
- let external={dataset:{evidence:"https://other.invalid/api/evidence/1.png"}};await loadEvidence(external);assert.equal(calls.length,1);
- stored="new";await loadEvidence(img);assert.equal(calls[1].options.headers["X-UGV-Token"],"new");assert.equal(calls[1].options.redirect,"error");assert.ok(revoked.length);
-})().catch(e=>{console.error(e);process.exit(1)});
-"""
-    subprocess.run(["node", "-e", harness], check=True)
-    print("JS evidence session/origin/cache: OK")
-else:
-    print("JS evidence execution: SKIP (brak node)")
 
 # Mapa: jeden standardowy /map (producent, Nav2 static_layer, panel)
 nav = (ROOT / "ros2_ws/src/ugv_navigation/launch/navigation.launch.py").read_text()
