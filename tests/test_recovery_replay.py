@@ -28,6 +28,7 @@ twist_to_cmd = _ns["twist_to_cmd"]
 gated_arbitrate = _ns["gated_arbitrate"]
 ZeroAfterStopGate = _ns["ZeroAfterStopGate"]
 StopLatches = _ns["StopLatches"]
+AutoGateState = _ns["AutoGateState"]
 
 
 def replay(segments, gate_ok=True, panel_stop=False):
@@ -125,3 +126,105 @@ def test_mission_latch_reset_is_operator_only():
     assert latches.active
     assert latches.apply('{"stop":false,"source":"mission"}')
     assert not latches.active
+
+
+def replay_gate_schedule(steps):
+    """steps: [(gate_ok, twist|None, operator_reset)] co 0,05 s.
+
+    Aktywny strumień /cmd_vel odświeżany w każdym kroku z twistem.
+    Zwraca ramki jak replay()."""
+    mock = MockEsp32()
+    mock.arm()
+    mock.set_auto(True, 0.0)
+    zero_gate = ZeroAfterStopGate()
+    frames = []
+    t = 0.0
+    for gate_ok, twist, reset in steps:
+        if reset:
+            zero_gate.operator_reset()
+        nav = twist_to_cmd(twist[0], twist[1], 5.5, 0.55) \
+            if twist is not None else None
+        cmd, stop, source = gated_arbitrate(
+            t, None, 0.0, nav, t, auto_gate_ok=gate_ok)
+        cmd, stop, source = zero_gate.apply(cmd, stop, source)
+        line = json.dumps(
+            {"throttle": cmd[0], "steer": cmd[1], "stop": stop},
+            separators=(",", ":"))
+        assert mock.feed(line, t), line
+        v, _omega = mock.step(t, 0.05)
+        frames.append((round(t, 2), cmd[0], stop, source, v))
+        t += 0.05
+    return frames
+
+
+def test_gate_loss_return_no_auto_resume_active_stream():
+    # Reprodukcja ChatGPT E2E #11: świeży cmd_v=0.5, gate
+    # True->False->True bez zatrzasku misji i bez operatora.
+    steps = [(True, (0.0, 0.0), False)] \
+        + [(True, (0.5, 0.0), False)] * 4 \
+        + [(False, (0.5, 0.0), False)] \
+        + [(True, (0.5, 0.0), False)] * 10
+    frames = replay_gate_schedule(steps)
+    assert max(f[4] for f in frames[:5]) > 0.4    # jechał przed utratą
+    assert frames[5][3] == "stop_auto_gate" and frames[5][4] == 0.0
+    # Powrót bramki przy aktywnym strumieniu: brak auto-resume.
+    assert all(f[2] == 1 and f[3] == "stop_permission_latch"
+               and f[4] == 0.0 for f in frames[6:])
+
+
+def test_gate_loss_resume_only_after_operator_reset():
+    steps = [(True, (0.0, 0.0), False)] \
+        + [(True, (0.5, 0.0), False)] * 4 \
+        + [(False, (0.5, 0.0), False)] \
+        + [(True, (0.5, 0.0), False)] * 4 \
+        + [(True, (0.5, 0.0), True)] \
+        + [(True, (0.5, 0.0), False)] * 4
+    frames = replay_gate_schedule(steps)
+    assert all(f[4] == 0.0 for f in frames[5:10])  # do resetu stoi
+    assert frames[10][3] == "zero_after_stop"       # zero przed ruchem
+    assert frames[-1][4] > 0.4                      # po resecie jedzie
+
+
+def test_stale_gate_state_latches_permission():
+    # Świeżość stanu: brak nowych ramek bramki = utrata zezwolenia,
+    # a późniejsza świeża ramka ok nie wznawia ruchu bez operatora.
+    gate_state = AutoGateState(timeout_s=2.0)
+    frame = {"ok": True, "source": "mission_gates", "stamp": 100.0,
+             "reason": ""}
+    assert gate_state.update(frame, 0.0, now_stamp=100.0)
+    assert gate_state.is_ok(0.05)
+    assert not gate_state.is_ok(3.0)                # nieświeży stan
+    steps = [(True, (0.0, 0.0), False), (True, (0.5, 0.0), False),
+             (gate_state.is_ok(3.0), (0.5, 0.0), False),
+             (True, (0.5, 0.0), False), (True, (0.5, 0.0), False)]
+    frames = replay_gate_schedule(steps)
+    assert frames[2][3] == "stop_auto_gate"
+    assert all(f[3] == "stop_permission_latch" and f[4] == 0.0
+               for f in frames[3:])
+
+
+def test_explicit_stop_latches_until_operator_reset():
+    gate = ZeroAfterStopGate()
+    assert gate.apply((0.0, 0.0), 0, "nav") == ((0.0, 0.0), 0, "nav")
+    assert gate.apply((0.2, 0.0), 0, "nav")[0] == (0.2, 0.0)
+    # Jawny STOP panel/mission, potem aktywny strumień bez resetu.
+    assert gate.apply((0.0, 0.0), 1, "stop_panel")[1] == 1
+    assert gate.apply((0.2, 0.0), 0, "nav") == \
+        ((0.0, 0.0), 1, "stop_permission_latch")
+    # Świeży teleop nie zwalnia jawnego STOP ani utraty bramki.
+    assert not gate.operator_reset(source="stop_teleop_latch")
+    assert gate.apply((0.2, 0.0), 0, "nav")[2] == "stop_permission_latch"
+    # Reset operatora: zero, potem ruch.
+    assert gate.operator_reset()
+    assert gate.apply((0.2, 0.0), 0, "nav")[2] == "zero_after_stop"
+    assert gate.apply((0.2, 0.0), 0, "nav")[0] == (0.2, 0.0)
+
+
+def test_teleop_latch_released_only_by_fresh_teleop():
+    gate = ZeroAfterStopGate()
+    gate.apply((0.0, 0.0), 0, "nav")
+    assert gate.apply((0.0, 0.0), 1, "stop_teleop_latch")[1] == 1
+    # Nav2 sam nie wznawia po zatrzasku teleopa.
+    assert gate.apply((0.2, 0.0), 0, "nav")[2] == "stop_permission_latch"
+    assert gate.operator_reset(source="stop_teleop_latch")
+    assert gate.apply((0.2, 0.0), 0, "teleop")[2] == "zero_after_stop"

@@ -188,6 +188,9 @@ def stop_reason(tel, tel_age, source):
         return "STOP po teleopie (zatrzask; wymagane nowe polecenie)"
     if source == "stop_auto_gate":
         return "bramka bezpieczenstwa AUTO zamknieta/brak jej stanu"
+    if source == "stop_permission_latch":
+        return ("utrata zezwolenia AUTO (zatrzask; wymagana decyzja "
+                "operatora/reset)")
     if source not in ("nav", "teleop"):
         return "brak świeżego /cmd_vel"
     return None
@@ -417,23 +420,59 @@ class ZeroAfterStopGate:
     (recovery_reroute E2E #10: cmd_v<0, drive_v=0).
 
     Bramka wstawia dokładnie jeden cykl prawdziwej zerowej komendy
-    stop=0 przed pierwszą niezerową komendą po stop=1. Nie zwalnia
-    żadnego zatrzasku: panel/mission STOP nadal daje stop=1 w każdym
-    cyklu (reset tylko operator/start misji, a komendy sprzed STOP
-    są kasowane w on_stop_cmd), zamknięta bramka AUTO nadal daje
-    stop_auto_gate, a niezerowa komenda musi być świeża po STOP.
-    To realizacja kontraktu gotowości AUTO, nie obejście STOP ani
-    auto-resume po alarmie: misja po alarmie nadal wymaga operatora.
+    stop=0 przed pierwszą niezerową komendą po stop=1 — ale TYLKO
+    po zwykłej luce komend w ważnej misji (źródło "stop": brak
+    świeżego /cmd_vel przy otwartej bramce, np. Wait/clear-costmap
+    w recovery). Utrata zezwolenia to co innego: zamknięta/nieświeża
+    bramka AUTO ("stop_auto_gate"), jawny STOP panel/mission
+    ("stop_panel") i zatrzask teleopa ("stop_teleop_latch") — oraz
+    każde nieznane źródło STOP (fail-closed) — zatrzaskują tu
+    zezwolenie. Po powrocie bramki aktywny strumień ruchu NIE wznawia
+    napędu samoczynnie (reprodukcja E2E #11: gate False->True przy
+    cmd_v=0.5 dawało drive=0.5 bez operatora, zanim niezależny
+    zatrzask misji zdążył dotrzeć): most trzyma stop=1
+    ("stop_permission_latch") do jawnej decyzji operatora
+    (operator_reset: reset /ugv/stop_cmd, czyli start/resume misji
+    albo reset panelu; świeże polecenie teleopa zwalnia wyłącznie
+    zatrzask teleopa). Po resecie nadal obowiązuje zerowa ramka
+    przed pierwszą niezerową komendą. To realizacja kontraktu
+    gotowości AUTO, nie obejście STOP ani auto-resume po alarmie.
     """
+
+    # Jedyne źródło STOP, po którym wolno wznowić ruch samą zerową
+    # ramką: zwykła luka komend przy zachowanym zezwoleniu.
+    GAP_SOURCE = "stop"
 
     def __init__(self):
         # Start mostu: gotowość AUTO też wymaga zerowej ramki.
         self.need_zero = True
+        self.permission_latch = False
+        self.latch_source = None
+
+    def operator_reset(self, source=None):
+        """Jawna decyzja operatora zwalnia zatrzask zezwolenia.
+
+        source=None (reset /ugv/stop_cmd: start/resume misji albo
+        reset panelu) zwalnia każdy zatrzask; source="stop_teleop_latch"
+        (świeże polecenie teleopa) zwalnia wyłącznie zatrzask teleopa,
+        nigdy utraty bramki AUTO ani jawnego STOP. Po resecie pierwsza
+        niezerowa komenda nadal wymaga zerowej ramki."""
+        if source is not None and self.latch_source != source:
+            return False
+        self.permission_latch = False
+        self.latch_source = None
+        self.need_zero = True
+        return True
 
     def apply(self, cmd, stop, source):
         if stop:
             self.need_zero = True
+            if source != self.GAP_SOURCE:
+                self.permission_latch = True
+                self.latch_source = source
             return cmd, stop, source
+        if self.permission_latch:
+            return (0.0, 0.0), 1, "stop_permission_latch"
         if _is_zero_cmd(cmd):
             self.need_zero = False
             return (0.0, 0.0), 0, source
@@ -544,6 +583,10 @@ class UgvBridge(Node):
         else:
             self.teleop = cmd
             self.teleop_stop = False
+            # Świeże polecenie operatora zwalnia wyłącznie zatrzask
+            # teleopa; utrata bramki AUTO / jawny STOP nadal wymagają
+            # resetu /ugv/stop_cmd (ZeroAfterStopGate.operator_reset).
+            self.zero_gate.operator_reset(source="stop_teleop_latch")
         self.teleop_time = time.monotonic()
 
     def on_auto_gate(self, msg):
@@ -569,11 +612,17 @@ class UgvBridge(Node):
         # zła ramka ({}, {"stop":null}, garbage) NIE zwalnia STOP.
         # STOP i reset kasują stare cmd/teleop: reset nie wznawia misji,
         # napęd ruszy dopiero na świeżą komendę po resecie.
-        if not self.stop_latches.apply(msg.data):
+        parsed = parse_stop_cmd(msg.data)
+        if parsed is None or not self.stop_latches.apply(msg.data):
             self.get_logger().warn(
                 f"/ugv/stop_cmd: odrzucona ramka {msg.data!r}",
                 throttle_duration_sec=5.0)
             return
+        if parsed[0] is False:
+            # Jawny reset (start/resume misji albo reset panelu) to
+            # decyzja operatora: zwalnia też zatrzask zezwolenia po
+            # utracie bramki AUTO. Sam powrót bramki go nie zwalnia.
+            self.zero_gate.operator_reset()
         self.cmd = None; self.cmd_time = 0.0
         self.teleop = None; self.teleop_time = 0.0
         self.teleop_stop = False
@@ -658,10 +707,11 @@ class UgvBridge(Node):
             self.get_parameter("teleop_timeout").value,
             self.get_parameter("cmd_timeout").value,
             teleop_stop=self.teleop_stop, auto_gate_ok=gate_ok)
-        # Kontrakt ESP32: po stop=1 pierwsza niezerowa komenda musi
-        # być poprzedzona świeżą zerową ramką stop=0 (ZeroAfterStopGate).
-        # Przy aktywnym zatrzasku panel/mission stop=1 przechodzi bez
-        # zmian w każdym cyklu; bramka niczego nie zwalnia.
+        # Kontrakt ESP32: po zwykłej luce komend pierwsza niezerowa
+        # komenda musi być poprzedzona świeżą zerową ramką stop=0
+        # (ZeroAfterStopGate). Utrata bramki AUTO / jawny STOP
+        # zatrzaskują zezwolenie do resetu operatora — powrót bramki
+        # przy aktywnym strumieniu ruchu nie wznawia napędu.
         (throttle, steer), stop, self.source = self.zero_gate.apply(
             (throttle, steer), stop, self.source)
         line = json.dumps({"throttle": throttle, "steer": steer,
