@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Testy Nav2 NavigateToPose na danych syntetycznych.
-# Domyslnie cztery rozszerzone scenariusze (skret, przeszkoda statyczna,
-# przeszkoda nagla, patrol) — kazdy na swiezym launchu, osobny PASS/FAIL.
+# Domyslnie szesc rozszerzonych scenariuszy (skret, przeszkoda statyczna,
+# przeszkoda nagla, patrol, recovery reroute i recovery negatywny) — kazdy na swiezym launchu, osobny PASS/FAIL.
 # NAV2_E2E_MODE=straight odtwarza historyczny pojedynczy przejazd Q2.
 # Wymaga: ROS 2 Jazzy + Nav2 zainstalowane, workspace zbudowany
 # (colcon build) i zaladowany albo skrypt buduje go sam.
@@ -76,7 +76,7 @@ mkdir -p "$ARTIFACTS"
 : > "$LOG"
 OVERALL=0
 INDEX=0
-for SCENARIO in turn90 static_obstacle sudden_obstacle patrol; do
+for SCENARIO in turn90 static_obstacle sudden_obstacle patrol recovery_reroute recovery_blocked; do
   INDEX=$((INDEX + 1))
   # Osobna domena DDS na scenariusz: stale wezly poprzedniego launchu
   # nie moga udawac biezacych.

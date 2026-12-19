@@ -26,7 +26,8 @@ from launch_ros.substitutions import FindPackageShare
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-from scenarios import GEOFENCE, SCENARIOS  # noqa: E402
+from scenarios import (GEOFENCE, GEOFENCE_MARGIN_M, SCENARIOS,
+                       VEHICLE_RADIUS_M)  # noqa: E402
 
 
 def _launch(context, *args, **kwargs):
@@ -44,6 +45,7 @@ def _launch(context, *args, **kwargs):
     static_obstacles = scenario["static_obstacles"] if scenario else []
     sudden = scenario["sudden_obstacle"] if scenario else None
     trigger = scenario["sudden_trigger_x"] if scenario else None
+    dynamic_obstacles = scenario["dynamic_obstacles"] if scenario else []
 
     # JSON w CLI musi byc cytowany jako string YAML (pojedyncze
     # cudzyslowy), inaczej rclpy interpretuje []/[...] jako typ YAML
@@ -60,6 +62,7 @@ def _launch(context, *args, **kwargs):
         "-p", json_param("sudden_obstacle_json",
                          sudden if sudden else []),
         "-p", f"sudden_trigger_x:={trigger if trigger is not None else 1.0e9}",
+        "-p", json_param("dynamic_obstacles_json", dynamic_obstacles),
         "-p", f"drive_mode:={'esp32_pty' if extended else 'direct'}",
         "-p", f"pty_link:={pty_link}",
         "-p", f"publish_status:={'false' if extended else 'true'}",
@@ -108,8 +111,8 @@ def _launch(context, *args, **kwargs):
                 "scan_frame_id": "base_link",
                 "geofence_polygon": [xmin, ymin, xmax, ymin,
                                      xmax, ymax, xmin, ymax],
-                "geofence_margin_m": 0.5,
-                "vehicle_radius_m": 0.45,
+                "geofence_margin_m": GEOFENCE_MARGIN_M,
+                "vehicle_radius_m": VEHICLE_RADIUS_M,
                 "energy_reserve_pct": 30.0,
                 "scan_topic": "/scan",
             }]))

@@ -3,15 +3,29 @@
 
 Wszystkie miary sa syntetyczne. Geometria jest wspolna dla mapy,
 raycastu /scan, syntetycznego pojazdu i oceny trajektorii, zeby test
-nie porownywal ze soba roznych swiatow. Obrys testowy to kolo o
-promieniu robot_radius=0.3 m z nav2_params_e2e.yaml; nie jest to
-pomiar fizycznego pojazdu.
+nie porownywal ze soba roznych swiatow. Jeden model syntetyczny:
+promien pojazdu 0.3 m (bramka misji, robot_radius kosztmap i ocena
+calego sladu), margines geofence 0.5 m, maska keepout rowna geofence
+(-1,-2)-(7,2), wiec srodek pojazdu musi pozostac w x[-0.2,6.2],
+y[-1.2,1.2]. Inflation planowania 0.70 m przekracza zasieg naroznika
+PolygonStop 0.64 m, a nominalny korytarz static_obstacle y=+-1.15 m
+miesci sie w bramce z zapasem 0.05 m. To nie jest pomiar fizycznego
+pojazdu ani obnizenie produkcyjnych parametrow bezpieczenstwa.
 """
 import html
 import math
 
 GEOFENCE = (-1.0, -2.0, 7.0, 2.0)  # xmin, ymin, xmax, ymax
-FOOTPRINT_RADIUS_M = 0.3
+VEHICLE_RADIUS_M = 0.3
+FOOTPRINT_RADIUS_M = VEHICLE_RADIUS_M
+GEOFENCE_MARGIN_M = 0.5
+PLANNING_INFLATION_M = 0.70
+ALLOWED_CENTER_BOUNDS = (
+    GEOFENCE[0] + VEHICLE_RADIUS_M + GEOFENCE_MARGIN_M,
+    GEOFENCE[1] + VEHICLE_RADIUS_M + GEOFENCE_MARGIN_M,
+    GEOFENCE[2] - VEHICLE_RADIUS_M - GEOFENCE_MARGIN_M,
+    GEOFENCE[3] - VEHICLE_RADIUS_M - GEOFENCE_MARGIN_M,
+)  # (-0.2, -1.2, 6.2, 1.2)
 SCAN_RANGE_MAX_M = 5.0
 SCAN_BEAMS = 720
 STOP_POLYGON = ((0.5, 0.4), (0.5, -0.4), (-0.4, -0.4), (-0.4, 0.4))
@@ -26,6 +40,7 @@ SCENARIOS = {
         "static_obstacles": [],
         "sudden_obstacle": None,
         "sudden_trigger_x": None,
+        "dynamic_obstacles": [],
         "timeout_s": 100.0,
     },
     "static_obstacle": {
@@ -35,6 +50,7 @@ SCENARIOS = {
         "static_obstacles": [(1.8, -0.45, 2.2, 0.45)],
         "sudden_obstacle": None,
         "sudden_trigger_x": None,
+        "dynamic_obstacles": [],
         "timeout_s": 140.0,
     },
     "sudden_obstacle": {
@@ -48,6 +64,7 @@ SCENARIOS = {
         "static_obstacles": [],
         "sudden_obstacle": (1.42, -0.65, 1.72, 0.65),
         "sudden_trigger_x": 1.0,
+        "dynamic_obstacles": [],
         "timeout_s": 100.0,
     },
     "patrol": {
@@ -61,6 +78,46 @@ SCENARIOS = {
         "static_obstacles": [],
         "sudden_obstacle": None,
         "sudden_trigger_x": None,
+        "dynamic_obstacles": [],
+        "timeout_s": 190.0,
+    },
+    "recovery_reroute": {
+        "title": "Recovery: objazd druga strona",
+        # Start/cel po stronie gornego korytarza. Centralna przeszkoda
+        # jest w mapie; gorny korytarz zamyka dopiero przeszkoda
+        # widoczna w /scan po wejściu pojazdu na y>=0.72 (przed
+        # strefa STOP: czolo blokady x=2.65). Nav2 ma przeplanowac
+        # trase dolnym korytarzem y~-1.15, w granicach bramki
+        # |y|<=1.2, bez STOP i bez naruszenia geofence.
+        "start": (0.0, 0.35, 0.0),
+        "waypoints": [(4.0, 0.35, 0.0)],
+        "static_obstacles": [(1.8, -0.45, 2.2, 0.45)],
+        "sudden_obstacle": None,
+        "sudden_trigger_x": None,
+        "dynamic_obstacles": [{
+            "rect": (2.65, 0.50, 3.05, 2.0),
+            "trigger_x": 0.6,
+            "trigger_y": 0.72,
+        }],
+        "timeout_s": 190.0,
+    },
+    "recovery_blocked": {
+        "title": "Recovery negatywny: brak bezpiecznego wyjscia",
+        # Jak recovery_reroute, ale skan zamyka oba korytarze.
+        # Oczekiwany jest bounded FAIL misji (FAULT po ABORTED),
+        # zero napedu i brak samoczynnego wznowienia, nie nieskonczone
+        # proby ani przejazd przez przeszkode/keepout.
+        "start": (0.0, 0.35, 0.0),
+        "waypoints": [(4.0, 0.35, 0.0)],
+        "static_obstacles": [(1.8, -0.45, 2.2, 0.45)],
+        "sudden_obstacle": None,
+        "sudden_trigger_x": None,
+        "dynamic_obstacles": [
+            {"rect": (2.65, 0.50, 3.05, 2.0),
+             "trigger_x": 0.6, "trigger_y": 0.72},
+            {"rect": (2.65, -2.0, 3.05, -0.50),
+             "trigger_x": 0.6, "trigger_y": 0.72},
+        ],
         "timeout_s": 190.0,
     },
 }
@@ -107,6 +164,31 @@ def min_geofence_clearance(trace):
     if not trace:
         return None
     return min(geofence_clearance(s["x"], s["y"]) for s in trace)
+
+
+def geofence_gate_clearance(x, y):
+    """Zapas calego sladu wzgledem faktycznej bramki misji.
+
+    Bramka wymaga odleglosci srodka od granicy co najmniej
+    VEHICLE_RADIUS_M + GEOFENCE_MARGIN_M; <=0 oznacza naruszenie
+    marginesu, nawet jesli sam obrys jeszcze nie przecina keepout.
+    """
+    return geofence_clearance(x, y) - GEOFENCE_MARGIN_M
+
+
+def min_geofence_gate_clearance(trace):
+    if not trace:
+        return None
+    return min(geofence_gate_clearance(s["x"], s["y"]) for s in trace)
+
+
+def scenario_obstacles(scenario_id):
+    sc = SCENARIOS[scenario_id]
+    obstacles = list(sc["static_obstacles"])
+    if sc["sudden_obstacle"]:
+        obstacles.append(sc["sudden_obstacle"])
+    obstacles.extend(item["rect"] for item in sc["dynamic_obstacles"])
+    return obstacles
 
 
 def ray_rect_distance(x, y, dx, dy, rect):
@@ -174,19 +256,24 @@ def evaluate_scenario(scenario_id, facts):
     keepout = facts.get("min_keepout_clearance_m")
     _require(reasons, keepout is not None and keepout > 0.0,
              f"obrys przecina keepout/geofence (clearance={keepout} m)")
+    gate_clearance = facts.get("min_geofence_gate_clearance_m")
+    _require(reasons, gate_clearance is not None and gate_clearance > 0.0,
+             "caly slad narusza margines bramki geofence "
+             f"(gate_clearance={gate_clearance} m)")
     obstacle = facts.get("min_obstacle_clearance_m")
-    if SCENARIOS[scenario_id]["static_obstacles"] or \
-            SCENARIOS[scenario_id]["sudden_obstacle"]:
+    if scenario_obstacles(scenario_id):
         _require(reasons, obstacle is not None and obstacle > 0.0,
                  f"obrys przecina przeszkode (clearance={obstacle} m)")
 
-    if scenario_id in ("turn90", "static_obstacle", "patrol"):
+    if scenario_id in ("turn90", "static_obstacle", "patrol",
+                       "recovery_reroute"):
         _require(reasons, facts.get("mission_state") == "completed",
                  f"misja nie zakonczona completed "
                  f"(state={facts.get('mission_state')})")
         _require(reasons, facts.get("final_cmd_zero"),
                  "brak zerowego cmd_vel/napedu po zakonczeniu")
-    if scenario_id in ("turn90", "static_obstacle"):
+    if scenario_id in ("turn90", "static_obstacle",
+                       "recovery_reroute"):
         _require(reasons, facts.get("action_succeeded_count", 0) >= 1,
                  "brak NavigateToPose SUCCEEDED")
         dist = facts.get("final_distance_m")
@@ -228,6 +315,42 @@ def evaluate_scenario(scenario_id, facts):
                  "wykryto samoczynne wznowienie po obstacle_cleared")
         _require(reasons, facts.get("final_cmd_zero"),
                  "brak zerowego cmd_vel/napedu na koncu scenariusza")
+    elif scenario_id == "recovery_reroute":
+        _require(reasons, facts.get("dynamic_inserted_count", 0) >= 1,
+                 "blokada gornego korytarza nie zostala wstawiona")
+        _require(reasons,
+                 facts.get("max_y_before_dynamic_m", 0.0) >= 0.72,
+                 "pojazd nie wszedl najpierw w gorny korytarz "
+                 f"(max_y_before={facts.get('max_y_before_dynamic_m')})")
+        _require(reasons,
+                 facts.get("min_y_after_dynamic_m", 0.0) <= -0.8,
+                 "brak rzeczywistej zmiany strony na dolny korytarz "
+                 f"(min_y_after={facts.get('min_y_after_dynamic_m')})")
+        _require(reasons, not facts.get("collision_stop_seen"),
+                 "recovery nastapilo dopiero po STOP collision_monitor")
+        _require(reasons, not facts.get("safety_gate_failure_seen"),
+                 "bramka bezpieczenstwa byla nieaktywna/naruszona "
+                 "podczas recovery")
+        _require(reasons, not facts.get("mission_paused_or_fault_seen"),
+                 "misja przeszla w paused/fault zamiast recovery "
+                 "w trakcie waznej misji")
+    elif scenario_id == "recovery_blocked":
+        _require(reasons, facts.get("dynamic_inserted_count", 0) >= 2,
+                 "nie wstawiono blokad obu korytarzy")
+        _require(reasons, facts.get("mission_state") == "fault",
+                 "brak bounded FAULT przy braku bezpiecznego wyjscia "
+                 f"(state={facts.get('mission_state')})")
+        _require(reasons, facts.get("action_aborted_count", 0) >= 1,
+                 "brak NavigateToPose ABORTED w wariancie negatywnym")
+        _require(reasons, facts.get("action_succeeded_count", 0) == 0,
+                 "misja nieoczekiwanie SUCCEEDED mimo obu blokad")
+        _require(reasons, facts.get("final_cmd_zero"),
+                 "brak zerowego cmd_vel/napedu po FAULT")
+        _require(reasons, facts.get("no_auto_resume_after_fault"),
+                 "wykryto ruch/samoczynne wznowienie po FAULT")
+        _require(reasons, not facts.get("collision_stop_seen"),
+                 "wariant negatywny doszedl do STOP collision_monitor "
+                 "zamiast bounded abort przed strefa STOP")
     elif scenario_id == "patrol":
         _require(reasons, facts.get("action_succeeded_count", 0) >= 3,
                  "mniej niz 3 NavigateToPose SUCCEEDED")
@@ -304,6 +427,9 @@ def make_svg(scenario_id, trace, facts, passed):
     if sc["sudden_obstacle"]:
         out.append(draw_rect(sc["sudden_obstacle"], "#ff8c00", "#8a4b00",
                              'stroke-dasharray="6 3"'))
+    for item in sc["dynamic_obstacles"]:
+        out.append(draw_rect(item["rect"], "#7b1fa2", "#4a148c",
+                             'stroke-dasharray="6 3"'))
     if trace:
         pts = [(s["x"], s["y"]) for s in trace]
         out.append(f'<polyline points="{_svg_points(pts, sx, sy)}" '
@@ -336,7 +462,7 @@ def make_svg(scenario_id, trace, facts, passed):
     out.append('<text x="70" y="525" font-family="sans-serif" '
                'font-size="12">zielony: geofence, rozowy: keepout, '
                'niebieski: rzeczywista trajektoria, pomaranczowy: '
-               'przeszkoda nagla, zolty/czerwony: slow/stop polygon</text>')
+               'przeszkoda nagla/dynamiczna, zolty/czerwony: slow/stop polygon</text>')
 
     # Wykres cmd_vel (wyjscie collision_monitor) wzgledem czasu.
     cx0, cy0, cw, ch = 70, 555, 840, 150

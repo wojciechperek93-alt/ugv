@@ -23,7 +23,8 @@ if HERE not in sys.path:
 
 from scenarios import (SCENARIO_ORDER, SCENARIOS, angle_diff,  # noqa: E402
                        circle_rect_clearance, evaluate_scenario,
-                       make_svg, min_geofence_clearance)
+                       make_svg, min_geofence_clearance,
+                       min_geofence_gate_clearance, scenario_obstacles)
 
 
 def _jsonable(value):
@@ -193,12 +194,15 @@ class Recorder:
         self.bridge_status = {}
         self.safety_gate = {}
         self.safety_gate_ok_seen = False
+        self.safety_gate_failure_seen = False
         self.bridge_gate_ok_seen = False
         self.battery_percentage = None
         self.drive_state = {}
         self.scenario_events = []
         self.sudden_inserted_t = None
         self.sudden_cleared_t = None
+        self.dynamic_inserted_t = None
+        self.dynamic_inserted_count = 0
         self.scan_count = 0
         self.scan_min = None
         self.scan_nonmax = 0
@@ -339,6 +343,9 @@ class Recorder:
         self.safety_gate = self._json(msg)
         if self.safety_gate.get("ok") is True:
             self.safety_gate_ok_seen = True
+        elif (self.mission_start_t is not None
+                and self.safety_gate.get("ok") is False):
+            self.safety_gate_failure_seen = True
 
     def _on_battery(self, msg):
         if math.isfinite(msg.percentage):
@@ -349,6 +356,12 @@ class Recorder:
         if (self.drive_state.get("sudden_ever_inserted") and
                 self.sudden_inserted_t is None):
             self.sudden_inserted_t = self.now()
+        count = self.drive_state.get("dynamic_inserted_count")
+        if isinstance(count, int):
+            self.dynamic_inserted_count = max(
+                self.dynamic_inserted_count, count)
+            if count > 0 and self.dynamic_inserted_t is None:
+                self.dynamic_inserted_t = self.now()
 
     def _on_scenario_event(self, msg):
         event = self._json(msg)
@@ -360,6 +373,13 @@ class Recorder:
             self.sudden_inserted_t = self.now()
         if event.get("type") == "sudden_cleared":
             self.sudden_cleared_t = self.now()
+        if event.get("type") == "dynamic_inserted":
+            if self.dynamic_inserted_t is None:
+                self.dynamic_inserted_t = self.now()
+            index = event.get("index")
+            if isinstance(index, int):
+                self.dynamic_inserted_count = max(
+                    self.dynamic_inserted_count, index + 1)
 
     def _on_action_status(self, msg):
         for status in msg.status_list:
@@ -448,6 +468,8 @@ class Recorder:
 
         if self.scenario_id == "sudden_obstacle":
             self._run_sudden(facts)
+        elif self.scenario_id == "recovery_blocked":
+            self._run_recovery_blocked(facts)
         else:
             self.wait_until(
                 lambda: self.mission_status.get("state") in
@@ -460,6 +482,31 @@ class Recorder:
             self.publish_mission({"action": "stop"})
             self.wait_until(lambda: False, 1.0, "stop koncowy")
         return self._facts(facts)
+
+    def _run_recovery_blocked(self, facts):
+        terminal = self.wait_until(
+            lambda: self.mission_status.get("state") in
+            ("completed", "fault", "stopped"),
+            float(self.scenario["timeout_s"]),
+            "bounded zakonczenie recovery_blocked")
+        facts["terminal_before_timeout"] = bool(terminal)
+        fault_pose = dict(self.pose or {})
+        fault_t = self.now()
+        facts["fault_t_s"] = round(fault_t, 3)
+        # Brak samoczynnego wznowienia po bounded FAULT: stan, pozycja
+        # i naped maja pozostac zerowe przez cala obserwacje.
+        self.wait_until(lambda: False, 5.0, "brak auto-resume po FAULT")
+        after = [s for s in self.trace if s["t"] >= fault_t]
+        displacement = max(
+            [math.hypot(s["x"] - fault_pose.get("x", s["x"]),
+                        s["y"] - fault_pose.get("y", s["y"]))
+             for s in after] + [0.0])
+        facts["displacement_after_fault_m"] = round(displacement, 4)
+        facts["no_auto_resume_after_fault"] = bool(
+            terminal and self.mission_status.get("state") == "fault"
+            and displacement <= 0.03
+            and abs(float(self.drive_state.get("v") or 0.0)) <= 0.01
+            and abs(float(self.drive_state.get("omega") or 0.0)) <= 0.01)
 
     def _run_sudden(self, facts):
         inserted = self.wait_until(
@@ -582,6 +629,27 @@ class Recorder:
             "action_canceled_count": sum(
                 1 for s in self.action_statuses.values()
                 if s == self.GoalStatus.STATUS_CANCELED),
+            "action_aborted_count": sum(
+                1 for s in self.action_statuses.values()
+                if s == self.GoalStatus.STATUS_ABORTED),
+            "collision_stop_seen": any(
+                action == 1 and (self.mission_start_t is None
+                                 or t >= self.mission_start_t)
+                for t, action, _name in self.collision_samples),
+            "safety_gate_failure_seen": self.safety_gate_failure_seen,
+            "mission_paused_or_fault_seen": any(
+                s.get("mission_state") in ("paused", "fault")
+                for s in trace),
+            "dynamic_inserted_count": self.dynamic_inserted_count,
+            "dynamic_inserted_t_s": (
+                round(self.dynamic_inserted_t, 3)
+                if self.dynamic_inserted_t is not None else None),
+            "min_drive_v_mps": round(min(
+                [float(s["drive_v"]) for s in trace
+                 if isinstance(s.get("drive_v"), (int, float))]
+                + [0.0]), 4),
+            "min_cmd_v_mps": round(min(
+                [v for _t, v, _w in self.cmd_samples] + [0.0]), 4),
             "action_statuses": sorted(self.action_statuses.values()),
             "sudden_inserted_t_s": (round(self.sudden_inserted_t, 3)
                                     if self.sudden_inserted_t is not None
@@ -599,13 +667,26 @@ class Recorder:
             previous = yaw
         facts["yaw_change_rad"] = round(
             max(unwrapped) - min(unwrapped), 4) if unwrapped else 0.0
+        if self.dynamic_inserted_t is not None:
+            before = [s for s in trace
+                      if s["t"] <= self.dynamic_inserted_t]
+            after = [s for s in trace
+                     if s["t"] >= self.dynamic_inserted_t]
+            facts["max_y_before_dynamic_m"] = round(max(
+                [s["y"] for s in before] + [0.0]), 4)
+            facts["min_y_after_dynamic_m"] = round(min(
+                [s["y"] for s in after] + [0.0]), 4)
+            facts["max_y_after_dynamic_m"] = round(max(
+                [s["y"] for s in after] + [0.0]), 4)
         keepout_clearance = min_geofence_clearance(trace)
+        gate_clearance = min_geofence_gate_clearance(trace)
+        facts["min_geofence_gate_clearance_m"] = (
+            round(gate_clearance, 4)
+            if gate_clearance is not None else None)
         facts["min_keepout_clearance_m"] = (
             round(keepout_clearance, 4)
             if keepout_clearance is not None else None)
-        obstacles = list(self.scenario["static_obstacles"])
-        if self.scenario["sudden_obstacle"]:
-            obstacles.append(self.scenario["sudden_obstacle"])
+        obstacles = scenario_obstacles(self.scenario_id)
         if obstacles and trace:
             facts["min_obstacle_clearance_m"] = round(min(
                 circle_rect_clearance(s["x"], s["y"], rect)

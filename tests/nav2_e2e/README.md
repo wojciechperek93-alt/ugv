@@ -5,9 +5,16 @@ fizycznego pojazdu i bez jazdy. Historyczny przejazd prosty Q2
 (start (0,0), cel (3,0), pusta mapa) pozostaje ważny i jest dostępny
 przez `NAV2_E2E_MODE=straight`; nie jest ponownie otwierany.
 
-Domyślnie `run_nav2_e2e.sh` wykonuje jednorazową weryfikację czterech
+Domyślnie `run_nav2_e2e.sh` wykonuje jednorazową weryfikację sześciu
 rozszerzonych scenariuszy, każdy na świeżym launchu i osobnej domenie
-DDS, z osobnym PASS/FAIL:
+DDS, z osobnym PASS/FAIL. Spójny model syntetyczny: promień pojazdu
+0,30 m wspólny dla bramki misji, `robot_radius` kosztmap i oceny
+całego śladu, margines geofence 0,50 m, maska keepout równa
+geofence (-1,-2)-(7,2), więc środek pojazdu musi pozostawać w
+x[-0,2,6,2], y[-1,2,1,2]; inflation 0,70 m daje nominalny korytarz
+y=±1,15 m i przekracza zasięg narożnika PolygonStop 0,64 m.
+Kryterium całego śladu wymaga dodatniego zapasu względem bramki
+(promień + margines), nie tylko braku przecięcia keepout:
 
 1. **turn90** — start (1,-1, yaw 0), cel (1,1, yaw 90°): niezerowe
    `angular.z`, zmiana yaw ≥1.2 rad, NavigateToPose SUCCEEDED,
@@ -27,6 +34,20 @@ DDS, z osobnym PASS/FAIL:
 4. **patrol** — trzy niekolinearne waypointy (2,1), (4,-1), (5.5,1)
    przez istniejący tor misji: potwierdzenia w kolejności, co najmniej
    3 NavigateToPose SUCCEEDED, zakończenie misji i zero napędu.
+5. **recovery_reroute** — start/cel (0,0,35)→(4,0,35), centralna
+   przeszkoda w mapie; po wejściu pojazdu w górny korytarz
+   (y≥0,72) skan ujawnia blokadę górnego korytarza do granicy
+   geofence. Wymagane: rzeczywista zmiana strony na dolny korytarz
+   (min y≤-0,8 po blokadzie), przeplanowanie przed STOP
+   collision_monitor i naruszeniem bramki, SUCCEEDED, ≤0,5 m i
+   zero napędu. Cofanie nie jest wymuszane geometrią kołowego
+   skid-steer; ślad zapisuje `min_drive_v_mps`/`min_cmd_v_mps`,
+   więc ewentualny BackUp byłby widoczny jako ujemna prędkość
+   rzeczywistego toru mocka.
+6. **recovery_blocked** — jak wyżej, ale skan zamyka oba
+   korytarze. Wymagane: bounded FAULT po NavigateToPose ABORTED,
+   brak SUCCEEDED, zero napędu, brak ruchu/samoczynnego
+   wznowienia przez 5 s po FAULT i brak dojścia do STOP.
 
 Scenariusze rozszerzone używają prawdziwego toru
 Nav2 → collision_monitor → `/cmd_vel` → `ugv_bridge` → PTY →
@@ -92,6 +113,6 @@ wywołuje `bash tests/nav2_e2e/run_nav2_e2e.sh`, więc scenariusze
 rozszerzone nie wymagają edycji pliku workflow ani zmiany uprawnień.
 Jedyna czynność w UI: **Actions → „Nav2 E2E (syntetyczny)” →
 Run workflow → gałąź `nav2-extended-scenarios` → Run workflow**.
-Zielony przebieg = PASS wszystkich czterech scenariuszy; czerwony =
+Zielony przebieg = PASS wszystkich sześciu scenariuszy; czerwony =
 FAIL co najmniej jednego, z osobnymi statusami w logu i artefakcie
 `nav2-e2e-logi`.

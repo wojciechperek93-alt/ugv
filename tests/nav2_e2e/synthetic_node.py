@@ -46,6 +46,7 @@ class SyntheticVehicle(Node):
         self.declare_parameter("static_obstacles_json", "[]")
         self.declare_parameter("sudden_obstacle_json", "")
         self.declare_parameter("sudden_trigger_x", 1.0e9)
+        self.declare_parameter("dynamic_obstacles_json", "[]")
         self.declare_parameter("drive_mode", "direct")
         self.declare_parameter("pty_link", "/tmp/nav2_e2e_esp32")
         self.declare_parameter("publish_status", True)
@@ -66,6 +67,15 @@ class SyntheticVehicle(Node):
             self.get_parameter("sudden_trigger_x").value)
         self.sudden_inserted = False
         self.sudden_inserted_at = None
+        self.dynamic_obstacles = []
+        for item in json.loads(
+                self.get_parameter("dynamic_obstacles_json").value or "[]"):
+            self.dynamic_obstacles.append({
+                "rect": tuple(float(v) for v in item["rect"]),
+                "trigger_x": float(item.get("trigger_x", -1.0e9)),
+                "trigger_y": float(item.get("trigger_y", -1.0e9)),
+                "inserted": False,
+            })
         self.drive_mode = str(self.get_parameter("drive_mode").value)
         self.publish_status = bool(
             self.get_parameter("publish_status").value)
@@ -191,18 +201,22 @@ class SyntheticVehicle(Node):
             self._publish_event("sudden_cleared")
             self.get_logger().info("Przeszkoda nagla usunieta ze skanu")
 
-    def _publish_event(self, kind):
-        self.event_pub.publish(String(data=json.dumps({
+    def _publish_event(self, kind, **extra):
+        payload = {
             "type": kind, "x": self.x, "y": self.y, "yaw": self.yaw,
             "v": self.vx, "omega": self.wz,
             "obstacle": self.sudden_obstacle,
             "stamp": time.time(),
-        })))
+        }
+        payload.update(extra)
+        self.event_pub.publish(String(data=json.dumps(payload)))
 
     def active_obstacles(self):
         obstacles = list(self.static_obstacles)
         if self.sudden_inserted and self.sudden_obstacle:
             obstacles.append(self.sudden_obstacle)
+        obstacles.extend(item["rect"] for item in self.dynamic_obstacles
+                         if item["inserted"])
         return obstacles
 
     # --- cykliczne --------------------------------------------------------
@@ -230,6 +244,19 @@ class SyntheticVehicle(Node):
             self.get_logger().warn(
                 f"Przeszkoda nagla wstawiona przy x={self.x:.3f} "
                 f"v={self.vx:.3f}: {self.sudden_obstacle}")
+
+        for index, item in enumerate(self.dynamic_obstacles):
+            if (not item["inserted"] and self.x >= item["trigger_x"]
+                    and self.y >= item["trigger_y"]
+                    and abs(self.vx) > 0.03):
+                item["inserted"] = True
+                self._publish_event(
+                    "dynamic_inserted", index=index,
+                    obstacle=item["rect"])
+                self.get_logger().warn(
+                    f"Blokada dynamiczna {index} wstawiona przy "
+                    f"x={self.x:.3f} y={self.y:.3f} v={self.vx:.3f}: "
+                    f"{item['rect']}")
 
         stamp = self.get_clock().now().to_msg()
         qz, qw = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
@@ -281,6 +308,8 @@ class SyntheticVehicle(Node):
             "v": self.vx, "omega": self.wz,
             "sudden_inserted": self.sudden_inserted,
             "sudden_ever_inserted": self.sudden_inserted_at is not None,
+            "dynamic_inserted_count": sum(
+                1 for item in self.dynamic_obstacles if item["inserted"]),
             "last_bridge_frame": self.last_bridge_frame,
         }
         if self.mock is not None:

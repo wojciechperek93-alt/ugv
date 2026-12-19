@@ -14,10 +14,14 @@ sys.path.insert(0, str(ROOT / "tests" / "nav2_e2e"))
 sys.path.insert(0, str(ROOT / "tests" / "nav2_e2e" / "testdeps"))
 
 from run_test import lifecycle_ready  # noqa: E402
-from scenarios import (SCENARIOS, circle_rect_clearance,  # noqa: E402
-                       STOP_POLYGON, evaluate_scenario, geofence_clearance,
+from scenarios import (ALLOWED_CENTER_BOUNDS, GEOFENCE,  # noqa: E402
+                       GEOFENCE_MARGIN_M, PLANNING_INFLATION_M, SCENARIOS,
+                       STOP_POLYGON, VEHICLE_RADIUS_M,
+                       circle_rect_clearance, evaluate_scenario,
+                       geofence_clearance, geofence_gate_clearance,
                        make_svg, min_geofence_clearance,
-                       raycast_ranges)
+                       min_geofence_gate_clearance, raycast_ranges,
+                       scenario_obstacles)
 
 
 def base_facts(**overrides):
@@ -30,6 +34,15 @@ def base_facts(**overrides):
         "bridge_gate_ok_seen": True,
         "battery_percentage": 0.85,
         "min_keepout_clearance_m": 0.4,
+        "min_geofence_gate_clearance_m": 0.05,
+        "dynamic_inserted_count": 2,
+        "max_y_before_dynamic_m": 0.9,
+        "min_y_after_dynamic_m": -1.1,
+        "collision_stop_seen": True,
+        "safety_gate_failure_seen": False,
+        "mission_paused_or_fault_seen": False,
+        "action_aborted_count": 1,
+        "no_auto_resume_after_fault": True,
         "min_obstacle_clearance_m": 0.2,
         "action_succeeded_count": 3,
         "final_distance_m": 0.2,
@@ -92,7 +105,17 @@ def test_clearances():
 
 def test_evaluate_all_scenarios():
     for scenario_id in SCENARIOS:
-        passed, reasons = evaluate_scenario(scenario_id, base_facts())
+        overrides = {}
+        if scenario_id == "recovery_reroute":
+            overrides["collision_stop_seen"] = False
+        if scenario_id == "recovery_blocked":
+            overrides.update({
+                "mission_state": "fault",
+                "action_succeeded_count": 0,
+                "collision_stop_seen": False,
+            })
+        passed, reasons = evaluate_scenario(
+            scenario_id, base_facts(**overrides))
         assert passed, (scenario_id, reasons)
     passed, reasons = evaluate_scenario(
         "turn90", base_facts(yaw_change_rad=0.2))
@@ -106,6 +129,21 @@ def test_evaluate_all_scenarios():
     passed, reasons = evaluate_scenario(
         "patrol", base_facts(action_succeeded_count=2))
     assert not passed and any("SUCCEEDED" in r for r in reasons)
+    passed, reasons = evaluate_scenario(
+        "recovery_reroute",
+        base_facts(collision_stop_seen=False,
+                   min_y_after_dynamic_m=-0.2))
+    assert not passed and any("zmiany strony" in r for r in reasons)
+    passed, reasons = evaluate_scenario(
+        "recovery_blocked",
+        base_facts(mission_state="fault", action_succeeded_count=0,
+                   collision_stop_seen=False,
+                   no_auto_resume_after_fault=False))
+    assert not passed and any("wznowienie" in r for r in reasons)
+    passed, reasons = evaluate_scenario(
+        "static_obstacle",
+        base_facts(min_geofence_gate_clearance_m=-0.01))
+    assert not passed and any("margines bramki" in r for r in reasons)
 
 
 def test_svg_uses_trace():
@@ -158,6 +196,7 @@ def test_launch_json_params_are_yaml_strings():
               "nav2_e2e.launch.py").read_text(encoding="utf-8")
     assert "json_param(\"static_obstacles_json\"" in launch
     assert "json_param(\"sudden_obstacle_json\"" in launch
+    assert "json_param(\"dynamic_obstacles_json\"" in launch
     assert "{name}:='{json.dumps(value)}'" in launch
     # Most startuje po gotowosci PTY, nie po samym opoznieniu.
     assert "TimerAction" not in launch
@@ -167,15 +206,6 @@ def test_launch_json_params_are_yaml_strings():
     assert "FAIL SETUP" in shell
 
 
-if __name__ == "__main__":
-    test_lifecycle_ready_requires_complete_set()
-    test_raycast_matches_static_geometry()
-    test_clearances()
-    test_evaluate_all_scenarios()
-    test_svg_uses_trace()
-    test_serial_pty_roundtrip()
-    test_launch_json_params_are_yaml_strings()
-    print("test_nav2_extended_logic OK")
 
 
 def test_min_geofence_clearance_aggregation():
@@ -206,26 +236,85 @@ def test_sudden_geometry_inside_stop_polygon():
 
 
 def test_planning_margin_covers_stop_polygon():
-    # Regresja E2E #8 static_obstacle: inflation 0.35 m < zasieg
-    # naroznika PolygonStop 0.64 m, wiec planowany tor wprowadzal
-    # skan przeszkody w strefe STOP i pojazd zakleszczal sie bez
-    # kolizji. Margines planowania ma przekraczac ten zasieg, a
-    # przejazd miedzy przeszkoda a keepout ma pozostac przejezdny.
+    # Spojny model syntetyczny po E2E #9: bramka vehicle_radius
+    # 0.45 + margin 0.5 przy y=+-2 dawala |y|<=1.05, ocena uzywala
+    # r=0.30, a tor y=1.20 byl poza bramka. Teraz promien 0.30 jest
+    # wspolny dla bramki, kosztmap i oceny calego sladu; margin 0.5
+    # daje |y|<=1.20, a inflation 0.70 nominalny tor y=+-1.15.
     import re
+    assert VEHICLE_RADIUS_M == 0.3
+    assert GEOFENCE_MARGIN_M == 0.5
+    assert all(abs(a-b)<1e-9 for a,b in zip(ALLOWED_CENTER_BOUNDS, (-0.2, -1.2, 6.2, 1.2)))
     params = (ROOT / "tests" / "nav2_e2e" /
               "nav2_params_e2e.yaml").read_text(encoding="utf-8")
     infl = [float(v) for v in
             re.findall(r"inflation_radius:\s*([0-9.]+)", params)]
-    assert len(infl) == 2, infl  # local + global costmap
+    radii = [float(v) for v in
+             re.findall(r"robot_radius:\s*([0-9.]+)", params)]
+    assert infl == [PLANNING_INFLATION_M, PLANNING_INFLATION_M]
+    assert radii == [VEHICLE_RADIUS_M, VEHICLE_RADIUS_M]
+    launch = (ROOT / "tests" / "nav2_e2e" / "launch" /
+              "nav2_e2e.launch.py").read_text(encoding="utf-8")
+    assert '"vehicle_radius_m": VEHICLE_RADIUS_M' in launch
+    assert '"geofence_margin_m": GEOFENCE_MARGIN_M' in launch
     corner = max(math.hypot(px, py) for px, py in STOP_POLYGON)
-    assert abs(corner - math.hypot(0.5, 0.4)) < 1e-9
+    assert PLANNING_INFLATION_M > corner
     rect = SCENARIOS["static_obstacle"]["static_obstacles"][0]
-    for radius in infl:
-        assert radius > corner, (radius, corner)
-        # Tor srodka w odleglosci radius od krawedzi przeszkody
-        # miesci sie przed keepout z zapasem co najmniej radius.
-        centre_y = rect[3] + radius
-        assert centre_y + radius <= 2.0, centre_y
-        # Na takim torze zaden punkt przeszkody nie moze wejsc do
-        # PolygonStop niezaleznie od yaw (odleglosc > naroznik).
-        assert circle_rect_clearance(2.0, centre_y, rect) + 0.3 > corner
+    for sign in (1, -1):
+        centre_y = sign * (rect[3] + PLANNING_INFLATION_M)
+        assert abs(centre_y) == 1.15
+        assert ALLOWED_CENTER_BOUNDS[1] < centre_y < \
+            ALLOWED_CENTER_BOUNDS[3]
+        assert abs(geofence_gate_clearance(2.0, centre_y) - 0.05) < 1e-9
+        # Odleglosc srodka od przeszkody na nominalnym torze przekracza
+        # zasieg naroznika STOP, wiec skan nie wchodzi w PolygonStop.
+        assert circle_rect_clearance(2.0, centre_y, rect) + \
+            VEHICLE_RADIUS_M > corner
+    trace = [{"x": 0.0, "y": 0.35}, {"x": 2.0, "y": 1.15},
+             {"x": 2.0, "y": -1.15}, {"x": 4.0, "y": 0.35}]
+    assert abs(min_geofence_gate_clearance(trace) - 0.05) < 1e-9
+    assert min_geofence_gate_clearance([{"x": 2.0, "y": 1.21}]) < 0
+
+
+def test_recovery_geometry_and_gate():
+    # Obliczeniowe sprawdzenie przejezdnosci wzgledem faktycznej
+    # bramki przed runtime: gorny korytarz zamkniety blokada do
+    # geofence, dolny nominalny tor y=-1.15 w bramce |y|<=1.2.
+    central = SCENARIOS["recovery_reroute"]["static_obstacles"][0]
+    top = SCENARIOS["recovery_reroute"]["dynamic_obstacles"][0]
+    rect = top["rect"]
+    assert rect[3] == GEOFENCE[3]
+    # Szczelina miedzy centralna przeszkoda a blokada jest mniejsza
+    # od srednicy pojazdu, wiec gorny korytarz jest niedostepny.
+    assert rect[1] - central[3] < 2 * VEHICLE_RADIUS_M
+    # Trigger przed strefa STOP: nawet przy x=trigger_x odleglosc do
+    # blokady przekracza zasieg naroznika PolygonStop.
+    corner = max(math.hypot(px, py) for px, py in STOP_POLYGON)
+    trigger_clearance = circle_rect_clearance(
+        top["trigger_x"], top["trigger_y"], rect) + VEHICLE_RADIUS_M
+    assert trigger_clearance > corner
+    bottom_y = -(central[3] + PLANNING_INFLATION_M)
+    assert bottom_y == -1.15
+    assert abs(geofence_gate_clearance(2.0, bottom_y) - 0.05) < 1e-9
+    assert circle_rect_clearance(2.0, bottom_y, central) > 0
+    assert circle_rect_clearance(2.0, bottom_y, rect) > 0
+    blocked = SCENARIOS["recovery_blocked"]["dynamic_obstacles"]
+    assert len(blocked) == 2
+    bottom_blocker = blocked[1]["rect"]
+    assert bottom_blocker[1] == GEOFENCE[1]
+    assert central[1] - bottom_blocker[3] < 2 * VEHICLE_RADIUS_M
+    assert len(scenario_obstacles("recovery_blocked")) == 3
+
+if __name__ == "__main__":
+    test_lifecycle_ready_requires_complete_set()
+    test_raycast_matches_static_geometry()
+    test_clearances()
+    test_evaluate_all_scenarios()
+    test_svg_uses_trace()
+    test_serial_pty_roundtrip()
+    test_launch_json_params_are_yaml_strings()
+    test_min_geofence_clearance_aggregation()
+    test_sudden_geometry_inside_stop_polygon()
+    test_planning_margin_covers_stop_polygon()
+    test_recovery_geometry_and_gate()
+    print("test_nav2_extended_logic OK")
