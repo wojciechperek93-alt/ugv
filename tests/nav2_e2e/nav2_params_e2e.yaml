@@ -66,8 +66,11 @@ local_costmap:
         # srodek na ~0.35 m od przeszkody, skan wchodzil w strefe STOP
         # i pojazd zakleszczal sie (E2E #8 static_obstacle). Spójny
         # model syntetyczny: promien 0.30 m + margines bramki 0.50 m
-        # przy geofence y=+-2 daje |y|<=1.20. Inflation 0.70 m daje
-        # nominalny tor y=+-1.15 (zapas bramki 0.05 m) i przekracza
+        # przy geofence y=+-2.4 daje bramke |y|<=1.60; maska keepout
+        # odsunieta o margines+zapas sledzenia 0.20 m daje twarda
+        # granice planowania |y|<=1.40. Inflation 0.70 m daje
+        # nominalny tor y=+-1.15 (zapas planowania 0.25 m, bramki
+        # 0.45 m) i przekracza
         # naroznik STOP 0.64 m. Strefa STOP bez zmian.
         inflation_radius: 0.70
         cost_scaling_factor: 2.5
@@ -100,8 +103,11 @@ global_costmap:
         # srodek na ~0.35 m od przeszkody, skan wchodzil w strefe STOP
         # i pojazd zakleszczal sie (E2E #8 static_obstacle). Spójny
         # model syntetyczny: promien 0.30 m + margines bramki 0.50 m
-        # przy geofence y=+-2 daje |y|<=1.20. Inflation 0.70 m daje
-        # nominalny tor y=+-1.15 (zapas bramki 0.05 m) i przekracza
+        # przy geofence y=+-2.4 daje bramke |y|<=1.60; maska keepout
+        # odsunieta o margines+zapas sledzenia 0.20 m daje twarda
+        # granice planowania |y|<=1.40. Inflation 0.70 m daje
+        # nominalny tor y=+-1.15 (zapas planowania 0.25 m, bramki
+        # 0.45 m) i przekracza
         # naroznik STOP 0.64 m. Strefa STOP bez zmian.
         inflation_radius: 0.70
         cost_scaling_factor: 2.5

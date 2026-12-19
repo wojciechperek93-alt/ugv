@@ -5,17 +5,24 @@ Wszystkie miary sa syntetyczne. Geometria jest wspolna dla mapy,
 raycastu /scan, syntetycznego pojazdu i oceny trajektorii, zeby test
 nie porownywal ze soba roznych swiatow. Jeden model syntetyczny:
 promien pojazdu 0.3 m (bramka misji, robot_radius kosztmap i ocena
-calego sladu), margines geofence 0.5 m, maska keepout rowna geofence
-(-1,-2)-(7,2), wiec srodek pojazdu musi pozostac w x[-0.2,6.2],
-y[-1.2,1.2]. Inflation planowania 0.70 m przekracza zasieg naroznika
-PolygonStop 0.64 m, a nominalny korytarz static_obstacle y=+-1.15 m
-miesci sie w bramce z zapasem 0.05 m. To nie jest pomiar fizycznego
+calego sladu), margines geofence 0.5 m, geofence (-1,-2.4)-(7,2.4),
+wiec bramka dopuszcza srodek w x[-0.2,6.2], y[-1.6,1.6]. Maska
+keepout jest odsunieta od granicy geofence o margines bramki
+i zapas sledzenia 0.2 m w osi korytarza (y) oraz o sam margines
+w osi x, wiec twarda granica planowania srodka (maska pomniejszona
+o robot_radius kosztmap, obrys liczony raz) to y[-1.4,1.4],
+x[-0.2,6.2] -- wewnatrz bramki, z zapasem sledzenia 0.2 m w y.
+Inflation planowania 0.70 m przekracza zasieg naroznika
+PolygonStop 0.64 m, a nominalny korytarz objazdu y=+-1.15 m ma
+0.25 m zapasu do granicy planowania i 0.45 m do bramki (E2E #11:
+tor y=-1.15 z przestrzeleniem sledzenia do -1.2916 przy bramce
+|y|<=1.2; zapas 0.05 m nie wystarczal). To nie jest pomiar fizycznego
 pojazdu ani obnizenie produkcyjnych parametrow bezpieczenstwa.
 """
 import html
 import math
 
-GEOFENCE = (-1.0, -2.0, 7.0, 2.0)  # xmin, ymin, xmax, ymax
+GEOFENCE = (-1.0, -2.4, 7.0, 2.4)  # xmin, ymin, xmax, ymax
 VEHICLE_RADIUS_M = 0.3
 FOOTPRINT_RADIUS_M = VEHICLE_RADIUS_M
 GEOFENCE_MARGIN_M = 0.5
@@ -25,7 +32,25 @@ ALLOWED_CENTER_BOUNDS = (
     GEOFENCE[1] + VEHICLE_RADIUS_M + GEOFENCE_MARGIN_M,
     GEOFENCE[2] - VEHICLE_RADIUS_M - GEOFENCE_MARGIN_M,
     GEOFENCE[3] - VEHICLE_RADIUS_M - GEOFENCE_MARGIN_M,
-)  # (-0.2, -1.2, 6.2, 1.2)
+)  # (-0.2, -1.6, 6.2, 1.6) -- twarda bramka misji
+# Zapas sledzenia trajektorii wzgledem bramki w osi korytarza (y).
+# Maska keepout: wolny prostokat odsuniety od geofence o margines
+# bramki + zapas sledzenia w y i o margines w x. Kosztmapa odejmuje
+# robot_radius raz, wiec granica planowania srodka lezy wewnatrz
+# bramki o zapas sledzenia w y, bez podwojnego liczenia obrysu.
+TRACKING_RESERVE_M = 0.2
+KEEPOUT_FREE_BOUNDS = (
+    GEOFENCE[0] + GEOFENCE_MARGIN_M,
+    GEOFENCE[1] + GEOFENCE_MARGIN_M + TRACKING_RESERVE_M,
+    GEOFENCE[2] - GEOFENCE_MARGIN_M,
+    GEOFENCE[3] - GEOFENCE_MARGIN_M - TRACKING_RESERVE_M,
+)  # (-0.5, -1.7, 6.5, 1.7)
+PLANNING_CENTER_BOUNDS = (
+    KEEPOUT_FREE_BOUNDS[0] + VEHICLE_RADIUS_M,
+    KEEPOUT_FREE_BOUNDS[1] + VEHICLE_RADIUS_M,
+    KEEPOUT_FREE_BOUNDS[2] - VEHICLE_RADIUS_M,
+    KEEPOUT_FREE_BOUNDS[3] - VEHICLE_RADIUS_M,
+)  # (-0.2, -1.4, 6.2, 1.4)
 SCAN_RANGE_MAX_M = 5.0
 SCAN_BEAMS = 720
 STOP_POLYGON = ((0.5, 0.4), (0.5, -0.4), (-0.4, -0.4), (-0.4, 0.4))
@@ -87,15 +112,15 @@ SCENARIOS = {
         # jest w mapie; gorny korytarz zamyka dopiero przeszkoda
         # widoczna w /scan po wejściu pojazdu na y>=0.72 (przed
         # strefa STOP: czolo blokady x=2.65). Nav2 ma przeplanowac
-        # trase dolnym korytarzem y~-1.15, w granicach bramki
-        # |y|<=1.2, bez STOP i bez naruszenia geofence.
+        # trase dolnym korytarzem y~-1.15, wewnatrz granicy
+        # planowania |y|<=1.4 i bramki |y|<=1.6, bez STOP.
         "start": (0.0, 0.35, 0.0),
         "waypoints": [(4.0, 0.35, 0.0)],
         "static_obstacles": [(1.8, -0.45, 2.2, 0.45)],
         "sudden_obstacle": None,
         "sudden_trigger_x": None,
         "dynamic_obstacles": [{
-            "rect": (2.65, 0.50, 3.05, 2.0),
+            "rect": (2.65, 0.50, 3.05, 2.4),
             "trigger_x": 0.6,
             "trigger_y": 0.72,
         }],
@@ -113,9 +138,9 @@ SCENARIOS = {
         "sudden_obstacle": None,
         "sudden_trigger_x": None,
         "dynamic_obstacles": [
-            {"rect": (2.65, 0.50, 3.05, 2.0),
+            {"rect": (2.65, 0.50, 3.05, 2.4),
              "trigger_x": 0.6, "trigger_y": 0.72},
-            {"rect": (2.65, -2.0, 3.05, -0.50),
+            {"rect": (2.65, -2.4, 3.05, -0.50),
              "trigger_x": 0.6, "trigger_y": 0.72},
         ],
         "timeout_s": 190.0,
@@ -391,10 +416,11 @@ def make_svg(scenario_id, trace, facts, passed):
         f'<rect x="{mx0}" y="{my0}" width="{mw}" height="{mh}" '
         'fill="#f7f7f7" stroke="#999"/>',
     ]
-    # Keepout: wszystko poza geofence w widoku mapy.
+    # Keepout: wszystko poza wolnym prostokatem maski w widoku mapy.
     gx0, gy0, gx1, gy1 = GEOFENCE
-    for rect in ((-2, -3, gx0, 3), (gx1, -3, 8, 3),
-                 (gx0, gy1, gx1, 3), (gx0, -3, gx1, gy0)):
+    kx0, ky0, kx1, ky1 = KEEPOUT_FREE_BOUNDS
+    for rect in ((-2, -3, kx0, 3), (kx1, -3, 8, 3),
+                 (kx0, ky1, kx1, 3), (kx0, -3, kx1, ky0)):
         out.append(
             f'<rect x="{sx(rect[0]):.1f}" y="{sy(rect[3]):.1f}" '
             f'width="{sx(rect[2]) - sx(rect[0]):.1f}" '

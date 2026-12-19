@@ -5,15 +5,17 @@ Mapa: x[-2,10], y[-3,3], rozdzielczosc 0.05. Bez scenariusza jest
 cala wolna (historyczny test prosty); scenariusz rozszerzony dodaje
 przeszkody statyczne z scenarios.py — ta sama geometria trafia do
 raycastu /scan syntetycznego pojazdu.
-Keepout/geofence: dozwolony prostokat (-1,-2)-(7,2); poza nim
-maska = keepout.
+Keepout: wolny prostokat maski KEEPOUT_FREE_BOUNDS, odsuniety od
+geofence (-1,-2.4)-(7,2.4) o margines bramki (+ zapas sledzenia
+w y); poza nim maska = keepout, wiec twarda granica planowania
+srodka lezy wewnatrz bramki geofence.
 Uzycie: generate_maps.py <katalog_wyjściowy> [scenario_id]
 """
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from scenarios import GEOFENCE, SCENARIOS, point_in_rect  # noqa: E402
+from scenarios import KEEPOUT_FREE_BOUNDS, SCENARIOS, point_in_rect  # noqa: E402
 
 RES = 0.05
 ORIGIN_X, ORIGIN_Y = -2.0, -3.0
@@ -49,7 +51,7 @@ def main(outdir, scenario_id=None):
             raise SystemExit(f"nieznany scenariusz: {scenario_id}")
         obstacles = SCENARIOS[scenario_id]["static_obstacles"]
     os.makedirs(outdir, exist_ok=True)
-    xmin, ymin, xmax, ymax = GEOFENCE
+    xmin, ymin, xmax, ymax = KEEPOUT_FREE_BOUNDS
 
     def map_pixel(x, y):
         return 0 if any(point_in_rect(x, y, rect)

@@ -9,10 +9,13 @@ Domyślnie `run_nav2_e2e.sh` wykonuje jednorazową weryfikację sześciu
 rozszerzonych scenariuszy, każdy na świeżym launchu i osobnej domenie
 DDS, z osobnym PASS/FAIL. Spójny model syntetyczny: promień pojazdu
 0,30 m wspólny dla bramki misji, `robot_radius` kosztmap i oceny
-całego śladu, margines geofence 0,50 m, maska keepout równa
-geofence (-1,-2)-(7,2), więc środek pojazdu musi pozostawać w
-x[-0,2,6,2], y[-1,2,1,2]; inflation 0,70 m daje nominalny korytarz
-y=±1,15 m i przekracza zasięg narożnika PolygonStop 0,64 m.
+całego śladu, margines geofence 0,50 m, geofence (-1,-2,4)-(7,2,4),
+więc bramka dopuszcza środek w x[-0,2,6,2], y[-1,6,1,6]; maska
+keepout jest odsunięta od geofence o margines (+ zapas śledzenia
+0,20 m w y), więc twarda granica planowania środka to y[-1,4,1,4]
+wewnątrz bramki. Inflation 0,70 m daje nominalny korytarz
+y=±1,15 m (zapas planowania 0,25 m, bramki 0,45 m) i przekracza
+zasięg narożnika PolygonStop 0,64 m.
 Kryterium całego śladu wymaga dodatniego zapasu względem bramki
 (promień + margines), nie tylko braku przecięcia keepout:
 

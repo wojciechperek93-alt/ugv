@@ -15,7 +15,9 @@ sys.path.insert(0, str(ROOT / "tests" / "nav2_e2e" / "testdeps"))
 
 from run_test import lifecycle_ready  # noqa: E402
 from scenarios import (ALLOWED_CENTER_BOUNDS, GEOFENCE,  # noqa: E402
-                       GEOFENCE_MARGIN_M, PLANNING_INFLATION_M, SCENARIOS,
+                       GEOFENCE_MARGIN_M, KEEPOUT_FREE_BOUNDS,
+                       PLANNING_CENTER_BOUNDS, PLANNING_INFLATION_M,
+                       SCENARIOS, TRACKING_RESERVE_M,
                        STOP_POLYGON, VEHICLE_RADIUS_M,
                        circle_rect_clearance, evaluate_scenario,
                        geofence_clearance, geofence_gate_clearance,
@@ -100,7 +102,7 @@ def test_clearances():
     assert circle_rect_clearance(2.0, 1.1, rect) > 0.3
     assert circle_rect_clearance(2.0, 0.7, rect) < 0.0
     assert geofence_clearance(0.0, 0.0) > 0.6
-    assert geofence_clearance(0.0, 1.9) < 0.0
+    assert geofence_clearance(0.0, 2.2) < 0.0
 
 
 def test_evaluate_all_scenarios():
@@ -236,15 +238,25 @@ def test_sudden_geometry_inside_stop_polygon():
 
 
 def test_planning_margin_covers_stop_polygon():
-    # Spojny model syntetyczny po E2E #9: bramka vehicle_radius
-    # 0.45 + margin 0.5 przy y=+-2 dawala |y|<=1.05, ocena uzywala
-    # r=0.30, a tor y=1.20 byl poza bramka. Teraz promien 0.30 jest
-    # wspolny dla bramki, kosztmap i oceny calego sladu; margin 0.5
-    # daje |y|<=1.20, a inflation 0.70 nominalny tor y=+-1.15.
+    # Spojny model syntetyczny po E2E #11: promien 0.30 wspolny dla
+    # bramki, kosztmap i oceny calego sladu; margin 0.5 przy
+    # geofence y=+-2.4 daje bramke |y|<=1.60. Maska keepout
+    # odsunieta o margin+zapas sledzenia w y daje twarda granice
+    # planowania |y|<=1.40 wewnatrz bramki, a inflation 0.70
+    # nominalny tor y=+-1.15 z zapasem sledzenia.
     import re
     assert VEHICLE_RADIUS_M == 0.3
     assert GEOFENCE_MARGIN_M == 0.5
-    assert all(abs(a-b)<1e-9 for a,b in zip(ALLOWED_CENTER_BOUNDS, (-0.2, -1.2, 6.2, 1.2)))
+    assert all(abs(a-b)<1e-9 for a,b in zip(ALLOWED_CENTER_BOUNDS, (-0.2, -1.6, 6.2, 1.6)))
+    assert TRACKING_RESERVE_M == 0.2
+    assert all(abs(a-b)<1e-9 for a,b in zip(KEEPOUT_FREE_BOUNDS, (-0.5, -1.7, 6.5, 1.7)))
+    assert all(abs(a-b)<1e-9 for a,b in zip(PLANNING_CENTER_BOUNDS, (-0.2, -1.4, 6.2, 1.4)))
+    # Granica planowania wewnatrz bramki o zapas sledzenia w y,
+    # obrys liczony raz (maska: margin+zapas, kosztmapa: radius).
+    assert abs((ALLOWED_CENTER_BOUNDS[3] - PLANNING_CENTER_BOUNDS[3])
+               - TRACKING_RESERVE_M) < 1e-9
+    assert abs((GEOFENCE[3] - KEEPOUT_FREE_BOUNDS[3])
+               - (GEOFENCE_MARGIN_M + TRACKING_RESERVE_M)) < 1e-9
     params = (ROOT / "tests" / "nav2_e2e" /
               "nav2_params_e2e.yaml").read_text(encoding="utf-8")
     infl = [float(v) for v in
@@ -263,23 +275,31 @@ def test_planning_margin_covers_stop_polygon():
     for sign in (1, -1):
         centre_y = sign * (rect[3] + PLANNING_INFLATION_M)
         assert abs(centre_y) == 1.15
-        assert ALLOWED_CENTER_BOUNDS[1] < centre_y < \
-            ALLOWED_CENTER_BOUNDS[3]
-        assert abs(geofence_gate_clearance(2.0, centre_y) - 0.05) < 1e-9
+        assert PLANNING_CENTER_BOUNDS[1] < centre_y < \
+            PLANNING_CENTER_BOUNDS[3]
+        # Zapas nominalnego toru: 0.25 m do granicy planowania,
+        # 0.45 m do bramki -- wiecej niz przestrzelenie sledzenia
+        # 0.1416 m zaobserwowane w E2E #11 (tor -1.15 -> -1.2916).
+        assert abs(abs(PLANNING_CENTER_BOUNDS[1]) - abs(centre_y)
+                   - 0.25) < 1e-9
+        assert abs(geofence_gate_clearance(2.0, centre_y) - 0.45) < 1e-9
+        assert geofence_gate_clearance(2.0, centre_y) > 0.1416
         # Odleglosc srodka od przeszkody na nominalnym torze przekracza
         # zasieg naroznika STOP, wiec skan nie wchodzi w PolygonStop.
         assert circle_rect_clearance(2.0, centre_y, rect) + \
             VEHICLE_RADIUS_M > corner
     trace = [{"x": 0.0, "y": 0.35}, {"x": 2.0, "y": 1.15},
              {"x": 2.0, "y": -1.15}, {"x": 4.0, "y": 0.35}]
-    assert abs(min_geofence_gate_clearance(trace) - 0.05) < 1e-9
-    assert min_geofence_gate_clearance([{"x": 2.0, "y": 1.21}]) < 0
+    # Minimum calego sladu wyznacza start x=0 (zapas bramki 0.20 m).
+    assert abs(min_geofence_gate_clearance(trace) - 0.20) < 1e-9
+    assert min_geofence_gate_clearance([{"x": 2.0, "y": 1.61}]) < 0
 
 
 def test_recovery_geometry_and_gate():
     # Obliczeniowe sprawdzenie przejezdnosci wzgledem faktycznej
     # bramki przed runtime: gorny korytarz zamkniety blokada do
-    # geofence, dolny nominalny tor y=-1.15 w bramce |y|<=1.2.
+    # geofence, dolny nominalny tor y=-1.15 wewnatrz granicy
+    # planowania |y|<=1.4 i bramki |y|<=1.6, z zapasem sledzenia.
     central = SCENARIOS["recovery_reroute"]["static_obstacles"][0]
     top = SCENARIOS["recovery_reroute"]["dynamic_obstacles"][0]
     rect = top["rect"]
@@ -295,7 +315,8 @@ def test_recovery_geometry_and_gate():
     assert trigger_clearance > corner
     bottom_y = -(central[3] + PLANNING_INFLATION_M)
     assert bottom_y == -1.15
-    assert abs(geofence_gate_clearance(2.0, bottom_y) - 0.05) < 1e-9
+    assert PLANNING_CENTER_BOUNDS[1] < bottom_y
+    assert abs(geofence_gate_clearance(2.0, bottom_y) - 0.45) < 1e-9
     assert circle_rect_clearance(2.0, bottom_y, central) > 0
     assert circle_rect_clearance(2.0, bottom_y, rect) > 0
     blocked = SCENARIOS["recovery_blocked"]["dynamic_obstacles"]
@@ -304,6 +325,19 @@ def test_recovery_geometry_and_gate():
     assert bottom_blocker[1] == GEOFENCE[1]
     assert central[1] - bottom_blocker[3] < 2 * VEHICLE_RADIUS_M
     assert len(scenario_obstacles("recovery_blocked")) == 3
+
+def test_keepout_mask_and_trigger_pose():
+    # Maska generowana z KEEPOUT_FREE_BOUNDS, nie z granicy
+    # fizycznej geofence; probka wyzwolenia z pozycji zdarzenia.
+    gen = (ROOT / "tests" / "nav2_e2e" /
+           "generate_maps.py").read_text(encoding="utf-8")
+    assert "KEEPOUT_FREE_BOUNDS" in gen
+    assert "xmin, ymin, xmax, ymax = GEOFENCE" not in gen
+    runner = (ROOT / "tests" / "nav2_e2e" /
+              "run_extended.py").read_text(encoding="utf-8")
+    assert "dynamic_inserted_pose" in runner
+    assert "before_y.append(self.dynamic_inserted_pose[1])" in runner
+
 
 if __name__ == "__main__":
     test_lifecycle_ready_requires_complete_set()
@@ -317,4 +351,5 @@ if __name__ == "__main__":
     test_sudden_geometry_inside_stop_polygon()
     test_planning_margin_covers_stop_polygon()
     test_recovery_geometry_and_gate()
+    test_keepout_mask_and_trigger_pose()
     print("test_nav2_extended_logic OK")

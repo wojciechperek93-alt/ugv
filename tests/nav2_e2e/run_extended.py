@@ -207,6 +207,7 @@ class Recorder:
         self.sudden_cleared_t = None
         self.dynamic_inserted_t = None
         self.dynamic_inserted_count = 0
+        self.dynamic_inserted_pose = None
         self.scan_count = 0
         self.scan_min = None
         self.scan_nonmax = 0
@@ -386,6 +387,14 @@ class Recorder:
         if event.get("type") == "dynamic_inserted":
             if self.dynamic_inserted_t is None:
                 self.dynamic_inserted_t = self.now()
+                # Pozycja zdarzenia z syntetyka (czas/pozycja
+                # wyzwolenia), nie poprzednia probka CSV: probka
+                # sladu przed zdarzeniem zaniżala max_y_before
+                # (E2E #11: raport 0.7147 przy zdarzeniu y=0.729).
+                if isinstance(event.get("x"), (int, float)) and \
+                        isinstance(event.get("y"), (int, float)):
+                    self.dynamic_inserted_pose = (
+                        float(event["x"]), float(event["y"]))
             index = event.get("index")
             if isinstance(index, int):
                 self.dynamic_inserted_count = max(
@@ -697,8 +706,13 @@ class Recorder:
                       if s["t"] <= self.dynamic_inserted_t]
             after = [s for s in trace
                      if s["t"] >= self.dynamic_inserted_t]
+            before_y = [s["y"] for s in before]
+            if self.dynamic_inserted_pose is not None:
+                before_y.append(self.dynamic_inserted_pose[1])
+                facts["dynamic_inserted_pose"] = [
+                    round(v, 4) for v in self.dynamic_inserted_pose]
             facts["max_y_before_dynamic_m"] = round(max(
-                [s["y"] for s in before] + [0.0]), 4)
+                before_y + [0.0]), 4)
             facts["min_y_after_dynamic_m"] = round(min(
                 [s["y"] for s in after] + [0.0]), 4)
             facts["max_y_after_dynamic_m"] = round(max(
