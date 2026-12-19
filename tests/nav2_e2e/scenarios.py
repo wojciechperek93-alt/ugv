@@ -41,10 +41,12 @@ SCENARIOS = {
         "title": "Przeszkoda nagła i stop",
         "start": (0.0, 0.0, 0.0),
         "waypoints": [(4.0, 0.0, 0.0)],
-        # Wstawiana dopiero w ruchu, 0.55 m przed srodkiem pojazdu
-        # (trigger x=1.0), w polu slow/approach i tuz przed PolygonStop.
+        # Wstawiana dopiero w ruchu (trigger x=1.0) tak, by czolo
+        # przeszkody bylo 0.42 m przed srodkiem: wewnatrz PolygonStop
+        # (przod 0.5 m), ale poza obrysem r=0.3 (clearance 0.12 m).
+        # Poprzednie 0.55 m konczylo sie tylko SLOWDOWN (skan 0.5101).
         "static_obstacles": [],
-        "sudden_obstacle": (1.55, -0.65, 1.85, 0.65),
+        "sudden_obstacle": (1.42, -0.65, 1.72, 0.65),
         "sudden_trigger_x": 1.0,
         "timeout_s": 100.0,
     },
@@ -94,6 +96,17 @@ def geofence_clearance(x, y, radius=FOOTPRINT_RADIUS_M):
         dy = max(ymin - y, 0.0, y - ymax)
         return -math.hypot(dx, dy) - radius
     return min(x - xmin, xmax - x, y - ymin, ymax - y) - radius
+
+
+def min_geofence_clearance(trace):
+    """Minimum clearance obrysu ze sladu; brak probek = None (FAIL).
+
+    Regresja E2E #7: min([...] + [0.0]) wymuszalo <=0 dla kazdego
+    przebiegu, wiec kryterium >0 nigdy nie moglo przejsc.
+    """
+    if not trace:
+        return None
+    return min(geofence_clearance(s["x"], s["y"]) for s in trace)
 
 
 def ray_rect_distance(x, y, dx, dy, rect):

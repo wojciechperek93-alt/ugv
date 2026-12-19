@@ -91,18 +91,42 @@ def valid_telemetry(tel):
     return True
 
 
-def twist_to_cmd(linear_x, angular_z, max_speed, track_width):
+# Kontrakt firmware ESP32 (ugv_hoverboard_esp32.ino): komenda SBC
+# -1..1, martwa strefa 0.05, w AUTO mnozona przez PATROL_LIMIT 0.40.
+# max_speed to predkosc fizyczna przy komendzie 1.0 PRZED limitem
+# (TBD kalibracja RPM), wiec efektywne maksimum AUTO to
+# max_speed * PATROL_LIMIT. Normalizacja przez samo max_speed
+# dawalaby 40% zadanej predkosci i prog martwej strefy 0.275 m/s.
+PATROL_LIMIT = 0.40
+SBC_DEADBAND = 0.05
+
+
+def twist_to_cmd(linear_x, angular_z, max_speed, track_width,
+                 patrol_limit=PATROL_LIMIT, deadband=SBC_DEADBAND):
     """Twist -> (throttle, steer) ESP32, kinematyka differential drive.
 
     v_left = v - omega*track/2, v_right = v + omega*track/2;
-    ESP32: speed = (L+R)/2, steer = (R-L)/2, normalizacja przez max_speed.
-    ESP32 dodatkowo ogranicza AUTO do PATROL_LIMIT komendy.
+    ESP32: speed = (L+R)/2, steer = (R-L)/2. Normalizacja przez
+    efektywne maksimum AUTO (max_speed * patrol_limit), zeby zadana
+    predkosc byla predkoscia rzeczywista. Niezerowa komenda ponizej
+    martwej strefy firmware jest podnoszona do deadband+0.001
+    (kompensacja; minimalna predkosc AUTO = deadband * efektywne
+    maksimum, realna wartosc TBD kalibracja). Dokladne zero zostaje
+    zerem: gotowosc AUTO i STOP wymagaja zerowej ramki.
     """
     if not (math.isfinite(linear_x) and math.isfinite(angular_z)):
         return None
-    throttle = linear_x / max_speed
-    steer = angular_z * track_width / (2.0 * max_speed)
-    return (max(-1.0, min(1.0, throttle)), max(-1.0, min(1.0, steer)))
+    effective = max_speed * patrol_limit
+    throttle = linear_x / effective
+    steer = angular_z * track_width / (2.0 * effective)
+
+    def shape(value):
+        value = max(-1.0, min(1.0, value))
+        if 0.0 < abs(value) < deadband:
+            value = math.copysign(deadband + 0.001, value)
+        return value
+
+    return (shape(throttle), shape(steer))
 
 
 def _fresh(now, t, timeout):

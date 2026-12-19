@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT / "tests" / "nav2_e2e" / "testdeps"))
 
 from run_test import lifecycle_ready  # noqa: E402
 from scenarios import (SCENARIOS, circle_rect_clearance,  # noqa: E402
-                       evaluate_scenario, geofence_clearance, make_svg,
+                       STOP_POLYGON, evaluate_scenario, geofence_clearance,
+                       make_svg, min_geofence_clearance,
                        raycast_ranges)
 
 
@@ -175,3 +176,30 @@ if __name__ == "__main__":
     test_serial_pty_roundtrip()
     test_launch_json_params_are_yaml_strings()
     print("test_nav2_extended_logic OK")
+
+
+def test_min_geofence_clearance_aggregation():
+    # Regresja E2E #7: min([...] + [0.0]) wymuszalo FAIL kazdego biegu.
+    assert min_geofence_clearance([]) is None
+    trace = [{"x": 0.0, "y": 0.0}, {"x": 3.0, "y": 0.0},
+             {"x": 5.5, "y": 1.0}]
+    value = min_geofence_clearance(trace)
+    assert value is not None and value > 0.0
+    assert abs(value - 0.7) < 1e-9  # y=1.0, granica 2.0, obrys 0.3
+    bad = [{"x": 6.9, "y": 0.0}]
+    assert min_geofence_clearance(bad) <= 0.0
+
+
+def test_sudden_geometry_inside_stop_polygon():
+    # Czolo przeszkody po triggerze ma byc wewnatrz PolygonStop
+    # (dowod STOP monitora), ale poza obrysem r=0.3 (bezkolizyjnie).
+    sc = SCENARIOS["sudden_obstacle"]
+    rect = sc["sudden_obstacle"]
+    x = sc["sudden_trigger_x"]
+    ranges = raycast_ranges(x, 0.0, 0.0, [rect])
+    front = STOP_POLYGON[0][0]
+    assert 0.3 < min(ranges) < front, min(ranges)
+    from scenarios import circle_rect_clearance
+    assert circle_rect_clearance(x, 0.0, rect) > 0.0
+    # Nawet przy przeskoku triggera o krok 20 Hz przy 0.5 m/s.
+    assert circle_rect_clearance(x + 0.025, 0.0, rect) > 0.0

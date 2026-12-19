@@ -23,7 +23,7 @@ if HERE not in sys.path:
 
 from scenarios import (SCENARIO_ORDER, SCENARIOS, angle_diff,  # noqa: E402
                        circle_rect_clearance, evaluate_scenario,
-                       geofence_clearance, make_svg)
+                       make_svg, min_geofence_clearance)
 
 
 def _jsonable(value):
@@ -599,9 +599,10 @@ class Recorder:
             previous = yaw
         facts["yaw_change_rad"] = round(
             max(unwrapped) - min(unwrapped), 4) if unwrapped else 0.0
-        facts["min_keepout_clearance_m"] = round(min(
-            [geofence_clearance(s["x"], s["y"]) for s in trace] +
-            [0.0]), 4)
+        keepout_clearance = min_geofence_clearance(trace)
+        facts["min_keepout_clearance_m"] = (
+            round(keepout_clearance, 4)
+            if keepout_clearance is not None else None)
         obstacles = list(self.scenario["static_obstacles"])
         if self.scenario["sudden_obstacle"]:
             obstacles.append(self.scenario["sudden_obstacle"])
