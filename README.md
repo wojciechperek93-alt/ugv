@@ -1,3 +1,13 @@
+# UGV patrolowy 4×4 — pakiet przed testami fizycznymi (M1-M6)
+
+Kompletny projekt: napęd ESP32/EFeru, elektryka/BOM, ROS 2, percepcja
+i autonomia w symulacji, panel operatora, monitoring, testy E2E.
+**Start:** `./install.sh` (demo panelu od razu) · Dokumentacja:
+[docs/DOKUMENTACJA.md](docs/DOKUMENTACJA.md) · TBD sprzętowe:
+[hardware/PYTANIA_I_POMIARY_TBD.md](hardware/PYTANIA_I_POMIARY_TBD.md).
+To nie jest zgoda na jazdę — zostają kalibracja i testy odbiorcze.
+
+---
 # UGV patrolowy 4×4 — projekt v3 (wg założeń Wojtka, 2026-12-16)
 
 To jest wersja pod **Twoje** założenia, zastępuje mój wcześniejszy projekt
