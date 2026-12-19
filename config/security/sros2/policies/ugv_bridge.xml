@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SROS2 policy enclave ugv_bridge: minimalne uprawnienia (CYBER-1). -->
+<policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <enclaves>
+    <enclave path="/ugv_bridge">
+      <profiles>
+        <profile ns="/" node="ugv_bridge">
+          <topics publish="ALLOW">
+        <topic>/ugv/status</topic>
+        <topic>/ugv/link_status</topic>
+        <topic>/battery_state</topic>
+        <topic>/odom</topic>
+        <topic>/diagnostics</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+        <topic>/cmd_vel</topic>
+        <topic>/cmd_vel_teleop</topic>
+        <topic>/ugv/stop_cmd</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

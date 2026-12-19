@@ -1,0 +1,40 @@
+#!/usr/sbin/nft -f
+# UGV firewall (CYBER-1): domyślna odmowa. Dostosuj interfejsy/adresy,
+# sprawdź: nft -c -f firewall.nft (dry-run), potem apply-firewall.sh.
+define WAN_IF = { "wwan0", "wlan0" }        # LTE/WiFi (TBD nazwy na SBC)
+define VPN_IF = "wg0"
+define CAM_IF = "eth1"                       # podsieć kamer (TBD)
+define PANEL_PORT = 8080
+define WG_PORT = 51820
+
+table inet ugv {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iif "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+    # WireGuard z WAN — jedyna usługa wejściowa
+    iifname $WAN_IF udp dport $WG_PORT accept
+    # Panel i SSH tylko z VPN
+    iifname $VPN_IF tcp dport { $PANEL_PORT, 22 } accept
+    # ROS/DDS/rosbridge/Vizanti: brak reguły = DROP z każdej sieci
+    # (dozwolone wyłącznie loopback powyżej)
+    log prefix "ugv-drop-in " limit rate 5/minute drop
+  }
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+    # Brak forwardingu WAN<->LAN, brak UPnP/NAT-PMP
+  }
+  chain output {
+    type filter hook output priority 0; policy drop;
+    oif "lo" accept
+    ct state established,related accept
+    oifname $VPN_IF accept
+    # Kamery: tylko SBC inicjuje połączenia
+    oifname $CAM_IF tcp dport { 80, 443, 554 } accept
+    # Egress minimalny: DNS/NTP/HTTPS aktualizacje + WireGuard
+    udp dport { 53, 123, $WG_PORT } accept
+    tcp dport { 53, 443 } accept
+    log prefix "ugv-drop-out " limit rate 5/minute drop
+  }
+}

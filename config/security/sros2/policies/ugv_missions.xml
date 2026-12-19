@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SROS2 policy enclave ugv_missions: minimalne uprawnienia (CYBER-1). -->
+<policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <enclaves>
+    <enclave path="/ugv_missions">
+      <profiles>
+        <profile ns="/" node="ugv_missions">
+          <topics publish="ALLOW">
+        <topic>/ugv/mission_status</topic>
+        <topic>/ugv/events</topic>
+        <topic>/ugv/stop_cmd</topic>
+        <topic>/cmd_vel</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+        <topic>/ugv/mission_cmd</topic>
+        <topic>/ugv/status</topic>
+        <topic>/ugv/link_status</topic>
+        <topic>/ugv/events</topic>
+        <topic>/scan</topic>
+        <topic>/battery_state</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

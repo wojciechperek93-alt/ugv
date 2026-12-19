@@ -18,7 +18,13 @@ Węzeł ROS wykonuje akcje z drain_actions():
   {"action": "event", "kind": str, "msg": str}
 """
 import math
+import time
 from enum import Enum
+
+try:
+    from .safety_gates import SafetyGates
+except ImportError:  # host tests importują plik bezpośrednio
+    from safety_gates import SafetyGates
 
 
 class State(Enum):
@@ -51,7 +57,9 @@ def yaw_to_quaternion(yaw):
 
 
 class Mission:
-    def __init__(self, waypoints):
+    def __init__(self, waypoints, gates=None, require_gates=False):
+        self.gates = gates
+        self.require_gates = require_gates
         self.waypoints = [normalize_waypoint(w) for w in waypoints]
         self.index = 0
         self.state = State.IDLE
@@ -91,6 +99,30 @@ class Mission:
         self.goal_index = None
         self._act("stop", reason=reason)
 
+    def _gates_ok(self, now=None):
+        if not self.require_gates:
+            return True, ""
+        if self.gates is None:
+            return False, "bramki_nieskonfigurowane"
+        return self.gates.check(time.monotonic() if now is None else now,
+                                waypoints=self.waypoints)
+
+    def tick_gates(self, now=None):
+        """Cykliczna bramka AUTO: utrata lokalizacji/skanu/energii w trakcie
+        misji = kontrolowane zakończenie (STOPPED+stop), bez auto-resume
+        i bez powrotu do bazy."""
+        if not self.require_gates or self.state is not State.RUNNING:
+            return True
+        ok, reason = self._gates_ok(now)
+        if ok:
+            return True
+        self.state = State.STOPPED; self.blocked_reason = reason
+        self._log("gate_stop", reason)
+        self._cancel_and_stop(f"gate:{reason}")
+        self._act("event", kind="gate_stop",
+                  msg=f"AUTO zatrzymane przez bramkę: {reason}")
+        return False
+
     def set_waypoints(self, waypoints):
         if self.state == State.RUNNING:
             raise ValueError("zmiana trasy przy running")
@@ -107,6 +139,9 @@ class Mission:
             self._log("start_rejected", self.state.value); return False
         if not self.link_ok or self.obstacle_present:
             self._log("start_rejected", "brak łączności/przeszkoda"); return False
+        ok, reason = self._gates_ok()
+        if not ok:
+            self._log("start_rejected", f"bramka:{reason}"); return False
         self.index = 0; self.state = State.RUNNING
         self.blocked_reason = None
         self._log("started", f"waypoints={len(self.waypoints)}")
@@ -130,6 +165,9 @@ class Mission:
             self._log("resume_rejected", "brak łączności"); return False
         if self.obstacle_present:
             self._log("resume_rejected", "przeszkoda"); return False
+        ok, reason = self._gates_ok()
+        if not ok:
+            self._log("resume_rejected", f"bramka:{reason}"); return False
         self.state = State.RUNNING; self.blocked_reason = None
         self._log("resumed"); self._send_current_goal(); return True
 

@@ -121,7 +121,7 @@ def test_real_fake_adapter(tmp):
         assert code == 200 and not r["stop_latch"], (code, r)
         node.send("/ugv/status", {"state": "ARMED", "source": "stop",
                                   "stop_reason": "brak świeżego /cmd_vel",
-                                  "telemetry_valid": True,
+                                  "telemetry_valid": True, "battery_pct": 80,
                                   "armed": True, "auto": True, "rc_ok": True})
         # misja real przez adapter (nie 501): trasa + start z trasą
         code, r = call(base, "/api/mission",

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SROS2 policy enclave ugv_perception: minimalne uprawnienia (CYBER-1). -->
+<policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <enclaves>
+    <enclave path="/ugv_perception">
+      <profiles>
+        <profile ns="/" node="ugv_perception">
+          <topics publish="ALLOW">
+        <topic>/ugv/events</topic>
+        <topic>/ugv/detection_status</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+        <topic>/camera/image_raw</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>
