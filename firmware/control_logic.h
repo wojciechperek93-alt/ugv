@@ -58,8 +58,12 @@ static inline bool parseJsonNumber(const char *&p, float &out) {
     q++; bool eneg = false;
     if (*q == '+' || *q == '-') eneg = *q++ == '-';
     int e = 0;
-    while (*q >= '0' && *q <= '9') e = e * 10 + (*q++ - '0');
-    if (e > 30) return false;
+    // Limit sprawdzany W TRAKCIE akumulacji: e <= 30 przed mnożeniem,
+    // więc e*10+cyfra <= 309 — bez przepełnienia int dla 1e4294967296.
+    while (*q >= '0' && *q <= '9') {
+      e = e * 10 + (*q++ - '0');
+      if (e > 30) return false;
+    }
     while (e-- > 0) v = eneg ? v / 10 : v * 10;
   }
   out = (float)(neg ? -v : v);
@@ -93,6 +97,16 @@ static inline bool parseSbcFrame(const char *s, float &throttle, float &steer,
   }
   return haveT && haveS && matchLit(p, "}") && *p == '\0';
 }
+
+// Zatrzask zdarzenia STOP: parseSbc() może przetworzyć kilka ramek
+// w jednym przebiegu (stop:1, potem stop:0 z niezerową komendą) przed
+// wywołaniem smStep(). Zdarzenie STOP musi przetrwać do obsłużenia
+// przez maszynę stanów, inaczej paczka omija kasowanie gotowości AUTO.
+struct StopLatch {
+  bool pending = false;
+  void onFrame(bool stop) { if (stop) pending = true; }
+  bool consume() { bool p = pending; pending = false; return p; }
+};
 
 // --- Maszyna stanów (czysta, testowana na hoście) ---
 struct SmInputs {
@@ -139,7 +153,10 @@ static inline void smStep(SmState &st, const SmInputs &in) {
   bool autoReq = st.armed && in.ch4High;
   if (autoReq && !st.autoReqActive) { st.autoReqActive = true; st.autoReqSeq = in.sbcSeq; }
   if (!autoReq) { st.autoReqActive = false; st.autoReady = false; }
-  if (in.sbcStop) st.autoReady = false;
+  // STOP kasuje gotowość I punkt odniesienia sekwencji: ponowna gotowość
+  // wymaga zerowej ramki nowszej niż ostatnia widziana przy STOP —
+  // zerowa ramka z tej samej paczki co STOP nie wystarcza.
+  if (in.sbcStop) { st.autoReady = false; st.autoReqSeq = in.sbcSeq; }
   if (autoReq && in.sbcFresh && in.sbcZero && !in.sbcStop &&
       in.sbcSeq != st.autoReqSeq)
     st.autoReady = true;

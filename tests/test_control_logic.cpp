@@ -40,6 +40,22 @@ int main() {
   assert(!parseSbcFrame("{\"throttle\":0.2}", t, st, stop));
   assert(!parseSbcFrame("{\"throttle\":0.2,\"throttle\":0,\"steer\":0}", t, st, stop));
   assert(!parseSbcFrame(" {\"throttle\":0,\"steer\":0}", t, st, stop));
+  // przepełnienie wykładnika: bez UB, ramka odrzucona (audyt v3.8 P0)
+  assert(!parseSbcFrame("{\"throttle\":1e4294967296,\"steer\":0}", t, st, stop));
+  assert(!parseSbcFrame("{\"throttle\":1e2147483648,\"steer\":0}", t, st, stop));
+  assert(!parseSbcFrame("{\"throttle\":1e31,\"steer\":0}", t, st, stop));
+  assert(!parseSbcFrame("{\"throttle\":1e-31,\"steer\":0}", t, st, stop));
+  assert(parseSbcFrame("{\"throttle\":1e-1,\"steer\":0}", t, st, stop));
+  assert(std::fabs(t - 0.1f) < 1e-6);
+
+  // zatrzask STOP: paczka stop:1 + stop:0 nie gubi zdarzenia (audyt v3.8 P0)
+  {
+    StopLatch latch;
+    latch.onFrame(true);   // ramka stop:1
+    latch.onFrame(false);  // kolejna ramka stop:0 w tej samej paczce
+    assert(latch.consume());
+    assert(!latch.consume());
+  }
 
   // --- maszyna stanów: sekwencje ---
   auto base = [] {
@@ -78,8 +94,14 @@ int main() {
     in.ch4High = true; in.sbcFresh = true; in.sbcZero = true; in.sbcSeq = 5;
     smStep(sm, in); assert(!sm.autoReady);  // zapamiętana ramka nie wystarcza
     in.sbcSeq = 6; smStep(sm, in); assert(sm.autoReady);
-    in.sbcStop = true; in.sbcSeq = 7; smStep(sm, in); assert(!sm.autoReady);
-    in.sbcStop = false; in.sbcSeq = 8; smStep(sm, in); assert(sm.autoReady);
+    // Paczka: stop:1 (seq 7) + zerowa stop:0 (seq 8) w jednym przebiegu
+    // parsera — smStep widzi zdarzenie STOP przy sekwencji 8.
+    in.sbcStop = true; in.sbcSeq = 8; smStep(sm, in); assert(!sm.autoReady);
+    in.sbcStop = false; smStep(sm, in);
+    assert(!sm.autoReady);  // zerowa z paczki ze STOP nie daje gotowości
+    in.sbcZero = false; in.sbcSeq = 9; smStep(sm, in);
+    assert(!sm.autoReady);  // niezerowa po STOP bez nowego neutralnego AUTO
+    in.sbcZero = true; in.sbcSeq = 10; smStep(sm, in); assert(sm.autoReady);
     in.sbcFresh = false; smStep(sm, in); assert(sm.fault && !sm.armed);
   }
   {  // E-stop CH3 zatrzaskuje do sekwencji re-arm

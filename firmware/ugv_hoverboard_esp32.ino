@@ -1,5 +1,5 @@
 /*
- * UGV patrolowy 4x4 — kontroler niskiego poziomu ESP32 (v3.8-dev, wg założeń 2026-12-16)
+ * UGV patrolowy 4x4 — kontroler niskiego poziomu ESP32 (v3.9-dev, wg założeń 2026-12-16)
  *
  * Sprzęt:
  *  - 2x płyta hoverboarda z firmware EFeru hoverboard-firmware-hack-FOC
@@ -180,6 +180,7 @@ bool rcNeutral() { return rcNeutralPulse(snapPulse[1], snapPulse[0]); }
 float cmdThrottle = 0, cmdSteer = 0;      // po ALC/rampie, -1..1
 float sbcThrottle = 0, sbcSteer = 0;
 bool sbcStop = false;
+StopLatch sbcStopLatch;  // zdarzenie STOP z paczki ramek do smStep()
 uint32_t sbcLastMs = 0, sbcSeq = 0;
 String sbcLine;
 
@@ -197,6 +198,7 @@ void parseSbc() {
         sbcThrottle = t;
         sbcSteer = st * INV_STEER;
         sbcStop = stop;
+        sbcStopLatch.onFrame(stop);  // stop:1 nie ginie pod kolejną ramką
         sbcLastMs = millis();
         sbcSeq++;
       }
@@ -258,7 +260,8 @@ void loop() {
   in.ch3High = rcSwitch(2, now); in.ch3Fresh = rcFresh(2, now);
   in.ch4High = rcSwitch(3, now); in.ch4Fresh = rcFresh(3, now);
   in.ch5High = rcSwitch(4, now); in.ch5Down = ch5Down;
-  in.sbcFresh = sbcFresh; in.sbcStop = sbcStop && sbcFresh;
+  bool stopEvent = sbcStopLatch.consume();
+  in.sbcFresh = sbcFresh; in.sbcStop = (sbcStop && sbcFresh) || stopEvent;
   in.sbcZero = fabsf(sbcThrottle) < 0.05f && fabsf(sbcSteer) < 0.05f;
   in.sbcSeq = sbcSeq;
   smStep(sm, in);
@@ -281,7 +284,7 @@ void loop() {
   bool boardsOk = fbF && fbR;  // bez obu płyt napęd stoi (test RC: cmd = 0)
   if (armed && !estop && !faultLatch && boardsOk && !modeHold && !fsGuard) {
     if (autoMode) {
-      if (autoReady && sbcFresh && !sbcStop) {
+      if (autoReady && sbcFresh && !sbcStop && !stopEvent) {
         // Martwa strefa AUTO: komenda uznana za neutralną (<0,05)
         // daje dokładnie zero, nie ułamek PATROL_LIMIT.
         wantT = fabsf(sbcThrottle) < 0.05f ? 0 : sbcThrottle * PATROL_LIMIT;
@@ -313,7 +316,9 @@ void loop() {
   static uint32_t lastMs = 0;
   float dt = min((now - lastMs) / 1000.0f, 0.05f);  // zacięcie pętli != skok komendy
   lastMs = now;
-  if (estop || !armed || faultLatch || modeHold) {
+  // Zablokowane AUTO/STOP: zero od razu, bez polegania na rampie hamowania.
+  bool autoBlocked = autoMode && (!autoReady || sbcStop || stopEvent || !sbcFresh);
+  if (estop || !armed || faultLatch || modeHold || autoBlocked) {
     cmdThrottle = cmdSteer = 0;
   } else {
     auto ramp = [&](float cur, float want) {
