@@ -1,58 +1,434 @@
-<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8"><title>UGV — dokumentacja</title><style>body{font-family:sans-serif;max-width:800px;margin:2em auto;line-height:1.5}pre{white-space:pre-wrap}@media print{body{margin:0}}</style></head><body><pre># UGV patrolowy 4×4 — dokumentacja kompletna (M6)
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<title>UGV patrolowy — dokumentacja kompletna do druku</title>
+<style>
+body{font-family:sans-serif;max-width:900px;margin:2em auto;line-height:1.5;color:#111}
+table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.85em}
+th,td{border:1px solid #888;padding:.35em .5em;text-align:left;vertical-align:top}
+th{background:#eee}
+h1,h2{page-break-after:avoid}
+section{page-break-before:always}
+section:first-of-type{page-break-before:auto}
+.warn{border:2px solid #a00;padding:.6em 1em}
+code{background:#f0f0f0;padding:0 .25em}
+@media print{body{margin:0;max-width:none}table{font-size:.75em}a{color:#111;text-decoration:none}}
+</style>
+</head>
+<body>
+<h1>UGV patrolowy 4×4 — dokumentacja kompletna (wersja drukowana)</h1>
+<p class="warn"><strong>Stan: pakiet przed testami fizycznymi — to nie jest zgoda na jazdę.</strong>
+Decyzje i pomiary fizyczne są w jednej tabeli TBD (rozdział 2), testy akceptacyjne
+(rozdział 3) są <strong>NIEWYKONANE</strong> do czasu wpisania wyników na sprzęcie.
+Ocena ryzyka (rozdział 4) jest metodyką, bez deklaracji zgodności z normami ISO.
+Szczelność obudów (rozdział 5) bez deklaracji klasy IP. Ładowanie wykonuje
+użytkownik ręcznie; dokowanie nie jest warunkiem eksploatacji.</p>
+<p>Indeks: 1. Przewodnik PL · 2. Jedna tabela decyzji i pomiarów TBD ·
+3. Karta testów akceptacyjnych · 4. Ocena ryzyka — metodyka ·
+5. Warunki pracy na posesji · 6. Energia i operacje.
+Wersje źródłowe Markdown: <code>docs/PRZEWODNIK_PL.md</code>,
+<code>hardware/PYTANIA_I_POMIARY_TBD.md</code>,
+<code>docs/TESTY_STANOWISKOWE_I_AKCEPTACYJNE.md</code>,
+<code>docs/OCENA_RYZYKA_METODYKA.md</code>,
+<code>docs/WARUNKI_PRACY_NA_POSESJI.md</code>,
+<code>docs/ENERGIA_I_OPERACJE.md</code>; indeks: <code>docs/DOKUMENTACJA.md</code>.</p>
 
-Pakiet przed testami fizycznymi. **To nie jest zgoda na jazdę** — zostają
-kalibracja i testy odbiorcze na sprzęcie (docs/TESTY_STANOWISKOWE_I_AKCEPTACYJNE.md).
+<section>
+<h2>1. Przewodnik użytkownika i montażu (PL)</h2>
+<h3>1.1 Szybki start (demo, bez pojazdu)</h3>
+<ol>
+<li><code>./install.sh</code> — testy hosta i demo panelu.</li>
+<li>Panel: <code>python3 operator/server.py</code> → <code>http://localhost:8080</code>
+(PC/telefon/panel ścienny). Nagłówek „DEMO" oznacza brak pojazdu.</li>
+<li>Zrzuty UI (demo, nie pojazd): <code>docs/ui/panel-desktop.png</code> (Status PC),
+<code>docs/ui/panel-sterowanie.png</code> (Sterowanie, deadman),
+<code>docs/ui/panel-telefon.png</code> (Status telefon); opis <code>docs/ui/README.md</code>.
+Zwolnienie deadman, przełączenie zakładki albo utrata połączenia zatrzymuje pojazd.</li>
+</ol>
+<h3>1.2 Montaż — opis ilustrowany</h3>
+<p>Dwa hoverboardy na ramie z kątowników, 4× BLDC 350 W, koła 6,5", skid-steer,
+kosz EURO 600×400. Rysunek parametryczny: <code>hardware/MECHANIKA_RYSUNEK_PARAMETRYCZNY.md</code>.</p>
+<ol>
+<li><strong>Rama i hoverboardy:</strong> brak luzów, koła swobodne, przewody silników bez ocierania; rama sprężysta — płyty i pakiety nie mogą pracować na mocowaniach.</li>
+<li><strong>Kosz i elektronika:</strong> kosz zdejmowalny bez rozpinania napędu; ESP32 i odbiornik RC na płycie, anteny RC na zewnątrz, z dala od przewodów mocy.</li>
+<li><strong>Pakiet(y):</strong> nisko, pasy i osłona, dostęp do bezpiecznika/BMS. Wariant A: dwa pakiety 10S osobno na płyty (nie równolegle bez B5). Wariant B: 12S2P — nie podłączać przed A2/A3 i B1–B4.</li>
+<li><strong>Moc:</strong> bezpiecznik główny przy pakiecie → stycznik z precharge → osobne gałęzie płyt i gałęzie pomocnicze z bezpiecznikami. Schemat <code>hardware/SCHEMAT_ELEKTRYCZNY.md</code>, trasy <code>hardware/OKABLOWANIE.md</code>; przekroje/złącza po pomiarze C1/C5.</li>
+<li><strong>Sygnały:</strong> UART na krzyż, wspólna masa, tylko TX/RX/GND; przewód 15 V nigdy do ESP32; masa sideboarda z pomiaru (C9), nie z koloru; amplituda PWM przed GPIO (C8).</li>
+<li><strong>E-stop:</strong> grzybek 2×NC — styk 1 do GPIO (stop programowy), styk 2 w niezależnym torze sprzętowym obu napędów; walidacja osobno E1 (10S) i E2 (12S2P). Do zamknięcia E1/E2 nie deklarujemy odcięcia zasilania grzybkiem.</li>
+<li><strong>Czujniki/SBC/router:</strong> modele i pozycje TBD (H3–H5); anteny na zewnątrz.</li>
+<li><strong>Osłony i oznaczenia:</strong> osłony kół/przewodów, przód pojazdu, E-STOP, napięcie pakietu, limit ładunku (H6/H7, G3).</li>
+</ol>
+<h3>1.3 Złącza i oznaczenia</h3>
+<table>
+<tr><th>Złącze / element</th><th>Uwagi</th></tr>
+<tr><td>Pakiet → bezpiecznik → stycznik → szyna</td><td>typ złącza TBD wg C1/C5; bezpiecznik DC powyżej napięcia szyny</td></tr>
+<tr><td>Szyna → płyty EFeru F/R</td><td>osobne gałęzie, nie szeregowo</td></tr>
+<tr><td>Sideboard (4 przewody)</td><td>lewy = USART2, prawy = USART3; masa vs 15 V tylko z pomiaru</td></tr>
+<tr><td>RC CH1–CH6 PWM</td><td>amplituda sprawdzona; odbiornik zasilany osobno 5 V</td></tr>
+<tr><td>USB ESP32 ↔ SBC</td><td>JSON/telemetria; USB CDC On Boot</td></tr>
+<tr><td>Złącze ładowania</td><td>polaryzacja mechaniczna, oznaczenie napięcia; blokada jazdy TBD F1–F3</td></tr>
+<tr><td>Grzybek E-stop 2×NC</td><td>styk 1 GPIO, styk 2 tor sprzętowy E1/E2</td></tr>
+<tr><td>Punkty podparcia</td><td>oznaczyć na ramie po G2</td></tr>
+</table>
+<p>Oznaczenia trwałe: przód, E-STOP, napięcie/chemia przy ładowaniu, maksymalny
+ładunek, „nie podnosić za kosz/maszt".</p>
+<h3>1.4 Instalacja oprogramowania</h3>
+<ul>
+<li><code>./install.sh</code> demo; <code>./install.sh --ros2</code> workspace ROS 2
+(<code>ros2_ws/INSTALACJA_SBC.md</code>); <code>--systemd</code> tylko wypisuje komendy.</li>
+<li>Firmware ESP32: PlatformIO <code>esp32-c3</code>/<code>esp32-s3</code>, USB CDC On Boot;
+piny zależne od płytki — nie okablowuj S3 wg C3 (<code>KARTA_PIERWSZEGO_URUCHOMIENIA.md</code>).</li>
+<li>Konfiguracja: <code>config/ugv.yaml</code>, <code>config/kalibracja_kol.yaml</code> po pomiarach G7/A7.
+Sekrety wyłącznie ze zmiennych środowiskowych.</li>
+</ul>
+<h3>1.5 Obsługa nietechniczna</h3>
+<p>Przed jazdą: obszar pusty (strefa zatrzymania D2), pakiet powyżej rezerwy,
+ładowarka odłączona (zakaz jazdy przy ładowaniu do zamknięcia F2), grzybek
+dostępny, klin zdjęty przed ruszeniem, CH6 na minimum na pierwsze przejazdy.</p>
+<table>
+<tr><th>Kontrolka</th><th>Funkcja</th></tr>
+<tr><td>CH1 / CH2</td><td>skręt / gaz (pełne pchnięcie spustu = stop fs_guard)</td></tr>
+<tr><td>CH3 przycisk</td><td>stop programowy zatrzaskowy</td></tr>
+<tr><td>CH4 przycisk</td><td>AUTO (świeża zerowa komenda SBC + żywy RC)</td></tr>
+<tr><td>CH5 pokrętło</td><td>arm: dół przy neutrali, potem góra (zbocze)</td></tr>
+<tr><td>CH6 pokrętło</td><td>limit prędkości</td></tr>
+</table>
+<ul>
+<li>Ruszenie tylko po arm przy neutrali i obu płytach sprawnych.</li>
+<li>Zwolnienie grzybka / powrót RC / powrót zasilania nie rusza pojazdu — pełny re-arm.</li>
+<li>Wyłączenie nadajnika zatrzymuje też AUTO. Zagrożenie = grzybek, nie CH3.</li>
+<li>Panel: Status, Sterowanie (deadman), misje, harmonogramy, historia, powiadomienia
+(<code>operator/MONITORING.md</code>); autonomia fizycznie pod RC i nadzorem.</li>
+<li>Po jeździe: stop, CH5 dół, nadajnik wyłączony, środek postojowy (D3),
+ładowanie ręczne po rozbrojeniu; dokowanie nie jest wymagane.</li>
+</ul>
+<h3>1.6 Alerty</h3>
+<table>
+<tr><th>Objaw</th><th>Znaczenie i postępowanie</th></tr>
+<tr><td>Brak arm</td><td>płyta/CH3/neutral/sekwencja — CH5 dół, neutral, sprawdź telemetrię</td></tr>
+<tr><td>FAULT</td><td>utrata płyty, fs_guard, CH3, SBC w AUTO — stop, usuń przyczynę, re-arm</td></tr>
+<tr><td>ESTOP</td><td>grzybek/CH3 — usuń zagrożenie, zwolnij, pełny re-arm</td></tr>
+<tr><td>Niska bateria</td><td>zakończ misję kontrolowanie, naładuj ręcznie</td></tr>
+<tr><td>Wysoka temperatura</td><td>przerwij jazdę, ostudź, serwis</td></tr>
+<tr><td>Panel offline</td><td>zatrzymaj z RC; panel nie jest torem bezpieczeństwa</td></tr>
+<tr><td>Utrata RC</td><td>stop bez samowznowienia; sprawdź zasięg, re-arm świadomie</td></tr>
+</table>
+<h3>1.7 Serwis i backup</h3>
+<ul>
+<li>Brak telemetrii płyt: krzyż TX/RX, masa, kabel vs USART (A4/C9); <code>ENABLE_ODOMETRY</code> zakazane.</li>
+<li>Odwrotne koła: flagi <code>INV_*</code>, nie przewody silników. C3: CH3 na GPIO2 strapping.</li>
+<li>Bezpiecznik: tylko ten sam typ/wartość z C2; powtarzalne przepalanie = usterka.</li>
+<li>Po zmianie okablowania/EFeru/firmware: karta pierwszego uruchomienia od nowa, koła uniesione.</li>
+<li>Części: <code>hardware/BOM.csv</code>; logi: historia panelu, <code>/ugv/status</code>, <code>/diagnostics</code>.</li>
+<li>Backup: <code>tar czf ugv-backup-$(date +%F).tgz config operator/data.json hardware/PYTANIA_I_POMIARY_TBD.md</code>
++ firmware i konfiguracja routera poza repo; SQLite kopiować przy zatrzymanym serwerze;
+sekrety poza backupem. Rollback: backup/poprzednia wersja, firmware przy kołach
+uniesionych, potem testy hosta i karta uruchomienia; zmian sprzętowych rollback nie cofa.</li>
+</ul>
+</section>
 
-## 1. Montaż
-Rama z kątowników + dwa hoverboardy (4× BLDC 350 W, płyty EFeru FOC),
-kosz EURO 600×400, koła 6,5&quot;, skid-steer. Elektryka: hardware/SCHEMAT_ELEKTRYCZNY.md,
-BOM: hardware/BOM.csv, okablowanie: hardware/OKABLOWANIE.md, konfiguracja
-EFeru: hardware/eferu/. Stanowisko na pakietach 10S; 12S2P dopiero po
-weryfikacji kondensatorów szyny i BMS (hardware/PYTANIA_I_POMIARY_TBD.md).
+<section>
+<h2>2. Jedna tabela decyzji i pomiarów TBD (bramki fizyczne)</h2>
+<p>Jedyne miejsce decyzji/pomiarów fizycznych. Kryterium ustala się przed pomiarem
+na podstawie dokumentacji producenta — bez zgadywania limitów. Wariant A = 10S,
+B = 12S2P; „A+B" zamyka się osobno dla każdego wariantu. Niezależny E-stop =
+tor sprzętowy bez ESP32/SBC, odcinający oba napędy. Dokowanie nie jest warunkiem.
+Zamykanie: kryterium przed pomiarem → pomiar z dowodem → status
+ZAMKNIĘTE/NIE SPEŁNIA + osoba i data; wierszy nie usuwamy.</p>
+<table>
+<tr><th>ID</th><th>Decyzja / pomiar</th><th>Metoda</th><th>Kryterium akceptacji</th><th>Status</th><th>Osoba / data</th></tr>
+<tr><td>A1</td><td>Rewizja PCB obu płyt EFeru</td><td>zdjęcia obu stron, oznaczenia PCB vs dokumentacja EFeru</td><td>obie płyty zidentyfikowane; szablon configu zgodny z rewizją</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>A2</td><td>Napięcie znamionowe kondensatorów szyny DC</td><td>odczyt oznaczeń, zdjęcie</td><td>znamionowe &gt; maks. napięcie szyny wariantu (B: 12S + zapas na rekuperację)</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>A3</td><td>Limity napięciowe płyty: tranzystory, regulator pomocniczy, pomiar napięcia</td><td>identyfikacja wg A1 + karty katalogowe</td><td>każdy element toru szyny dopuszczony do napięcia B z zapasem</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>A4</td><td>Wersja EFeru, USART2/USART3 vs kable sideboardów</td><td>config z <code>hardware/eferu/</code>, pomiar multimetrem</td><td>config zgodny z kablem; masa vs 15 V z pomiaru</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>A5</td><td>Timeout UART EFeru po utracie ESP32</td><td>klocki: reset/odłączenie ESP32 przy komendzie</td><td>obie płyty stopują same w ustalonym czasie, bez wznowienia</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>A6</td><td>Kalibracja vbat, progi low-battery, limity prądu EFeru (A i B)</td><td>vbat vs multimetr przy kilku SOC</td><td>błąd w ustalonej granicy; ustawienia zgodne z B1–B4</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>A7</td><td>Kierunki kół i znaki RPM, INV_*/sign_*</td><td>klocki, gaz i skręt, telemetria</td><td>koła i znaki zgodne z komendą; zapis w kalibracji</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>A8</td><td>RPM vs komenda, rzeczywisty limit AUTO</td><td>pomiar RPM przy komendach, przeliczenie promieniem G7</td><td>krzywa zapisana; limit AUTO = ustalona prędkość patrolowa</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>B1</td><td>Chemia i model ogniw 12S2P</td><td>karta katalogowa ogniwa</td><td>udokumentowane limity producenta podstawą B3/B4/progów</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>B2</td><td>Pojemność, masa, wymiary pakietów</td><td>karta + ważenie/pomiar pakietu</td><td>masa/gabaryty w budżecie G2 i miejscu montażu</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>B3</td><td>BMS: prądy, balansowanie, temperatura, odcięcie</td><td>dobór wg B1 i C1; test odcięcia</td><td>limity ≥ obciążenia z zapasem; skutek odcięcia oceniony D4</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>B4</td><td>Ładowarka: napięcie, prąd, profil, złącze</td><td>dobór wg B1/B3; pomiar przed podłączeniem</td><td>zgodna z ogniwem i BMS; polaryzacja mechaniczna</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>B5</td><td>Topologia pakietów 10S i ich stan</td><td>napięcia spoczynkowe/pod obciążeniem, oględziny</td><td>brak równoległego łączenia bez decyzji i zabezpieczeń</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>B6</td><td>Obudowa/mocowanie/wentylacja pakietu</td><td>projekt + próba demontażu</td><td>unieruchomiony przy wstrząsach G6; demontaż bez napędu</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>B7</td><td>Metoda SOC i jej błąd</td><td>wskazania vs kontrolowane rozładowanie</td><td>błąd znany; rezerwa liczona z błędem</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>C1</td><td>Prądy szczytowe gałęzi i szyny (A+B)</td><td>Hall/bocznik z zapisem: ruszanie, skręt, podjazd, blokada koła</td><td>przebiegi podstawą C2–C5</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>C2</td><td>Bezpieczniki główny i gałęzi</td><td>dobór wg C1/C5, oznaczenia</td><td>napięcie DC &gt; maks. szyny; główny przy pakiecie</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>C3</td><td>Stycznik/rozłącznik DC</td><td>dobór wg C1; test wyłączenia pod obciążeniem</td><td>dopuszczony do DC szyny; bez zespawania</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>C4</td><td>Precharge: pojemność szyny, rezystor, czas</td><td>przebieg napięcia przy załączaniu</td><td>prąd początkowy i czas w ustalonych granicach</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>C5</td><td>Przekroje, złącza, spadki napięcia</td><td>długości tras, spadek pod C1, zaciski</td><td>spadki i nagrzewanie G5 w granicach; złącza z prądem znamionowym</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>C6</td><td>DC/DC gałęzi pomocniczych</td><td>dobór wg szyny A+B i poboru; pomiar pod obciążeniem</td><td>wejście obejmuje maks. szyny z rekuperacją; bezpiecznik gałęzi</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>C7</td><td>Masy (gwiazda), izolacja interfejsów</td><td>oględziny wg OKABLOWANIE, ciągłość mas</td><td>brak pętli przez sygnały; decyzja o izolacji zapisana</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>C8</td><td>Amplituda PWM odbiornika RC</td><td>oscyloskop/multimetr przed GPIO</td><td>zgodna z GPIO albo dzielnik/konwerter</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>C9</td><td>Przewody sideboardów (masa/TX/RX/15 V)</td><td>multimetr, ESP32 odłączony, zdjęcie</td><td>15 V nie trafia do ESP32; każda płyta osobno</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>D1</td><td>Hamowanie elektryczne EFeru</td><td>zatrzymania przy różnym SOC, telemetria</td><td>powtarzalne, bez szarpania/przyspieszania</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>D2</td><td>Droga i czas zatrzymania</td><td>znaczniki/taśma, stop RC/CH3/E-stop/utrata RC, powtórzenia</td><td>najgorszy wynik ≤ limitu ustalonego dla obszaru</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>D3</td><td>Postój/hamulec postojowy na nachyleniu</td><td>próba na maks. nachyleniu posesji, bez zasilania</td><td>brak staczania ze środkiem postojowym</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>D4</td><td>Odcięcie zasilania napędu w ruchu</td><td>test kontrolowany, tor i napięcie szyny</td><td>stop bez zmiany kierunku; szyna w limitach A2/A3</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>D5</td><td>Rekuperacja przy pełnym pakiecie</td><td>napięcie szyny przy hamowaniu z wysokiego SOC</td><td>poniżej limitów z zapasem albo limit SOC startu misji</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>E1</td><td>Niezależny E-stop wariant A: oba napędy</td><td>klocki i ziemia, napięcie obu płyt</td><td>oba bez zasilania/momentu bez ESP32/SBC; brak zasilania zwrotnego</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>E2</td><td>Niezależny E-stop wariant B: oba napędy</td><td>jak E1 + napięcie szyny po odcięciu</td><td>jak E1; szyna w limitach; załączenie tylko z precharge</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>E3</td><td>Pozycja/dostęp/oznaczenie grzybka</td><td>próba sięgnięcia, oględziny, zdjęcie</td><td>osiągalny spoza toru jazdy, trwale oznaczony</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>E4</td><td>Brak samoczynnego restartu</td><td>sekwencje: E-stop, utrata RC/płyty, powrót zasilania</td><td>ruch dopiero po re-arm przy neutrali</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>E5</td><td>CH3 vs E-stop w obsłudze/oznaczeniach</td><td>przegląd przewodnika i oznaczeń</td><td>operator rozróżnia stop programowy i odcięcie zasilania</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>E6</td><td>Failsafe RC: wszystkie kanały po wyłączeniu nadajnika</td><td>impulsy rc:[...] przy arm na klockach</td><td>żaden kanał nie trzyma jazdy ani arm</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>F1</td><td>Wykrywanie ładowania</td><td>decyzja + test podłączenia/odłączenia</td><td>stan jednoznaczny dla blokady F2 albo ryzyko proceduralne zapisane</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>F2</td><td>Blokada jazdy przy ładowaniu (A i B)</td><td>próba arm/jazdy przy ładowarce, klocki i ziemia</td><td>brak arm/momentu przez całe ładowanie, nie tylko przez SBC</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>F3</td><td>Odłączenie ładowarki / zanik sieci przy ładowaniu</td><td>test odłączenia w trakcie</td><td>brak samoczynnego arm; powrót tylko re-arm</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>F4</td><td>Złącze ładowania</td><td>oględziny, próba błędnego podłączenia, napięcie styków</td><td>błędne podłączenie niemożliwe; styki osłonięte; oznaczenie</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>G1</td><td>Droga zatrzymania (zbiorczo = D2)</td><td>jak D2</td><td>jak D2</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>G2</td><td>Masa, rozkład na koła, środek masy (A i B)</td><td>ważenie i naciski kół</td><td>środek masy w wielokącie podparcia z zapasem</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>G3</td><td>Nośność ramy/kosza/mocowań, payload</td><td>obciążenie stopniowane, ugięcia</td><td>brak trwałych odkształceń; limit oznaczony na pojeździe</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>G4</td><td>Stabilność: przechył, skręt, krawężnik</td><td>próby stopniowane z asekuracją</td><td>brak unoszenia kół w ustalonych warunkach; ograniczenia zapisane</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>G5</td><td>Temperatury profilu patrolowego</td><td>termopara/kamera/czujniki, zapis otoczenia</td><td>poniżej limitów producentów z zapasem</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>G6</td><td>Obciążenia eksploatacyjne, zużycie, drgania</td><td>telemetria na trasie, oględziny mocowań</td><td>profil podstawą budżetu; brak luzów/ocierania</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>G7</td><td>Rozstaw kół/osi, promień koła, prześwit, gabaryty</td><td>pomiar przy masie roboczej; przejazd kontrolny</td><td>wartości zmierzone w konfiguracji; odometria zweryfikowana</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>G8</td><td>Zasięg/czas do rezerwy (A i B)</td><td>profil patrolowy do progu rezerwy</td><td>rezerwa wystarcza na zakończenie misji</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>G9</td><td>Szczelność/kondensacja obudów</td><td>oględziny po deszczu/rosie</td><td>brak wody/kondensatu albo środki + ponowna próba; bez klasy IP</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>H1</td><td>Płytka ESP32 docelowa i piny</td><td>decyzja po A4/C8, strapping/USB CDC</td><td>okablowanie zgodne z kartą uruchomienia</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>H2</td><td>RC: posiadanie, typ przycisków CH3/CH4</td><td>oględziny, impulsy telemetrii</td><td>mapowanie zgodne z kontrolkami</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>H3</td><td>SBC docelowy i zasilanie</td><td>decyzja, pobór i temperatura G5</td><td>model/zasilanie zapisane, pobór w profilu</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>H4</td><td>Czujniki: LiDAR, radar, IMU, GPS, AMG8833</td><td>inwentaryzacja, pole widzenia</td><td>zidentyfikowane, bez zasłaniania w ustalonym zakresie</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>H5</td><td>Kamera i router, zasilanie, anteny</td><td>decyzja, próba łączności na posesji</td><td>łączność w obszarze albo ograniczenia zapisane</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>H6</td><td>Lampy, sygnalizacja, oznaczenia</td><td>oględziny dzień/noc z odległości operatora</td><td>stan rozpoznawalny bez panelu; oznaczenia trwałe</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+<tr><td>H7</td><td>Osłony ruchomych części</td><td>oględziny, próba dostępu przy wyłączonym napędzie</td><td>brak dostępu w obsłudze albo ryzyko + środek zapisane</td><td>TBD / NIEWYKONANE</td><td>— / —</td></tr>
+</table>
+</section>
 
-## 2. Instalacja
-`./install.sh` — testy hosta + tryb demo panelu od razu.
-`./install.sh --ros2` — budowa workspace ROS 2 (wymaga ROS 2 + colcon,
-instrukcja: ros2_ws/INSTALACJA_SBC.md). `--systemd` wypisuje komendy
-instalacji usługi i reguły udev (sudo świadomie, ręcznie).
-Firmware ESP32: PlatformIO, środowiska esp32-c3 / esp32-s3 (`pio run`),
-USB CDC On Boot. Konfiguracja domyślna: config/ugv.yaml; kalibracja kół:
-config/kalibracja_kol.yaml. Sekrety (webhook/ntfy/Telegram/WireGuard)
-wyłącznie ze zmiennych środowiskowych, nigdy w repo.
+<section>
+<h2>3. Karta testów stanowiskowych i akceptacyjnych</h2>
+<p>Każdy test <strong>NIEWYKONANY</strong> do wpisania wyniku, osoby i daty.
+Kolejność obowiązkowa. Otoczenie domyślne: koła uniesione do T12, E-stop w zasięgu,
+druga osoba przy testach na ziemi, pusty teren, CH6 minimum. Wariant A/B wpisuje się
+przy teście; wynik A nie zalicza B (E-stop, blokada ładowania, hamowanie).
+Kryterium przed testem; bez kryterium liczbowego test pomiarowy nie jest akceptacyjny.
+<strong>Przerwanie natychmiast:</strong> nieoczekiwany ruch, zapach/dym/grzanie,
+napięcie szyny poza zakresem, utrata RC, osoba/zwierzę w strefie. Po przerwaniu:
+E-stop, CH5 dół, odłączenie pakietu, przyczyna w wyniku. Wynik: zaliczony /
+niezaliczony / przerwany + wartości + dowód; samo „OK" nie zamyka testu pomiarowego.</p>
+<table>
+<tr><th>ID</th><th>Test</th><th>Kryterium</th><th>Przerwanie (dodatkowe)</th><th>Otoczenie</th><th>Wynik</th><th>Osoba / data</th><th>TBD</th></tr>
+<tr><td>T01</td><td>ESP32 na USB, estop bez/z grzybkiem</td><td>telemetria i stany wg karty uruchomienia</td><td>—</td><td>stół</td><td>NIEWYKONANY</td><td>— / —</td><td>H1</td></tr>
+<tr><td>T02</td><td>RC bez płyt: impulsy, CH3/CH4, amplituda</td><td>impulsy zgodne; amplituda zmierzona</td><td>amplituda &gt; GPIO bez dzielnika</td><td>stół</td><td>NIEWYKONANY</td><td>— / —</td><td>C8,H2</td></tr>
+<tr><td>T03</td><td>Failsafe RC, wszystkie kanały</td><td>brak jazdy/arm po utracie RF</td><td>kanał trzyma jazdę</td><td>stół/klocki</td><td>NIEWYKONANY</td><td>— / —</td><td>E6</td></tr>
+<tr><td>T04</td><td>Przewody sideboardów obu płyt</td><td>identyfikacja pomiarem; 15 V nie do ESP32</td><td>niepewny przewód</td><td>pakiet odłączony</td><td>NIEWYKONANY</td><td>— / —</td><td>A4,C9</td></tr>
+<tr><td>T05</td><td>Jedna płyta, koła uniesione</td><td>kierunki zgodne; vbat vs multimetr</td><td>ruch odwrotny, grzanie</td><td>klocki, A</td><td>NIEWYKONANY</td><td>— / —</td><td>A6,A7</td></tr>
+<tr><td>T06</td><td>Dwie płyty, arm tylko z obiema, FAULT</td><td>brak arm przy jednej; utrata = stop</td><td>arm/ruch przy jednej płycie</td><td>klocki, A</td><td>NIEWYKONANY</td><td>— / —</td><td>A7,E4</td></tr>
+<tr><td>T07</td><td>CH3, fs_guard, re-arm, brak restartu</td><td>zatrzask do pełnego re-arm</td><td>samoczynny ruch</td><td>klocki</td><td>NIEWYKONANY</td><td>— / —</td><td>E4,E5</td></tr>
+<tr><td>T08</td><td>Timeout UART EFeru</td><td>stop płyt w ustalonym czasie</td><td>koła po czasie</td><td>klocki</td><td>NIEWYKONANY</td><td>— / —</td><td>A5</td></tr>
+<tr><td>T09</td><td>E-stop niezależny A, oba napędy</td><td>oba bez zasilania/momentu bez ESP32/SBC</td><td>napęd z momentem</td><td>klocki→ziemia</td><td>NIEWYKONANY</td><td>— / —</td><td>E1,E3</td></tr>
+<tr><td>T10</td><td>E-stop niezależny B + szyna</td><td>jak T09; szyna w limitach; precharge</td><td>szyna poza A2/A3</td><td>po A1–A3,B1–B4</td><td>NIEWYKONANY</td><td>— / —</td><td>E2,C4,D4</td></tr>
+<tr><td>T11</td><td>Blokada jazdy przy ładowaniu A i B</td><td>brak arm/momentu; brak arm po odłączeniu</td><td>moment przy ładowarce</td><td>klocki</td><td>NIEWYKONANY</td><td>— / —</td><td>F1–F4</td></tr>
+<tr><td>T12</td><td>Precharge, prądy szczytowe</td><td>w ustalonych granicach, przebiegi zapisane</td><td>iskrzenie, bezpiecznik</td><td>klocki, pomiar prądu</td><td>NIEWYKONANY</td><td>— / —</td><td>C1–C5</td></tr>
+<tr><td>T13</td><td>Pierwsza jazda, CH6 minimum</td><td>reakcje zgodne; stopy skuteczne</td><td>zły kierunek, utrata RC, osoba w strefie</td><td>ziemia, asekuracja</td><td>NIEWYKONANY</td><td>— / —</td><td>D1,E3</td></tr>
+<tr><td>T14</td><td>Droga/czas zatrzymania</td><td>najgorszy ≤ ustalonego limitu</td><td>wyjazd ze strefy</td><td>ziemia, masa robocza</td><td>NIEWYKONANY</td><td>— / —</td><td>D2,G1</td></tr>
+<tr><td>T15</td><td>Hamowanie wysoki SOC, odcięcie w ruchu</td><td>szyna w limitach; stop bez zarzucania</td><td>szyna poza limitami</td><td>ziemia, pusty teren</td><td>NIEWYKONANY</td><td>— / —</td><td>D4,D5</td></tr>
+<tr><td>T16</td><td>Postój na nachyleniu bez zasilania</td><td>brak staczania ze środkiem postojowym</td><td>staczanie</td><td>maks. nachylenie posesji</td><td>NIEWYKONANY</td><td>— / —</td><td>D3</td></tr>
+<tr><td>T17</td><td>Masa, środek masy, nośność</td><td>wartości zapisane; brak odkształceń</td><td>odkształcenie, luz, unoszenie kół</td><td>waga, obciążenie stopniowane</td><td>NIEWYKONANY</td><td>— / —</td><td>G2,G3</td></tr>
+<tr><td>T18</td><td>Stabilność, skręt z ładunkiem, krawężnik</td><td>brak unoszenia kół w ustalonych warunkach</td><td>unoszenie kół, przesunięcie ładunku</td><td>posesja, asekuracja</td><td>NIEWYKONANY</td><td>— / —</td><td>G4</td></tr>
+<tr><td>T19</td><td>Temperatury profilu patrolowego</td><td>poniżej limitów producentów z zapasem</td><td>zapach/dym/alert</td><td>trasa reprezentatywna</td><td>NIEWYKONANY</td><td>— / —</td><td>G5,G6</td></tr>
+<tr><td>T20</td><td>Energia: zasięg do rezerwy, zakończenie misji</td><td>rezerwa wystarcza; błąd SOC znany</td><td>SOC pod rezerwą bez zakończenia</td><td>trasa patrolowa A/B</td><td>NIEWYKONANY</td><td>— / —</td><td>B7,G8</td></tr>
+<tr><td>T21</td><td>Szczelność/kondensacja, osłony, oznaczenia</td><td>brak wody na elektronice; oznaczenia czytelne</td><td>woda, nieczytelny E-stop</td><td>ekspozycja posesji</td><td>NIEWYKONANY</td><td>— / —</td><td>G9,H6,H7</td></tr>
+<tr><td>T22</td><td>AUTO pod RC: utrata SBC/RC</td><td>brak ruchu bez świeżej komendy; STOP bez wznowienia</td><td>ruch po utracie, wznowienie</td><td>ziemia, operator z RC</td><td>NIEWYKONANY</td><td>— / —</td><td>E4,E6</td></tr>
+<tr><td>T23</td><td>Ładowanie ręczne end-to-end</td><td>procedura bez improwizacji; blokada T11</td><td>grzanie, niepewna polaryzacja</td><td>miejsce ładowania</td><td>NIEWYKONANY</td><td>— / —</td><td>B4,F1–F4</td></tr>
+</table>
+<p>Akceptacja etapu: testy zakresu zaliczone z osobą/datą, powiązane TBD zamknięte,
+ograniczenia wpisane do warunków posesji i energii, potwierdzenie właściciela.
+Symulacja/testy hosta/demo nie zaliczają żadnego testu.</p>
+<table>
+<tr><th>Etap</th><th>Zakres</th><th>Decyzja</th><th>Osoba / data</th></tr>
+<tr><td>Stanowisko A</td><td>T01–T09, T11–T12 (A)</td><td>NIEWYKONANE — brak decyzji</td><td>— / —</td></tr>
+<tr><td>Jazda nadzorowana A</td><td>T13–T23 (A)</td><td>NIEWYKONANE — brak decyzji</td><td>— / —</td></tr>
+<tr><td>B (12S2P)</td><td>T10–T23 (B) po A1–A3, B1–B4</td><td>NIEWYKONANE — brak decyzji</td><td>— / —</td></tr>
+<tr><td>Patrol AUTO pod nadzorem</td><td>T22 + ograniczenia ryzyka</td><td>NIEWYKONANE — brak decyzji</td><td>— / —</td></tr>
+</table>
+</section>
 
-## 3. Użytkowanie
-Panel operatora: `python3 operator/server.py` → http://localhost:8080
-(telefon/PC/panel ścienny, demo bez sprzętu). RC HOTRC: CH1 skręt,
-CH2 gaz, CH3 stop programowy, CH4 AUTO, CH5 arm (zbocze, neutralne
-drążki, obie płyty), CH6 limit prędkości. AUTO wymaga świeżej zerowej
-komendy SBC; utrata łączności = STOP bez samowznowienia. Misje patrolowe,
-harmonogramy, historia zdarzeń i powiadomienia: operator/MONITORING.md.
-Sieć/Vizanti: ros2_ws/SIEC_I_VIZANTI.md. Percepcja/autonomia:
-ros2_ws/PERCEPCJA_I_AUTONOMIA.md (symulacja ≠ real; fizycznie RC+operator).
+<section>
+<h2>4. Ocena ryzyka — metodyka</h2>
+<p>Metoda, nie deklaracja zgodności z normami (w szczególności ISO). Kompletna
+dopiero po zamknięciu TBD i testów dowodowych. Zakres: posesja właściciela,
+kostka/asfalt, dzień/noc; osoby: operator, domownicy, goście, dzieci, zwierzęta,
+postronni przy granicy; poza zakresem: jazda poza posesją, drogi publiczne,
+przewóz osób/zwierząt, autonomia bez żywego RC i nadzoru.</p>
+<p><strong>Metoda:</strong> scenariusz i faza → przyczyny → najgorszy wiarygodny
+skutek → środki projektowe/proceduralne/informacyjne → dowód (TBD + test; środek
+bez dowodu = nieistniejący) → ryzyko resztkowe i decyzja właściciela z datą.
+Ocena jakościowa prawdopodobieństwa i skutku; aktualizacja po awarii/incydencie/zmianie.</p>
+<p><strong>Obszar pracy</strong> opisuje właściciel w warunkach posesji: granice,
+nawierzchnie i stan, nachylenia, progi, widoczność, trasy piesze, dzieci/zwierzęta,
+oświetlenie, zasięg RC/Wi-Fi/LTE, postój i ładowanie. Strefa bezpieczeństwa z drogi
+zatrzymania D2; do pomiaru D2 zakaz jazdy przy ludziach/zwierzętach i minimalny limit.</p>
+<table>
+<tr><th>#</th><th>Zagrożenie / awaria</th><th>Środki</th><th>Dowód</th><th>Status</th></tr>
+<tr><td>R1</td><td>Niezamierzony ruch, odwrotne koła, arm przy drążkach</td><td>arm zboczem przy neutrali i obu płytach; test na klockach; CH6</td><td>A7,E4 / T05–T07</td><td>OTWARTY</td></tr>
+<tr><td>R2</td><td>Utrata RC przy świeżych impulsach odbiornika</td><td>weryfikacja kanałów, fs_guard, E-stop sprzętowy</td><td>E6,E1/E2 / T03,T09–T10</td><td>OTWARTY</td></tr>
+<tr><td>R3</td><td>Zawieszenie ESP32/SBC, utrata UART</td><td>timeout EFeru, watchdog, świeża komenda AUTO</td><td>A5,E4 / T08,T22</td><td>OTWARTY</td></tr>
+<tr><td>R4</td><td>Utrata płyty/pakietu w ruchu</td><td>FAULT i stop całości</td><td>E4 / T06</td><td>OTWARTY</td></tr>
+<tr><td>R5</td><td>CH3 mylony z E-stop; grzybek bez odcięcia</td><td>2×NC, tor obu napędów A+B, oznaczenia</td><td>E1–E5 / T09–T10</td><td>OTWARTY</td></tr>
+<tr><td>R6</td><td>Jazda z ładowarką</td><td>blokada F2; zakaz proceduralny do blokady</td><td>F1–F4 / T11,T23</td><td>OTWARTY</td></tr>
+<tr><td>R7</td><td>Zwarcie, bezpiecznik, stycznik, łuk szyny</td><td>bezpiecznik przy pakiecie, dobór DC, precharge</td><td>C1–C5 / T12</td><td>OTWARTY</td></tr>
+<tr><td>R8</td><td>Przegrzanie, pożar pakietu</td><td>limity EFeru/BMS, monitoring temperatury, ładowanie nadzorowane</td><td>B3,G5 / T19,T23</td><td>OTWARTY</td></tr>
+<tr><td>R9</td><td>Rekuperacja pełnego pakietu, odcięcie BMS</td><td>limity płyt, progi BMS, limit SOC startu</td><td>A2,A3,D4,D5 / T10,T15</td><td>OTWARTY</td></tr>
+<tr><td>R10</td><td>Długa droga zatrzymania, śliska nawierzchnia, ładunek</td><td>pomiar D2, strefa, limity prędkości/ładunku</td><td>D1,D2,G3 / T14</td><td>OTWARTY</td></tr>
+<tr><td>R11</td><td>Staczanie na nachyleniu bez zasilania</td><td>klin/blokada, procedura postoju</td><td>D3 / T16</td><td>OTWARTY</td></tr>
+<tr><td>R12</td><td>Przewrócenie, skręt z ładunkiem, krawężnik</td><td>środek masy, limity ładunku/skrętu/nachylenia</td><td>G2–G4 / T17–T18</td><td>OTWARTY</td></tr>
+<tr><td>R13</td><td>Kontakt osób/zwierząt z kołami</td><td>osłony, strefa, sygnalizacja, nadzór</td><td>H6,H7 / T13,T21</td><td>OTWARTY</td></tr>
+<tr><td>R14</td><td>Kolizja w AUTO (lokalizacja/percepcja)</td><td>nadzór RC, limit AUTO, geofence, stop na łączność</td><td>E4,E6 / T22</td><td>OTWARTY</td></tr>
+<tr><td>R15</td><td>Wilgoć, kondensacja, korozja</td><td>obudowy/odpływy, oględziny, suszenie</td><td>G9 / T21</td><td>OTWARTY</td></tr>
+<tr><td>R16</td><td>Błąd operatora nietechnicznego</td><td>przewodnik, checklisty, oznaczenia, alerty</td><td>E5,H6 / T23</td><td>OTWARTY</td></tr>
+<tr><td>R17</td><td>Utrata zasilania pomocniczego</td><td>ESP32/RC niezależne od SBC, failsafe</td><td>C6,E4 / T22</td><td>OTWARTY</td></tr>
+<tr><td>R18</td><td>Transport/podnoszenie, uszkodzenie pakietu</td><td>punkty podnoszenia, masa G2, demontaż pakietu</td><td>G2 / T17</td><td>OTWARTY</td></tr>
+<tr><td>R19</td><td>Modyfikacja bez weryfikacji</td><td>karta uruchomienia i testy od nowa, dziennik</td><td>TBD / karta testów</td><td>OTWARTY</td></tr>
+</table>
+<p><strong>Decyzje:</strong> jazda RC po E6, E1/E2 dla wariantu, A7, D2 i T01–T14
+albo pisemnych ograniczeniach zastępczych; wariant B dodatkowo A1–A3 i B1–B4 przed
+podłączeniem; AUTO po R2/R3/R14 i T22; autonomia bez RC osobna ocena. Ryzyko
+resztkowe wysokie blokuje fazę. Przegląd po etapie, awarii, zmianie obszaru/ładunku/
+pakietu/oprogramowania napędu.</p>
+</section>
 
-## 4. Serwis
-Objawy i przyczyny: brak arm (płyty/CH3/neutral), FAULT (utrata płyty,
-fs_guard, CH3, SBC w AUTO), ESTOP (grzybek/CH3 — kasuje sekwencja re-arm),
-brak telemetrii (UART, ENABLE_ODOMETRY zakazane), panel offline.
-Logi: historia zdarzeń SQLite panelu, /ugv/status, /diagnostics.
-Części i alternatywy: hardware/BOM.csv.
+<section>
+<h2>5. Warunki pracy na posesji</h2>
+<p>Bez deklaracji klasy szczelności (IP); szczelność/kondensacja = pomiar G9
+i próba T21.</p>
+<h3>5.1 Obszar pracy (opis właściciela przed jazdą)</h3>
+<ul>
+<li>Granice i strefy zakazane (rabaty, schody, wykopy, zbiorniki, brama na ulicę).</li>
+<li>Nawierzchnie i stan (mokre, liście, lód), progi/krawężniki z wysokościami.</li>
+<li>Nachylenia toru i postoju (D3/G4); trasy piesze, dzieci/zwierzęta i godziny aktywności.</li>
+<li>Oświetlenie nocne; zasięg RC i Wi-Fi/LTE (martwe strefy).</li>
+<li>Miejsce postoju i ładowania, dostęp do gaśnicy, awaryjne odłączenie pakietu.</li>
+<li>Ograniczenia po pomiarach (prędkość, ładunek, nachylenie, strefa z D2) wpisać tutaj.</li>
+</ul>
+<h3>5.2 Obudowy</h3>
+<ul>
+<li>Elektronika w koszu/obudowach zamykanych, poza zalewaniem spod kół; wentylacja w dół/osłonięta.</li>
+<li>Płyty i pakiet osłonięte od kamieni/wody bez szczelnej skrzyni bez analizy termicznej.</li>
+<li>Materiały UV/temperatura G5, bez ostrych krawędzi; pokrywy nieotwieralne przypadkowo.</li>
+<li>Żadna obudowa nie jest deklarowana wodoszczelna; po deszczu oględziny przed jazdą.</li>
+</ul>
+<h3>5.3 Przewody i odciążenia</h3>
+<ul>
+<li>Odciążenie każdego przewodu z obudowy (dławik/uchwyt/opaska na wsporniku).</li>
+<li>Moc najkrótszą trasą, z dala od krawędzi i ruchomych części; przelotki gumowe; bez pętli przy kołach.</li>
+<li>Złącza zewnętrzne w dół/osłonięte; zaślepka ładowania; styki pod napięciem osłonięte.</li>
+<li>Sygnały oddzielone od mocy; anteny poza metalem, z odciążeniem.</li>
+<li>Po G6 oględziny ocierania/luzów/izolacji; uszkodzone odcinki wymieniać w całości.</li>
+</ul>
+<h3>5.4 Szczelność, termika, kondensacja</h3>
+<ul>
+<li>Deszcz tylko w zakresie próby G9/T21; do próby sucho + postój pod zadaszeniem.</li>
+<li>Kondensacja: wentylacja/osłony albo pochłaniacz wilgoci; decyzja po G9.</li>
+<li>Termika: radiatory/przepływ powietrza; próba G5 w najgorszym otoczeniu, także słońce.</li>
+<li>Po deszczu/rosie: otwarcie, oględziny, suszenie, wpis; woda na elektronice = zakaz jazdy.</li>
+</ul>
+<h3>5.5 Mocowania i osłony ruchomych części</h3>
+<ul>
+<li>Pakiet/kosz/SBC/router/czujniki/maszt bez przesuwania przy skręcie, hamowaniu, krawężniku (G4/G6); pasy z napinaczem dla pakietu i kosza.</li>
+<li>Śruby zabezpieczone przed drganiami; momenty zapisane po ustaleniu elementów.</li>
+<li>Osłony kół/przewodów silników bez dostępu palców (H7), bez blokady chłodzenia i ocierania.</li>
+<li>Krawędzie zaokrąglone/osłonięte; punkty podnoszenia/podparcia oznaczone.</li>
+</ul>
+<h3>5.6 Lampy i oznaczenia</h3>
+<ul>
+<li>Sygnalizacja uzbrojony/stop/ładowanie/awaria bez panelu, dzień i noc (H6); lampy przód/tył.</li>
+<li>Sygnał dźwiękowy AUTO — decyzja właściciela; do decyzji AUTO nadzorowane, dzień/oświetlenie.</li>
+<li>Oznaczenia: przód, E-STOP, napięcie/chemia, limit ładunku, nie podnosić za kosz/maszt, kontakt właściciela.</li>
+</ul>
+<h3>5.7 Postój, ładowanie, serwis</h3>
+<ul>
+<li>Postój płaski, zadaszony, poza trasami pieszymi; środek postojowy zawsze bez zasilania (D3).</li>
+<li>Ładowanie: sucho, wentylacja, z dala od łatwopalnych, pod nadzorem użytkownika,
+pojazd rozbrojony i unieruchomiony; dokowanie automatyczne nie jest wymagane.</li>
+<li>Serwis: kosz bez rozpinania napędu, bezpieczniki/rozłącznik bez demontażu pakietu,
+złącza oznaczone; praca przy szynie tylko po odłączeniu i sprawdzeniu braku napięcia.</li>
+<li>Przeglądy mocowań/przewodów/osłon/oznaczeń/grzybka/failsafe/obudów — interwały po G5/G6, wpisy z datą i osobą.</li>
+<li>Zima: przechowywanie pakietu wg B1; lód tylko po próbie hamowania D2 i ograniczeniach.</li>
+</ul>
+</section>
 
-## 5. Testy
-Host: `for t in tests/test_*.py; do python3 $t; done`, C++:
-`g++ -std=c++17 tests/test_control_logic.cpp -o /tmp/t &amp;&amp; /tmp/t`,
-firmware: `pio run -e esp32-c3 -e esp32-s3`, E2E: tests/test_e2e.py.
-Stanowiskowe i akceptacyjne: docs/TESTY_STANOWISKOWE_I_AKCEPTACYJNE.md,
-karta pierwszego uruchomienia: KARTA_PIERWSZEGO_URUCHOMIENIA.md.
-NIEWYKONANO bez sprzętu/ROS 2 oznaczane wprost, bez deklaracji sukcesu.
-
-## 6. TBD przed jazdą
-Pełna lista: hardware/PYTANIA_I_POMIARY_TBD.md (rewizja płyt, kondensatory,
-failsafe HOTRC, kierunki/znaki RPM, promień/rozstaw, ogniwa 12S2P, masa,
-modele czujników/routera/kamery, wagi YOLO, waypointy po mapowaniu).
-</pre><h2>Backup i rollback</h2>
-<p>Backup: <code>tar czf ugv-backup-$(date +%F).tgz config operator/data.json
-hardware/PYTANIA_I_POMIARY_TBD.md</code> + kopia firmware i konfiguracji routera.
-Rollback: przywróć backup albo poprzedni SHA; firmware wgraj poprzednią wersję
-przy kołach uniesionych; po rollbacku testy hosta i karta pierwszego uruchomienia.
-Sekrety tylko w zmiennych środowiskowych.</p>
-</body></html>
+<section>
+<h2>6. Energia i operacje</h2>
+<p>Wartości liczbowe wyłącznie z zamkniętych TBD (B1–B7, C1, G5, G6, G8).
+<strong>Ładowanie ręczne przez użytkownika; dokowanie nie jest warunkiem</strong>
+eksploatacji, testów ani akceptacji.</p>
+<table>
+<tr><th>Wariant</th><th>Pakiet</th><th>Zastosowanie</th><th>Warunek</th></tr>
+<tr><td>A</td><td>dwa 10S osobno na płyty</td><td>stanowisko, pierwsze jazdy</td><td>B5, E1, F2 (A)</td></tr>
+<tr><td>B</td><td>12S2P, wspólna szyna, BMS</td><td>patrol docelowy</td><td>A1–A3, B1–B4, E2, F2 (B)</td></tr>
+</table>
+<p>Przejście A→B powtarza testy wariantu B; wyników nie przenosimy.</p>
+<h3>6.1 Profile</h3>
+<ul>
+<li><strong>Testowy:</strong> klocki (komendy, arm, stopy, prądy jałowe/szczytowe),
+potem jazda RC CH6 minimum, krótka trasa, masa bez ładunku; cel: kierunki,
+hamowanie, temperatury, telemetria energii.</li>
+<li><strong>Docelowy patrol:</strong> trasa posesji ~3000 m² kostka/asfalt, prędkość
+patrolowa A8, skręty w miejscu, postoje, noc z lampami/kamerą, LTE/Wi-Fi, ładunek
+dopuszczalny G3, najgorsza termika G5 (lato/zima osobno); cel: zużycie/km i /h,
+szczyty C1, temperatury G5, zasięg do rezerwy G8.</li>
+<li>Zapis pomiaru: wariant, SOC start/koniec, masa, trasa, prędkość, otoczenie, osoba, data.</li>
+</ul>
+<h3>6.2 Monitoring</h3>
+<table>
+<tr><th>Wielkość</th><th>Źródło</th><th>Stan</th></tr>
+<tr><td>Napięcie szyny/pakietu</td><td>EFeru vbat, kalibracja A6</td><td>do kalibracji</td></tr>
+<tr><td>Prąd całego pojazdu</td><td>Hall/bocznik na szynie</td><td>TBD wg C1</td></tr>
+<tr><td>Prądy gałęzi</td><td>stanowiskowo / opcjonalnie pokładowo</td><td>TBD</td></tr>
+<tr><td>SOC</td><td>metoda B7 ze znanym błędem</td><td>TBD</td></tr>
+<tr><td>Temperatury silniki/płyty/pakiet/BMS/DC-DC/SBC</td><td>czujniki / telemetria EFeru</td><td>TBD wg G5</td></tr>
+<tr><td>Zużycie misji</td><td>całkowanie mocy szyny</td><td>po pomiarze prądu</td></tr>
+</table>
+<ul>
+<li>Alerty: niski SOC/rezerwa, wysoka temperatura, spadek napięcia pod obciążeniem,
+brak telemetrii energii. Alert nie zastępuje RC/E-stop.</li>
+<li>Zapis przebiegów misji do historii panelu; przegląd po misjach testowych.</li>
+<li>Bez pomiaru prądu brak deklaracji zużycia/zasięgu; większa rezerwa właściciela.</li>
+</ul>
+<h3>6.3 Rezerwa i progi</h3>
+<ul>
+<li>Rezerwa = energia zakończenia misji z najdalszego punktu + margines błędu SOC
+B7 i warunków; liczbowo po G8. Do tego czasu koniec misji przy pierwszym alercie
+niskiego napięcia, operator przy pojeździe.</li>
+<li>Progi: ostrzeżenie → rezerwa (zakończ teraz) → krytyczny (bezpieczny postój,
+bez rozładowania poniżej B1/B3). Ustala właściciel, wpisuje z datą; EFeru/BMS to
+zabezpieczenie, nie plan.</li>
+<li>SOC startu z rekuperacją D5: przy limitach szyny start poniżej ustalonego SOC
+albo ograniczone hamowanie.</li>
+</ul>
+<h3>6.4 Kontrolowane zakończenie misji</h3>
+<ol>
+<li>Powrót do postoju znaną trasą, limit prędkości, nadzór RC.</li>
+<li>Dojazd do bezpiecznego postoju (poza trasą pieszą, płasko, bez blokady bramy), środek postojowy.</li>
+<li>Stop w miejscu: rozbrojenie, klin, lampy, powiadomienie operatora, odbiór ręczny.</li>
+</ol>
+<p>Nigdy przez wyczerpanie do odcięcia BMS w ruchu (D4) ani samowznowienie (E4).
+Przyczyna i SOC końcowy do historii zdarzeń.</p>
+<h3>6.5 Ładowanie przez użytkownika</h3>
+<ol>
+<li>Miejsce ładowania, rozbrojenie CH5 dół, klin, nadajnik wyłączony.</li>
+<li>Oględziny złącza/przewodu; tylko ładowarka dobrana do pakietu (B4).</li>
+<li>Ładowanie pod nadzorem; temperatura pakietu/ładowarki; stop przy zapachu/grzaniu/uszkodzeniu.</li>
+<li>Odłączenie, zaślepka, dopiero arm. Jazda z ładowarką zabroniona proceduralnie,
+docelowo blokada F1–F3 / T11.</li>
+<li>Dziennik: data, osoba, SOC przed/po, uwagi. Pakiety 10S osobno, ładowarka 42 V, decyzja po B5.</li>
+</ol>
+<p>Przechowywanie wg karty ogniw B1. Pakiet uszkodzony/spuchnięty/zalany: nie ładować,
+nie używać; utylizacja wg przepisów dla chemii.</p>
+<h3>6.6 Budżet energii (szablon)</h3>
+<table>
+<tr><th>Pozycja</th><th>Wariant A</th><th>Wariant B</th><th>Źródło</th></tr>
+<tr><td>Pojemność użyteczna</td><td>TBD</td><td>TBD</td><td>B2,B7</td></tr>
+<tr><td>Pobór postojowy</td><td>TBD</td><td>TBD</td><td>G6</td></tr>
+<tr><td>Zużycie patrolu /km i /h</td><td>TBD</td><td>TBD</td><td>G6,G8</td></tr>
+<tr><td>Czas/dystans do rezerwy</td><td>TBD</td><td>TBD</td><td>G8</td></tr>
+<tr><td>Rezerwa zakończenia misji</td><td>TBD</td><td>TBD</td><td>pkt 6.3</td></tr>
+<tr><td>Czas ładowania ręcznego</td><td>TBD</td><td>TBD</td><td>B4,T23</td></tr>
+</table>
+<p>TBD = brak deklaracji zasięgu. Budżet aktualizować po zmianie pakietu, ładunku,
+trasy i osprzętu.</p>
+</section>
+</body>
+</html>

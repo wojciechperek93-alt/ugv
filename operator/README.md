@@ -93,3 +93,32 @@ deadman, STOP, misje, trasa) oraz regresje real na fake adapterze ROS:
 403 bez tokenu, misja real przez `/ugv/mission_cmd`, zatrzask STOP
 i reset po neutralnym stanie, `rc_ok` z braku pola, bind/token,
 monitoring w real i logika deadman UI (node, jeśli dostępny).
+
+## Q1: pulpit, alerty, diagnostyka, PTZ
+- **Pulpit** (widok startowy, ekran ścienny): dostępność kamer, mapa
+  z warstwą occupancy (`/ugv/map` OccupancyGrid przez `ros_adapter`,
+  downsampling do ~160×160; demo: syntetyczna mapa oznaczona `demo`),
+  pozycja/trajektoria/waypointy, misja, telemetria, alert — jeden widok.
+  `GET /api/map` zwraca siatkę osobno od statusu 1 Hz.
+- **Źródło danych** zawsze w nagłówku: `DEMO` / `REAL` / `NIEZNANY`
+  (brak świeżego statusu w real = NIEZNANY, statusy po polsku).
+  Telefon: zwarty układ, cele ≥52 px, STOP przyklejony na dole;
+  tryb dzień/noc (preferencja lokalna), kontrast, aria, focus.
+- **Globalny baner alert/critical** z każdej zakładki: klasa PL
+  („Wykryto osobę"), czas, pewność/niepewność, lokalizacja/klatka albo
+  „niedostępne", potwierdzenie/wyciszenie (trwałe, API ack), opcjonalny
+  dźwięk; nie zasłania STOP i nie wywołuje automatycznych działań.
+- **Diagnostyka** (`GET /api/diagnostics`, zakładka Diagnostyka):
+  kamery+model, LiDAR, IMU, GNSS, płyty, RC, SBC, router, BMS/prąd,
+  temperatury, dysk, świeżość, przyczyna blokady + podpowiedź.
+  Brak czujnika = „brak danych" (nigdy OK). Dane real z
+  `status.diagnostics` mostu i/lub `/diagnostics` (DiagnosticArray).
+- **PTZ** konfiguracyjnie w Ustawieniach per kamera: typ `http`
+  (szablon URL z `{action}/{pan}/{tilt}/{zoom}`) albo `onvif`
+  (endpoint usługi PTZ + profil); `POST /api/ptz`,
+  `GET /api/ptz/status` (realny probe), `GET /api/cameras` (probe URL
+  kamer, cache 10 s). Poświadczenia tylko env `UGV_PTZ_USER` /
+  `UGV_PTZ_PASSWORD`; URL z userinfo jest odrzucany.
+- Testy Q1: `python3 tests/test_q1_ux.py` oraz przeglądarkowe
+  `python3 tests/test_q1_browser.py` (Playwright; zrzuty DEMO
+  `docs/ui/q1-*.png`).

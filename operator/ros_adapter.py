@@ -44,8 +44,12 @@ try:
     import rclpy
     from std_msgs.msg import String
     from geometry_msgs.msg import Twist
-    from nav_msgs.msg import Odometry
+    from nav_msgs.msg import Odometry, OccupancyGrid
     from sensor_msgs.msg import BatteryState
+    try:
+        from diagnostic_msgs.msg import DiagnosticArray
+    except Exception:
+        DiagnosticArray = None
     HAS_ROS = True
 except Exception:  # host bez ROS 2: typy zastępcze, logika testowalna
     HAS_ROS = False
@@ -67,6 +71,9 @@ except Exception:  # host bez ROS 2: typy zastępcze, logika testowalna
 
     class BatteryState:  # noqa: D101
         pass
+
+    OccupancyGrid = None   # bez ROS brak typu mapy: subskrypcja pomijana
+    DiagnosticArray = None
 
 
 STATUS_FRESH_S = 2.0     # starszy /ugv/status = unavailable, rc_ok=False
@@ -117,7 +124,8 @@ def _get(obj, *names, default=None):
 
 
 class RosAdapter:
-    def __init__(self, node=None, clock=time.monotonic):
+    def __init__(self, node=None, clock=time.monotonic,
+                 map_msg_type=None, diag_msg_type=None):
         self.clock = clock
         self.lock = threading.RLock()
         self.node = node
@@ -128,6 +136,9 @@ class RosAdapter:
         self.mission_raw, self.mission_t = None, 0.0
         self.route = []                             # ostatnia trasa z panelu
         self.events = []
+        self.map_grid, self.map_t = None, 0.0      # /ugv/map OccupancyGrid
+        self.trajectory = []                       # ślad z /odom
+        self.diagnostics, self.diag_t = {}, 0.0    # /diagnostics
         self.stop_latch = False
         self.stop_confirmed = False            # fizyczne zatrzymanie
         self.stop_command_confirmed = False    # most przyjął zatrzask STOP
@@ -156,6 +167,16 @@ class RosAdapter:
                                           self._on_mission_status, 10)
             self.node.create_subscription(String, "/ugv/events",
                                           self._on_event, 10)
+            # Q1: mapa occupancy + diagnostyka, gdy typy ROS dostępne
+            # (w testach hosta wstrzykiwane jawnie map_msg_type=...).
+            map_type = map_msg_type or OccupancyGrid
+            if map_type is not None:
+                self.node.create_subscription(map_type, "/ugv/map",
+                                              self._on_map, 1)
+            diag_type = diag_msg_type or DiagnosticArray
+            if diag_type is not None:
+                self.node.create_subscription(diag_type, "/diagnostics",
+                                              self._on_diagnostics, 10)
             if self._own_node:
                 threading.Thread(target=rclpy.spin, args=(self.node,),
                                  daemon=True).start()
@@ -194,8 +215,67 @@ class RosAdapter:
             self.odom = {"x": float(x), "y": float(y), "yaw": yaw,
                          "speed_ms": float(speed)}
             self.odom_t = self.clock()
+            pt = [round(float(x), 2), round(float(y), 2)]
+            if not self.trajectory or math.hypot(
+                    pt[0] - self.trajectory[-1][0],
+                    pt[1] - self.trajectory[-1][1]) >= 0.1:
+                self.trajectory = (self.trajectory + [pt])[-500:]
             if self.stop_latch and self._confirms_stop_locked():
                 self.stop_confirmed = True
+
+    def _on_map(self, msg):
+        """OccupancyGrid -> zwarta warstwa do canvas (max ~160x160,
+        próbkowanie co stride; -1 nieznane, 0 wolne, 100 zajęte)."""
+        info = _get(msg, "info") or {}
+        w = int(_get(info, "width", default=0) or 0)
+        h = int(_get(info, "height", default=0) or 0)
+        res = float(_get(info, "resolution", default=0) or 0)
+        data = _get(msg, "data") or []
+        if w <= 0 or h <= 0 or res <= 0 or len(data) < w * h:
+            return
+        stride = max(1, math.ceil(max(w, h) / 160))
+        cells = []
+        for row in range(0, h, stride):
+            for col in range(0, w, stride):
+                # max z bloku: przeszkoda nie znika przy downsamplingu
+                vals = [int(data[r * w + c])
+                        for r in range(row, min(h, row + stride))
+                        for c in range(col, min(w, col + stride))]
+                known = [v for v in vals if v >= 0]
+                cells.append(max(known) if known else -1)
+        origin = _get(info, "origin", "position") or {}
+        frame = _get(msg, "header", "frame_id") or "map"
+        with self.lock:
+            self.map_grid = {
+                "width": math.ceil(w / stride),
+                "height": math.ceil(h / stride),
+                "resolution": res * stride,
+                "origin": [float(_get(origin, "x", default=0) or 0),
+                           float(_get(origin, "y", default=0) or 0)],
+                "frame_id": str(frame), "data": cells,
+                "source": "/ugv/map"}
+            self.map_t = self.clock()
+
+    def _on_diagnostics(self, msg):
+        items = _get(msg, "status") or []
+        out = {}
+        for it in items:
+            name = str(_get(it, "name", default="") or "")
+            if not name:
+                continue
+            values = {}
+            for kv in _get(it, "values") or []:
+                k = _get(kv, "key")
+                if k:
+                    values[str(k)] = str(_get(kv, "value", default=""))
+            out[name] = {"level": int(_get(it, "level", default=0) or 0),
+                         "message": str(_get(it, "message", default="")
+                                        or ""),
+                         "values": values}
+        if out:
+            with self.lock:
+                self.diagnostics = out
+                self.diag_t = self.clock()
 
     def _on_battery(self, msg):
         pct = _get(msg, "percentage")
@@ -374,6 +454,28 @@ class RosAdapter:
                 "telemetry_age_s": raw.get("telemetry_age_s"),
                 "mission": self._mission_locked(),
                 "events": list(self.events[-30:]),
+                "map": ({**self.map_grid,
+                         "age_s": round(now - self.map_t, 1)}
+                        if self.map_grid else None),
+                "trajectory": list(self.trajectory),
+                "diagnostics": (raw.get("diagnostics")
+                                if isinstance(raw.get("diagnostics"), dict)
+                                else {}) | self.diagnostics,
+                "diagnostics_age_s": (round(now - self.diag_t, 1)
+                                      if self.diag_t else None),
+                "freshness": {
+                    "status_age_s": (round(now - self.last_t, 1)
+                                     if self.last is not None else None),
+                    "odom_age_s": (round(now - self.odom_t, 1)
+                                   if self.odom is not None else None),
+                    "battery_age_s": (round(now - self.battery_t, 1)
+                                      if self.battery_pct is not None
+                                      else None),
+                    "mission_age_s": (round(now - self.mission_t, 1)
+                                      if self.mission_raw is not None
+                                      else None),
+                    "map_age_s": (round(now - self.map_t, 1)
+                                  if self.map_grid else None)},
             }
 
     # -- publikacje -------------------------------------------------------

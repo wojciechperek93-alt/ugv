@@ -1,3 +1,5 @@
+# CI: przenieś do .github/workflows/ci.yml w UI repo (integracja Muse nie ma uprawnienia workflows — uruchomienie w GitHub NIEWYKONANO).
+# Manualnie lokalnie: ./install.sh --dev-tests oraz pio run -e esp32-c3 -e esp32-s3
 name: CI
 on: [push, pull_request]
 jobs:
@@ -10,9 +12,7 @@ jobs:
       - run: pip install pyyaml
       - name: Testy Python
         run: |
-          python3 tests/test_bridge_logic.py
-          python3 tests/test_mission_logic.py
-          python3 tests/test_sim_scenarios.py
+          for t in tests/test_*.py; do case "$t" in *browser*) echo "skip $t (Playwright osobno)";; *) python3 "$t";; esac; done
       - name: Test logiki C++ (UBSan/ASan)
         run: |
           g++ -std=c++17 -fsanitize=address,undefined tests/test_control_logic.cpp -o /tmp/tcl

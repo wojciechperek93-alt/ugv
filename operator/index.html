@@ -1,42 +1,132 @@
-<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8">
+<!DOCTYPE html><html lang="pl" data-theme="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UGV — centrum operatorskie</title><style>
-*{box-sizing:border-box}body{margin:0;font-family:system-ui;background:#0f1419;color:#e6edf3}
-header{display:flex;gap:12px;align-items:center;padding:10px 14px;background:#161d24;flex-wrap:wrap}
-header b{font-size:20px}.badge{padding:3px 10px;border-radius:12px;background:#22303d}
-#stop{background:#c0392b;color:#fff;border:0;border-radius:10px;padding:14px 26px;font-size:20px;font-weight:700;margin-left:auto;cursor:pointer}
+:root{--bg:#0d1218;--panel:#161e27;--panel2:#1e2936;--text:#f2f6fa;--muted:#b8c7d6;
+--accent:#4da3ff;--ok:#2ecc71;--warn:#ffb020;--err:#ff5a4e;--border:#3a4a5c;
+--stop:#c0392b;--banner:#5a1f1a;--banner-text:#ffe3df}
+html[data-theme="light"]{--bg:#eef2f6;--panel:#ffffff;--panel2:#e3ebf3;--text:#10161d;
+--muted:#33475c;--accent:#005fcc;--ok:#0a7a3d;--warn:#8a5a00;--err:#b00020;
+--border:#7d93a9;--stop:#b3261e;--banner:#fde8e5;--banner-text:#5f1008}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text)}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+header{position:sticky;top:0;z-index:30;display:flex;gap:10px;align-items:center;
+padding:10px 14px;background:var(--panel);border-bottom:2px solid var(--border);flex-wrap:wrap}
+header b{font-size:20px}.badge{padding:6px 12px;border-radius:12px;background:var(--panel2);
+border:1px solid var(--border);font-weight:600}
+.badge.demo{background:var(--warn);color:#1a1200}.badge.real{background:var(--ok);color:#04150a}
+.badge.unknown{background:var(--err);color:#fff}
+#stop{background:var(--stop);color:#fff;border:3px solid #fff;border-radius:12px;
+padding:14px 30px;font-size:22px;font-weight:800;margin-left:auto;cursor:pointer;
+min-height:60px;min-width:150px}
+.hbtn{background:var(--panel2);color:var(--text);border:1px solid var(--border);
+border-radius:10px;padding:10px 14px;cursor:pointer;min-height:48px;font-size:16px}
+#alert-banner{display:none;position:sticky;top:84px;z-index:20;margin:10px 14px 0;
+padding:14px 16px;border-radius:12px;background:var(--banner);color:var(--banner-text);
+border:3px solid var(--err);font-size:18px}
+#alert-banner.show{display:block}
+#alert-banner .btn{min-height:52px;font-size:17px;font-weight:700}
 #msg{display:none;margin:10px 14px 0;padding:11px 14px;border-radius:10px;white-space:pre-wrap}
-#msg.err{display:block;background:#5a1f1a;color:#ffd7d2}#msg.ok{display:block;background:#17452b;color:#c9f2d8}
-#msg.warn{display:block;background:#5a4517;color:#ffe9b8}
-nav{display:flex;gap:6px;padding:8px 14px;flex-wrap:wrap}nav button{background:#22303d;color:#e6edf3;border:0;border-radius:8px;padding:10px 16px;cursor:pointer}
-nav button.on{background:#2f81f7}main{padding:12px 14px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
-.card{background:#161d24;border-radius:12px;padding:14px}.big{font-size:34px;font-weight:700}
-canvas{background:#0a0e12;border-radius:10px;width:100%;max-width:640px}
-.pad{display:grid;grid-template-columns:repeat(3,84px);gap:8px;justify-content:center}
-.pad button{height:72px;font-size:26px;border-radius:12px;border:0;background:#22303d;color:#fff;touch-action:none;cursor:pointer;user-select:none;-webkit-user-select:none}
-.pad button:active{background:#2f81f7}input,select,textarea{background:#0a0e12;color:#e6edf3;border:1px solid #33404d;border-radius:8px;padding:9px;width:100%;margin:4px 0;font:inherit}
-label{display:block;margin-top:8px}.days{display:flex;gap:10px;flex-wrap:wrap}.days label{display:flex;gap:4px;align-items:center;margin:4px 0}.days input{width:auto}
-.btn{background:#2f81f7;color:#fff;border:0;border-radius:8px;padding:11px 18px;cursor:pointer;margin:3px}
-.btn.danger{background:#c0392b}img.cam{width:100%;border-radius:10px;background:#000;min-height:180px;object-fit:cover}
-li{margin:3px 0}.warn{color:#f39c12}.hint{color:#9fb0c0;font-size:14px}pre{white-space:pre-wrap}
+#msg.err{display:block;background:var(--banner);color:var(--banner-text)}
+#msg.ok{display:block;background:var(--panel2);color:var(--text)}
+#msg.warn{display:block;background:var(--panel2);color:var(--warn)}
+nav{display:flex;gap:6px;padding:10px 14px;flex-wrap:wrap}
+nav button{background:var(--panel2);color:var(--text);border:1px solid var(--border);
+border-radius:10px;padding:12px 18px;cursor:pointer;min-height:52px;font-size:17px}
+nav button.on{background:var(--accent);color:#fff;font-weight:700}
+main{padding:12px 14px 40px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.wall{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px}
+.card h3{margin:0 0 8px}.big{font-size:34px;font-weight:700}
+canvas{background:var(--bg);border:1px solid var(--border);border-radius:10px;width:100%;height:auto}
+.pad{display:grid;grid-template-columns:repeat(3,92px);gap:8px;justify-content:center}
+.pad button{height:80px;font-size:28px;border-radius:12px;border:1px solid var(--border);
+background:var(--panel2);color:var(--text);touch-action:none;cursor:pointer;user-select:none;-webkit-user-select:none}
+.pad button:active{background:var(--accent)}
+input,select,textarea{background:var(--bg);color:var(--text);border:1px solid var(--border);
+border-radius:8px;padding:12px;width:100%;margin:4px 0;font:inherit;min-height:48px}
+label{display:block;margin-top:8px}.days{display:flex;gap:10px;flex-wrap:wrap}
+.days label{display:flex;gap:4px;align-items:center;margin:4px 0}.days input{width:auto}
+.btn{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:12px 18px;
+cursor:pointer;margin:3px;min-height:52px;font-size:16px}
+.btn.danger{background:var(--stop)}img.cam{width:100%;border-radius:10px;background:#000;
+min-height:180px;object-fit:cover}
+li{margin:3px 0}.warn{color:var(--warn)}.err-t{color:var(--err)}.ok-t{color:var(--ok)}
+.hint{color:var(--muted);font-size:14px}pre{white-space:pre-wrap}
+.diag{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}
+.diag .item{border:1px solid var(--border);border-left:8px solid var(--muted);
+border-radius:10px;padding:10px;background:var(--panel)}
+.diag .item.ok{border-left-color:var(--ok)}.diag .item.warn{border-left-color:var(--warn)}
+.diag .item.error{border-left-color:var(--err)}.diag .item.unknown{border-left-color:var(--muted)}
+.ptz{display:grid;grid-template-columns:repeat(3,64px);gap:6px;justify-content:center;margin-top:8px}
+.ptz button{min-height:56px;font-size:22px;border-radius:10px;border:1px solid var(--border);
+background:var(--panel2);color:var(--text);cursor:pointer}
+.evidence{max-width:320px;width:100%;border-radius:8px;display:block;margin-top:8px}
+@media (max-width:700px){
+ header{gap:6px;padding:8px}header b{font-size:17px}
+ #stop{position:fixed;right:10px;bottom:12px;z-index:40;margin:0;min-width:140px;
+  box-shadow:0 4px 18px rgba(0,0,0,.5)}
+ nav{flex-wrap:nowrap;overflow-x:auto;padding:8px}
+ nav button{flex:0 0 auto;min-height:56px}
+ main{padding:8px 8px 110px}
+ .grid,.wall,.diag{grid-template-columns:1fr}
+ .big{font-size:28px}#alert-banner{top:118px;margin:8px 8px 0;font-size:17px}
+ .btn{min-height:56px;width:auto}
+}
 </style></head><body>
-<header><b id="name">UGV</b><span class="badge" id="state">…</span>
-<span class="badge" id="mode">…</span><span class="badge" id="batt">🔋 …</span>
+<header>
+<b id="name">UGV</b>
+<span class="badge unknown" id="source-badge" aria-label="Źródło danych">NIEZNANY</span>
+<span class="badge" id="state">…</span>
+<span class="badge" id="mode">…</span>
+<span class="badge" id="batt">Bateria …</span>
 <span class="badge warn" id="reason"></span>
-<button id="stop">⛔ STOP</button></header>
-<div id="msg" role="alert" aria-live="polite"></div>
-<nav id="tabs"></nav><main id="view"></main>
+<span class="badge" id="queue-badge" hidden></span>
+<button class="hbtn" id="theme-btn" aria-label="Przełącz tryb dzień/noc">Tryb dzienny</button>
+<button class="hbtn" id="sound-btn" aria-pressed="false"
+ aria-label="Dźwięk alertów">Dźwięk: wył.</button>
+<button id="stop" aria-label="STOP awaryjny — zawsze dostępny">⛔ STOP</button>
+</header>
+<div id="alert-banner" role="alert" aria-live="assertive"></div>
+<div id="msg" role="status" aria-live="polite"></div>
+<nav id="tabs" role="tablist" aria-label="Widoki panelu"></nav>
+<main id="view" aria-label="Treść widoku"></main>
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-let ST={},CFG={schedules:[],settings:{}};
-const TABS=["Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zdarzenia","Ustawienia"];
-// Zakładki z formularzami/przyciskami deadman NIE są przebudowywane przy
-// odświeżeniu co 1 s — inaczej wpisywany tekst i przytrzymany przycisk
-// znikałyby spod palca, a interval teleopu żyłby bez przycisku.
-const PRESERVE=new Set(["Kamery","Sterowanie","Misje","Harmonogramy","Ustawienia"]);
-let tab="Status",renderedTab=null,lastMsg="";
+let ST={},CFG={schedules:[],settings:{}},MAP=null,CAMS={},PTZ={},DIAG=null,ALERTS=[];
+const TABS=["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zdarzenia","Diagnostyka","Ustawienia"];
+// Zakładki z formularzami/deadmanem i pulpit (obraz kamer) NIE są
+// przebudowywane co 1 s — aktualizowane są tylko pola dynamiczne.
+const PRESERVE=new Set(["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Diagnostyka","Ustawienia"]);
+let tab="Pulpit",renderedTab=null,lastMsg="";
+const STATE_PL={ARMED:"Uzbrojony",DISARMED:"Rozbrojony",ESTOP:"STOP awaryjny",
+ FAULT:"Awaria (FAULT)",UNAVAILABLE:"Niedostępny"};
+const MODE_PL={MANUAL:"Tryb ręczny",AUTO:"Tryb automatyczny"};
+const PRIO_PL={critical:"KRYTYCZNY",alert:"ALERT",warn:"ostrzeżenie",info:"informacja"};
+// --- motyw dzień/noc + dźwięk (preferencje lokalne przeglądarki) ---
+function applyTheme(t){document.documentElement.dataset.theme=t;
+ localStorage.setItem("ugv_theme",t);
+ $("#theme-btn").textContent=t==="dark"?"Tryb dzienny":"Tryb nocny"}
+applyTheme(localStorage.getItem("ugv_theme")||
+ (matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"));
+$("#theme-btn").onclick=()=>applyTheme(
+ document.documentElement.dataset.theme==="dark"?"light":"dark");
+let soundOn=localStorage.getItem("ugv_sound")==="1",audioCtx=null,sounded=new Set();
+function applySound(){$("#sound-btn").textContent="Dźwięk: "+(soundOn?"wł.":"wył.");
+ $("#sound-btn").setAttribute("aria-pressed",String(soundOn));
+ localStorage.setItem("ugv_sound",soundOn?"1":"0")}
+$("#sound-btn").onclick=()=>{soundOn=!soundOn;applySound();
+ if(soundOn){audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+  beep()}};
+applySound();
+function beep(){if(!soundOn||!audioCtx)return;
+ [0,0.25].forEach(off=>{const o=audioCtx.createOscillator(),g=audioCtx.createGain();
+  o.frequency.value=880;o.connect(g);g.connect(audioCtx.destination);
+  g.gain.value=0.15;o.start(audioCtx.currentTime+off);
+  o.stop(audioCtx.currentTime+off+0.18)})}
 function showMsg(text,kind="ok"){if(text===lastMsg&&kind==="err")return;lastMsg=text;
  const m=$("#msg");m.textContent=text;m.className=kind}
 function showError(e,prefix="Błąd: "){const code=e&&e.status?`HTTP ${e.status}: `:"";
@@ -48,11 +138,40 @@ async function api(p,m="GET",body){
  let r;
  try{r=await fetch(p,{method:m,headers,keepalive:true,
   body:body!==undefined?JSON.stringify(body):undefined})}
- catch(e){throw new Error("brak połączenia z panelem ("+e.message+")")}
+ catch(e){const err=new Error("brak połączenia z panelem ("+e.message+")");
+  err.network=true;throw err}
  const data=await r.json().catch(()=>({}));
  if(!r.ok){const e=new Error(data.error||("żądanie odrzucone ("+r.status+")"));
-  e.status=r.status;throw e}  // 403/501/503 itd. = błąd, nigdy sukces
+  e.status=r.status;throw e}
  return data}
+// --- bufor offline: TYLKO potwierdzenia/wyciszenia alertów ---
+// Komendy ruchu/STOP/misji nigdy nie są kolejkowane (bez auto-działań
+// po powrocie sieci). Ack jest idempotentne po stronie serwera.
+function queueRead(){try{return JSON.parse(
+ localStorage.getItem("ugv_offline_queue")||"[]")}catch(e){return[]}}
+function queueWrite(q){localStorage.setItem("ugv_offline_queue",JSON.stringify(q));
+ const b=$("#queue-badge");b.hidden=!q.length;
+ b.textContent=q.length?`Offline: ${q.length} potwierdzeń w kolejce`:""}
+async function queuedApi(path,body){
+ try{return await api(path,"POST",body)}
+ catch(e){if(!e.network)throw e;
+  const q=queueRead();
+  q.push({client_id:"ack-"+Date.now()+"-"+Math.random().toString(36).slice(2,8),
+   path,body,ts:Date.now()});
+  queueWrite(q);
+  showMsg("Brak sieci — potwierdzenie zapisane w buforze offline, "+
+   "wyślę je po powrocie połączenia.","warn");
+  return {ok:true,queued:true}}}
+async function flushQueue(){
+ let q=queueRead();if(!q.length)return;
+ const rest=[];
+ for(const item of q){
+  try{await api(item.path,"POST",{...item.body,client_id:item.client_id})}
+  catch(e){if(e.network)rest.push(item)}}
+ queueWrite(rest);
+ if(rest.length<q.length){showMsg("Bufor offline zsynchronizowany.","ok");
+  refreshAlerts()}}
+window.addEventListener("online",flushQueue);
 // DEADMAN-BEGIN
 function createDeadman(opts){
  let timer=null,active=false,generation=0,inFlight=false;
@@ -70,8 +189,6 @@ function createDeadman(opts){
   tick(gen,t,s);timer=si(()=>tick(gen,t,s),opts.intervalMs||150)}
  return{start,stop,isActive:()=>active,hasTimer:()=>timer!==null}}
 // DEADMAN-END
-// Jeden globalny timer deadman na cały panel; każda przebudowa DOM,
-// zmiana zakładki, ukrycie strony i błąd fetch go czyszczą i wysyłają zero.
 const deadman=createDeadman({intervalMs:150,
  send:(t,s)=>api("/api/teleop","POST",{throttle:t,steer:s}),
  onError:e=>showError(e,"Teleop zatrzymany: ")});
@@ -83,62 +200,184 @@ window.addEventListener("blur",()=>deadman.stop());
 document.addEventListener("pointerup",()=>{if(deadman.isActive())deadman.stop()});
 document.addEventListener("pointercancel",()=>deadman.stop());
 TABS.forEach(t=>{let b=document.createElement("button");b.textContent=t;
+ b.setAttribute("role","tab");b.setAttribute("aria-selected","false");
  b.onclick=()=>{deadman.stop();tab=t;render(true)};b.id="tab-"+t;
  $("#tabs").appendChild(b)});
+// --- globalny baner alertów (z każdej zakładki, nie zasłania STOP) ---
+function alertLocation(p){
+ const loc=(p||{}).location;
+ if(!loc)return "lokalizacja: niedostępne";
+ const parts=[];
+ if(loc.zone)parts.push(loc.zone);
+ if(loc.x!=null&&loc.y!=null)parts.push(`x=${loc.x} m, y=${loc.y} m`);
+ if(loc.lat!=null&&loc.lon!=null)parts.push(`${loc.lat}, ${loc.lon}`);
+ if(loc.frame_id)parts.push("układ: "+loc.frame_id);
+ return parts.length?"lokalizacja: "+parts.join(", "):"lokalizacja: niedostępne"}
+function renderAlerts(){
+ const b=$("#alert-banner");
+ if(!ALERTS.length){b.className="";b.innerHTML="";return}
+ const a=ALERTS[0],p=a.payload||{};
+ const conf=p.confidence!=null?Math.round(p.confidence*100)+"%":"niedostępne";
+ const unc=p.uncertainty!=null?Math.round(p.uncertainty*100)+"%":"niedostępne";
+ const ev=p.evidence&&p.evidence.image_url;
+ b.className="show";
+ b.innerHTML=`<b>${esc(PRIO_PL[a.priority]||a.priority)}: `+
+  `${esc(a.label_pl||p.label_pl||a.kind)}</b> · ${esc(a.t)}<br>`+
+  `${esc(a.msg)}<br>pewność: ${conf} · niepewność: ${unc} · `+
+  `${esc(alertLocation(p))} · klatka/dowód: ${ev?"dostępny":"niedostępne"}`+
+  (ALERTS.length>1?`<br>+ ${ALERTS.length-1} kolejnych alertów`:"")+
+  (ev?`<img class="evidence" src="${esc(ev)}" alt="Klatka dowodowa alertu">`:"")+
+  `<br><button class="btn" id="alert-ack">Potwierdzam</button>
+   <button class="btn" id="alert-mute">Wycisz na 15 min</button>
+   <span class="hint">Potwierdzenie jest trwałe (serwer) — alert nie wróci
+   po odświeżeniu. Brak automatycznych działań pojazdu.</span>`;
+ $("#alert-ack").onclick=()=>ackAlert(a.id,"ack");
+ $("#alert-mute").onclick=()=>ackAlert(a.id,"mute");
+ if(soundOn&&!sounded.has(a.id)){sounded.add(a.id);beep()}}
+async function ackAlert(id,action){
+ try{const r=await queuedApi("/api/alerts/ack",{id,action,minutes:15});
+  if(!r.queued){showMsg(action==="ack"?"Alert potwierdzony.":
+   "Alert wyciszony na 15 min.","ok");refreshAlerts()}}
+ catch(e){showError(e,"Potwierdzenie alertu NIE zapisane: ")}}
+async function refreshAlerts(){
+ try{const d=await api("/api/alerts");ALERTS=d.alerts||[];renderAlerts()}
+ catch(e){/* baner zostaje; status pokaże brak połączenia */}}
 async function refresh(){
  try{ST=await api("/api/status")}
  catch(e){deadman.stop();showError(e,"Utracono połączenie: ");
-  $("#state").textContent="BRAK POŁĄCZENIA";return}
- $("#state").textContent=(ST.demo?"DEMO · ":"")+
-  (ST.state||(ST.available?"":"NIEDOSTĘPNY"));
- $("#mode").textContent=ST.mode||"";
- $("#batt").textContent="🔋 "+(ST.battery_pct??"—")+"%";
+  $("#state").textContent="BRAK POŁĄCZENIA";
+  const sb=$("#source-badge");sb.textContent="NIEZNANY";sb.className="badge unknown";
+  return}
+ if($("#msg").className==="err"&&lastMsg.startsWith("Utracono"))
+  showMsg("Połączenie przywrócone.","ok");
+ const src=ST.source_label||(ST.demo?"DEMO":ST.available?"REAL":"NIEZNANY");
+ const sb=$("#source-badge");sb.textContent=src;
+ sb.className="badge "+(src==="DEMO"?"demo":src==="REAL"?"real":"unknown");
+ $("#state").textContent=STATE_PL[ST.state]||ST.state||"—";
+ $("#mode").textContent=MODE_PL[ST.mode]||ST.mode||"";
+ $("#batt").textContent="Bateria "+(ST.battery_pct??"brak danych")+
+  (ST.battery_pct!=null?"%":"");
+ $("#reason").hidden=!(ST.stop_latch||ST.stop_reason);
  $("#reason").textContent=ST.stop_latch
   ?("STOP operatora"+(ST.stop_physically_confirmed?" (fizycznie potwierdzony)":ST.stop_command_confirmed?" (polecenie potwierdzone, czekam na fizyczny stop)":" (oczekiwanie na potwierdzenie)"))
   :(ST.stop_reason||"");
+ flushQueue();
  render()}
+async function refreshMap(){
+ try{MAP=await api("/api/map");if(tab==="Pulpit"||tab==="Mapa")drawMap()}
+ catch(e){}}
+async function refreshCams(){
+ try{const d=await api("/api/cameras");CAMS=d.cameras||{};updateCamBadges()}
+ catch(e){}
+ try{const d=await api("/api/ptz/status");PTZ=d.ptz||{}}catch(e){}}
+async function refreshDiag(){
+ try{DIAG=await api("/api/diagnostics");renderDiag()}catch(e){}}
 function card(t,inner){return `<div class="card"><h3>${esc(t)}</h3>${inner}</div>`}
 function missionText(){const m=ST.mission||{};
  const total=m.total??(m.waypoints||[]).length;
- return `Stan: <b>${esc(m.state||"—")}</b>, waypoint `+
+ const stPL={idle:"bezczynna",running:"w trakcie",paused:"pauza",
+  unavailable:"niedostępna",done:"zakończona",fault:"awaria"}[m.state]||m.state||"—";
+ return `Stan: <b>${esc(stPL)}</b>, waypoint `+
   `${m.waypoints&&m.waypoints.length?((m.idx||0)+1):0}/${total}`}
+function camCard(i){
+ const s=CFG.settings||{},url=s["camera"+i],model=s["camera"+i+"_model"];
+ return card(`Kamera ${i}${model?" — "+model:""}`,
+  (url?`<img class="cam" src="${esc(url)}" alt="Obraz z kamery ${i}"
+     onerror="this.alt='Kamera ${i}: obraz niedostępny'">`
+    :`<p>Kamera ${i}: brak adresu — obraz niedostępny.</p>`)+
+  `<p id="cam-badge-${i}">dostępność: sprawdzam…</p>`)}
+function updateCamBadges(){
+ [1,2].forEach(i=>{const el=$("#cam-badge-"+i);if(!el)return;
+  const c=CAMS["camera"+i];
+  if(!c){el.textContent="dostępność: nieznana";return}
+  el.innerHTML=c.available?'<span class="ok-t">dostępna</span>'
+   :`<span class="err-t">niedostępna</span> (${esc(c.error||"brak odpowiedzi")})`})}
+function telemetryHtml(){
+ return `Stan: <b>${esc(STATE_PL[ST.state]||ST.state||"—")}</b> · `+
+  `${esc(MODE_PL[ST.mode]||ST.mode||"")}<br>`+
+  `RC: ${ST.rc_ok?"aktywne":"BRAK"} · uzbrojony: ${ST.armed?"tak":"nie"}<br>`+
+  `Bateria: ${ST.battery_pct??"brak danych"}${ST.battery_pct!=null?"%":""} · `+
+  `prędkość: ${ST.speed_ms??"brak danych"}${ST.speed_ms!=null?" m/s":""}<br>`+
+  `Pozycja: x=${ST.x??"—"} y=${ST.y??"—"} yaw=${ST.yaw??"—"}`+
+  (ST.stop_reason?`<br><span class="warn">Blokada: ${esc(ST.stop_reason)}</span>`:"")}
 function updateDynamic(){
- if(tab==="Misje"){const el=$("#mission-state");if(el)el.innerHTML=missionText();
+ const set=(id,html)=>{const el=$(id);if(el)el.innerHTML=html};
+ if(tab==="Pulpit"){
+  set("#wall-telemetry",telemetryHtml());
+  set("#wall-mission",missionText());
+  set("#wall-alert",ALERTS.length
+   ?`<span class="err-t"><b>${esc(ALERTS[0].label_pl||ALERTS[0].kind)}</b></span>
+     · ${esc(ALERTS[0].t)}<br>${esc(ALERTS[0].msg)}`
+   :"Brak aktywnych alertów.");
+  set("#wall-map-info",mapInfoText());drawMap();updateCamBadges()}
+ if(tab==="Status"){
+  set("#status-body",telemetryHtml());
+  set("#status-mission",missionText())}
+ if(tab==="Mapa"){set("#map-legend",mapInfoText());drawMap()}
+ if(tab==="Kamery")updateCamBadges();
+ if(tab==="Misje"){set("#mission-state",missionText());
   const cur=$("#mission-current");
   if(cur)cur.textContent=((ST.mission||{}).waypoints||[])
    .map((w,i)=>`${i+1}. x=${w[0]}, y=${w[1]}`).join("\n")||"brak trasy"}
  if(tab==="Sterowanie"){const el=$("#teleop-state");
   if(el)el.textContent=ST.stop_latch?"STOP aktywny — teleop zablokowany"
    :ST.rc_ok?"RC aktywne — teleop dostępny":"BRAK RC — teleop zablokowany"}}
+function mapInfoText(){
+ const g=MAP&&MAP.map;
+ const layer=g?`warstwa occupancy: ${esc(g.source||"ROS")} (${g.width}×${g.height}, `+
+   `${g.resolution} m/komórkę, wiek ${g.age_s??"—"} s)`
+  :"warstwa occupancy: niedostępna (brak /ugv/map)";
+ return `Pozycja: x=${ST.x??"—"}, y=${ST.y??"—"}, yaw=${ST.yaw??"—"} · `+
+  `waypointy: ${((ST.mission||{}).waypoints||[]).length} · ${layer} · `+
+  `niebieski trójkąt = pojazd, linia = trajektoria`}
+function renderDiag(){
+ const el=$("#diag-body");if(!el||!DIAG)return;
+ el.innerHTML=`<p>Blokada: <b>${esc(DIAG.block.reason||"brak")}</b><br>`+
+  `<span class="hint">${esc(DIAG.block.hint)}</span></p><div class="diag">`+
+  DIAG.items.map(it=>`<div class="item ${esc(it.state)}">
+   <b>${esc(it.label)}</b>: ${esc(it.state_pl)}<br>${esc(it.value)}`+
+   (it.age_s!=null?`<br><span class="hint">dane sprzed ${it.age_s} s</span>`:"")+
+   (it.hint?`<br><span class="hint">${esc(it.hint)}</span>`:"")+
+   `</div>`).join("")+"</div>"}
 function render(force=false){
- TABS.forEach(t=>$("#tab-"+t).className=t==tab?"on":"");
+ TABS.forEach(t=>{const b=$("#tab-"+t);b.className=t==tab?"on":"";
+  b.setAttribute("aria-selected",String(t==tab))});
  if(!force&&renderedTab===tab&&PRESERVE.has(tab)){updateDynamic();return}
- deadman.stop();  // przebudowa DOM zawsze zabija interval teleopu
+ deadman.stop();
  renderedTab=tab;
  const v=$("#view");
- if(tab=="Status")v.innerHTML=`<div class="grid">
-  ${card("Stan",`<div class="big">${esc(ST.state||"—")}</div>RC: ${ST.rc_ok?"aktywne":"BRAK"} · uzbrojony: ${ST.armed?"tak":"nie"} · źródło: ${esc(ST.source||"—")}`)}
-  ${card("Bateria",`<div class="big">${ST.battery_pct??"—"}%</div>`)}
-  ${card("Prędkość",`<div class="big">${ST.speed_ms??"—"} m/s</div>`)}
-  ${card("Pozycja",`x=${ST.x??"—"} y=${ST.y??"—"} yaw=${ST.yaw??"—"}${ST.odom_age_s!=null?`<br><span class="hint">/odom sprzed ${ST.odom_age_s} s</span>`:""}`)}
-  ${card("Misja",missionText())}
+ if(tab=="Pulpit")v.innerHTML=`<div class="wall">
+  ${camCard(1)}${camCard(2)}
+  ${card("Mapa / pozycja / trasa",
+   `<canvas id="map" width="640" height="480" role="img"
+     aria-label="Mapa occupancy z pozycją pojazdu, trajektorią i waypointami"></canvas>
+    <p id="map-legend"></p><p id="wall-map-info" class="hint"></p>`)}
+  ${card("Telemetria",'<div id="wall-telemetry"></div>')}
+  ${card("Misja",'<div id="wall-mission"></div>')}
+  ${card("Alert",'<div id="wall-alert"></div>')}
+  </div><p class="hint">Pulpit ścienny: kamery, mapa, misja, telemetria
+  i alert w jednym widoku. Źródło danych: plakietka DEMO/REAL/NIEZNANY
+  w nagłówku.</p>`;
+ else if(tab=="Status")v.innerHTML=`<div class="grid">
+  ${card("Stan i telemetria",'<div id="status-body"></div>')}
+  ${card("Misja",'<div id="status-mission"></div>')}
   ${card("Przyczyna stopu",(ST.stop_reason?esc(ST.stop_reason):"brak — napęd dostępny")+
     (ST.stop_latch?`<br>Zatrzask STOP: ${ST.stop_confirmed?"potwierdzony przez status":"OCZEKIWANIE na potwierdzenie /ugv/status"}`:""))}</div>
   <button class="btn" id="btn-reset-stop">Reset STOP</button>
   <span class="hint">W trybie real reset tylko po potwierdzeniu neutralnego stanu.</span>`;
- else if(tab=="Mapa"){v.innerHTML=card("Mapa / pozycja / waypointy",
-   `<canvas id="map" width="640" height="480"></canvas>
-    <p id="map-legend">Pozycja: x=${ST.x??"—"}, y=${ST.y??"—"}, yaw=${ST.yaw??"—"} · `+
-   `waypointy: ${((ST.mission||{}).waypoints||[]).length} · niebieski trójkąt = pojazd</p>`);
-  drawMap()}
- else if(tab=="Kamery"){let s=CFG.settings||{};
-  v.innerHTML=`<div class="grid">${[1,2].map(i=>card("Kamera "+i,
-   s["camera"+i]?`<img class="cam" src="${esc(s["camera"+i])}" alt="Kamera ${i}">`:
-   "Brak adresu — ustaw URL MJPEG/RTSP-proxy w Ustawieniach.")).join("")}</div>`}
+ else if(tab=="Mapa")v.innerHTML=card("Mapa / pozycja / waypointy",
+   `<canvas id="map" width="900" height="640" role="img"
+     aria-label="Mapa occupancy z pozycją pojazdu, trajektorią i waypointami"></canvas>
+    <p id="map-legend"></p>`);
+ else if(tab=="Kamery"){v.innerHTML=`<div class="grid">${[1,2].map(i=>
+   camCard(i).replace("</div>",ptzHtml(i)+"</div>")).join("")}</div>
+   <p class="hint">PTZ pojawia się tylko, gdy skonfigurowano typ
+   (HTTP/ONVIF) i URL w Ustawieniach; dostępność jest sprawdzana
+   realnym żądaniem do kamery.</p>`}
  else if(tab=="Sterowanie")v.innerHTML=card("Teleop (przytrzymaj = deadman; puszczenie = stop)",
-  `<div class="pad"><span></span><button data-t="0.6,0">▲</button><span></span>
-   <button data-t="0,0.6">◀</button><button data-t="0,0">■</button><button data-t="0,-0.6">▶</button>
-   <span></span><button data-t="-0.4,0">▼</button><span></span></div>
+  `<div class="pad"><span></span><button data-t="0.6,0" aria-label="Do przodu">▲</button><span></span>
+   <button data-t="0,0.6" aria-label="W lewo">◀</button><button data-t="0,0" aria-label="Stop teleopu">■</button><button data-t="0,-0.6" aria-label="W prawo">▶</button>
+   <span></span><button data-t="-0.4,0" aria-label="Do tyłu">▼</button><span></span></div>
    <p id="teleop-state"></p>
    <p class="hint">Teleop działa tylko przy aktywnym RC. Przełączenie zakładki,
    ukrycie strony, utrata połączenia albo błąd wysyłki zatrzymują teleop.
@@ -161,7 +400,7 @@ function render(force=false){
    <p class="hint">„Zapisz trasę” wysyła waypointy do API; start używa ostatniej
    zapisanej trasy. W trybie real komenda idzie na /ugv/mission_cmd, a stan
    potwierdza /ugv/mission_status.</p>`)}
- else if(tab=="Harmonogramy")v.innerHTML=card("Harmonogramy patrolu (M5)",
+ else if(tab=="Harmonogramy")v.innerHTML=card("Harmonogramy patrolu",
   `<div id="sched">${(CFG.schedules||[]).map((s,i)=>`<p>${esc(s.time)} — ${esc(s.name)}
    (${esc((s.days||[]).join(","))}) <button class="btn" data-del-sched="${i}">usuń</button></p>`).join("")||"Brak"}</div>
    <label>Godzina<input id="stime" type="time"></label>
@@ -169,19 +408,36 @@ function render(force=false){
    <div class="days">${["Pon","Wt","Śr","Czw","Pt","Sob","Niedz"].map((d,i)=>
     `<label><input type="checkbox" class="sday" value="${i}" checked>${d}</label>`).join("")}</div>
    <button class="btn" id="btn-add-sched">Dodaj harmonogram</button>`);
- else if(tab=="Zdarzenia"){v.innerHTML=card("Historia zdarzeń (M5)",'<div id="ev">Ładowanie…</div>');
-  Promise.all([api("/api/events?limit=100"),api("/api/notifications")])
-   .then(([d,n])=>{const el=$("#ev");if(!el||tab!=="Zdarzenia")return;
-    el.innerHTML="<p>Powiadomienia: "+Object.entries(n.channels||{})
-     .map(([k,v])=>esc(k)+"="+esc(v)).join(", ")+"</p><ul>"+
-     (d.events||[]).map(e=>`<li>${esc(e.t)} [${esc(e.priority)}/${esc(e.kind)}] ${esc(e.msg)}${e.notified?" 📲":""}</li>`).join("")+"</ul>"})
-   .catch(e=>{const el=$("#ev");if(el)el.textContent="Nie udało się pobrać zdarzeń.";
-    showError(e)})}
+ else if(tab=="Zdarzenia"){v.innerHTML=card("Historia zdarzeń",
+   '<button class="btn" id="btn-ev-refresh">Odśwież</button><div id="ev">Ładowanie…</div>');
+  loadEvents()}
+ else if(tab=="Diagnostyka"){v.innerHTML=card("Diagnostyka podzespołów",
+   '<div id="diag-body">Ładowanie…</div>'+
+   '<p class="hint">„brak danych” oznacza brak czujnika/telemetrii — '+
+   'nigdy nie jest pokazywane jako OK.</p>');
+  refreshDiag()}
  else if(tab=="Ustawienia"){let s=CFG.settings||{};v.innerHTML=card("Ustawienia",
   `<label>Nazwa<input id="s_name" value="${esc(s.name||"")}"></label>
-   <label>Kamera 1 URL<input id="s_camera1" value="${esc(s.camera1||"")}"></label>
+   <label>Kamera 1 URL (MJPEG/RTSP-proxy)<input id="s_camera1" value="${esc(s.camera1||"")}"></label>
+   <label>Kamera 1 model<input id="s_camera1_model" value="${esc(s.camera1_model||"")}" placeholder="np. Tapo C530WS"></label>
    <label>Kamera 2 URL<input id="s_camera2" value="${esc(s.camera2||"")}"></label>
+   <label>Kamera 2 model<input id="s_camera2_model" value="${esc(s.camera2_model||"")}"></label>
+   <label>PTZ kamery 1 — typ
+    <select id="s_ptz1_type">
+     ${["","http","onvif"].map(t=>`<option value="${t}"${s.ptz1_type===t?" selected":""}>${t||"brak PTZ"}</option>`).join("")}
+    </select></label>
+   <label>PTZ 1 URL (HTTP: szablon z {action}; ONVIF: endpoint usługi)
+    <input id="s_ptz1_url" value="${esc(s.ptz1_url||"")}" placeholder="http://kamera/ptz?action={action}"></label>
+   <label>PTZ 1 profil ONVIF<input id="s_ptz1_profile" value="${esc(s.ptz1_profile||"")}" placeholder="Profile_1"></label>
+   <label>PTZ kamery 2 — typ
+    <select id="s_ptz2_type">
+     ${["","http","onvif"].map(t=>`<option value="${t}"${s.ptz2_type===t?" selected":""}>${t||"brak PTZ"}</option>`).join("")}
+    </select></label>
+   <label>PTZ 2 URL<input id="s_ptz2_url" value="${esc(s.ptz2_url||"")}"></label>
+   <label>PTZ 2 profil ONVIF<input id="s_ptz2_profile" value="${esc(s.ptz2_profile||"")}"></label>
    <button class="btn" id="btn-save-settings">Zapisz ustawienia</button>
+   <p class="hint">Poświadczenia kamer/PTZ tylko w zmiennych środowiskowych
+   serwera (UGV_PTZ_USER/UGV_PTZ_PASSWORD), nigdy w URL.</p>
    <h4>Token operatora (tryb real / dostęp z LAN)</h4>
    <label>Token<input id="s_token" type="password" autocomplete="off"
     placeholder="${sessionStorage.getItem("ugv_token")?"ustawiony w tej sesji przeglądarki":"brak — wpisz UGV_OPERATOR_TOKEN"}"></label>
@@ -189,22 +445,71 @@ function render(force=false){
    <button class="btn" id="btn-clear-token">Usuń token z sesji</button>
    <p class="hint">Token jest trzymany tylko w sessionStorage tej karty
    i wysyłany nagłówkiem X-UGV-Token; nie jest zapisywany na serwerze.</p>`)}
- bindView();updateDynamic()}
+ bindView();updateDynamic();
+ if(tab==="Pulpit"||tab==="Mapa")refreshMap();
+ if(tab==="Pulpit"||tab==="Kamery"||tab==="Diagnostyka")refreshCams()}
+function ptzHtml(i){
+ const s=CFG.settings||{};
+ if(!s["ptz"+i+"_type"]||!s["ptz"+i+"_url"])
+  return `<p class="hint">PTZ: nieskonfigurowane.</p>`;
+ const st=PTZ["camera"+i];
+ return `<p>PTZ (${esc(s["ptz"+i+"_type"])}): ${st?(st.available?
+   '<span class="ok-t">dostępne</span>':'<span class="err-t">niedostępne</span>'):
+   "sprawdzam…"}</p>
+  <div class="ptz" role="group" aria-label="Sterowanie PTZ kamery ${i}">
+   <span></span><button data-ptz="${i}:up" aria-label="PTZ w górę">▲</button><span></span>
+   <button data-ptz="${i}:left" aria-label="PTZ w lewo">◀</button>
+   <button data-ptz="${i}:stop" aria-label="PTZ stop">■</button>
+   <button data-ptz="${i}:right" aria-label="PTZ w prawo">▶</button>
+   <button data-ptz="${i}:zoom_out" aria-label="PTZ oddal">−</button>
+   <button data-ptz="${i}:down" aria-label="PTZ w dół">▼</button>
+   <button data-ptz="${i}:zoom_in" aria-label="PTZ przybliż">+</button>
+  </div><button class="btn" data-ptz="${i}:home">PTZ: pozycja domowa</button>`}
+async function loadEvents(){
+ try{const[d,n]=await Promise.all([api("/api/events?limit=100"),
+   api("/api/notifications")]);
+  const el=$("#ev");if(!el||tab!=="Zdarzenia")return;
+  el.innerHTML="<p>Powiadomienia: "+Object.entries(n.channels||{})
+   .map(([k,v])=>esc(k)+"="+esc(v)).join(", ")+"</p><ul>"+
+   (d.events||[]).map(e=>{const p=e.payload||{};
+    return `<li>${esc(e.t)} [${esc(PRIO_PL[e.priority]||e.priority)}] `+
+    `<b>${esc(e.label_pl||e.kind)}</b> ${esc(e.msg)}`+
+    (p.confidence!=null?` · pewność ${Math.round(p.confidence*100)}%`:"")+
+    ` · ${esc(alertLocation(p))}`+
+    (e.acked?" · potwierdzone":e.muted_until&&e.muted_until*1000>Date.now()
+      ?" · wyciszone":"")+(e.notified?" 📲":"")+"</li>"}).join("")+"</ul>"}
+ catch(e){const el=$("#ev");if(el)el.textContent="Nie udało się pobrać zdarzeń.";
+  showError(e)}}
 function drawMap(){const cv=$("#map");if(!cv)return;const c=cv.getContext("2d");
  const W=cv.width,H=cv.height,wps=(ST.mission||{}).waypoints||[];
- const px=ST.x??0,py=ST.y??0;
- const pts=[[0,0],[px,py],...wps.map(w=>[w[0],w[1]])];
- let minX=Math.min(...pts.map(p=>p[0]))-2,maxX=Math.max(...pts.map(p=>p[0]))+2;
- let minY=Math.min(...pts.map(p=>p[1]))-2,maxY=Math.max(...pts.map(p=>p[1]))+2;
+ const px=ST.x??0,py=ST.y??0,g=MAP&&MAP.map;
+ const traj=(MAP&&MAP.trajectory)||ST.trajectory||[];
+ const pts=[[0,0],[px,py],...wps.map(w=>[w[0],w[1]]),...traj];
+ if(g){pts.push([g.origin[0],g.origin[1]],
+  [g.origin[0]+g.width*g.resolution,g.origin[1]+g.height*g.resolution])}
+ let minX=Math.min(...pts.map(p=>p[0]))-1,maxX=Math.max(...pts.map(p=>p[0]))+1;
+ let minY=Math.min(...pts.map(p=>p[1]))-1,maxY=Math.max(...pts.map(p=>p[1]))+1;
  const S=Math.min((W-40)/Math.max(4,maxX-minX),(H-40)/Math.max(4,maxY-minY));
  const X=x=>20+(x-minX)*S,Y=y=>H-20-(y-minY)*S;
- c.strokeStyle="#22303d";c.fillStyle="#5b6b7a";c.font="11px system-ui";
+ const dark=document.documentElement.dataset.theme==="dark";
+ c.clearRect(0,0,W,H);
+ if(g){ // warstwa occupancy: zajęte / nieznane / wolne
+  for(let r=0;r<g.height;r++)for(let col=0;col<g.width;col++){
+   const val=g.data[r*g.width+col];
+   if(val===0)continue;
+   c.fillStyle=val<0?(dark?"#2a3542":"#c8d4e0"):(dark?"#8a4b3a":"#a33b2a");
+   const wx=g.origin[0]+col*g.resolution,wy=g.origin[1]+r*g.resolution;
+   c.fillRect(X(wx),Y(wy+g.resolution),
+    Math.max(1,g.resolution*S),Math.max(1,g.resolution*S))}}
+ c.strokeStyle=dark?"#33404d":"#9db2c6";c.fillStyle=dark?"#9fb0c0":"#33475c";
+ c.font="11px system-ui";
  for(let gx=Math.ceil(minX/2)*2;gx<=maxX;gx+=2){c.beginPath();c.moveTo(X(gx),0);
   c.lineTo(X(gx),H);c.stroke();c.fillText(gx+"m",X(gx)+2,H-4)}
  for(let gy=Math.ceil(minY/2)*2;gy<=maxY;gy+=2){c.beginPath();c.moveTo(0,Y(gy));
   c.lineTo(W,Y(gy));c.stroke();c.fillText(gy+"m",2,Y(gy)-2)}
- c.strokeStyle="#33404d";c.beginPath();c.moveTo(X(0),0);c.lineTo(X(0),H);
- c.moveTo(0,Y(0));c.lineTo(W,Y(0));c.stroke();
+ if(traj.length>1){c.strokeStyle="#2ecc71";c.lineWidth=2;c.beginPath();
+  traj.forEach((p,i)=>i?c.lineTo(X(p[0]),Y(p[1])):c.moveTo(X(p[0]),Y(p[1])));
+  c.stroke();c.lineWidth=1}
  if(wps.length){c.strokeStyle="#f39c12";c.beginPath();
   wps.forEach((w,i)=>i?c.lineTo(X(w[0]),Y(w[1])):c.moveTo(X(w[0]),Y(w[1])));c.stroke();
   c.fillStyle="#f39c12";wps.forEach((w,i)=>{c.beginPath();
@@ -212,7 +517,7 @@ function drawMap(){const cv=$("#map");if(!cv)return;const c=cv.getContext("2d");
  c.save();c.translate(X(px),Y(py));c.rotate(-(ST.yaw||0));
  c.fillStyle="#2f81f7";c.beginPath();c.moveTo(16,0);c.lineTo(-11,-9);
  c.lineTo(-11,9);c.closePath();c.fill();c.restore();
- c.fillStyle="#e6edf3";c.fillText(`(${px}, ${py})`,X(px)+12,Y(py)-10)}
+ c.fillStyle=dark?"#e6edf3":"#10161d";c.fillText(`(${px}, ${py})`,X(px)+12,Y(py)-10)}
 function parseWaypoints(text){const out=[];
  text.split(/\r?\n/).forEach((line,i)=>{const s=line.trim();if(!s)return;
   const parts=s.split(/[,\s]+/).filter(Boolean).map(Number);
@@ -257,18 +562,22 @@ async function delSched(i){const candidate=(CFG.schedules||[]).filter((_,j)=>j!=
   CFG.schedules=r.schedules;showMsg("Harmonogram usunięty.","ok");render(true)}
  catch(e){showError(e,"Harmonogram NIE usunięty: ")}}
 async function saveSettings(){
- try{const r=await api("/api/settings","POST",
-   {name:$("#s_name").value,camera1:$("#s_camera1").value,
-    camera2:$("#s_camera2").value});
+ const val=id=>$(id)?$(id).value:"";
+ try{const r=await api("/api/settings","POST",{
+   name:val("#s_name"),camera1:val("#s_camera1"),camera2:val("#s_camera2"),
+   camera1_model:val("#s_camera1_model"),camera2_model:val("#s_camera2_model"),
+   ptz1_type:val("#s_ptz1_type"),ptz1_url:val("#s_ptz1_url"),
+   ptz1_profile:val("#s_ptz1_profile"),ptz2_type:val("#s_ptz2_type"),
+   ptz2_url:val("#s_ptz2_url"),ptz2_profile:val("#s_ptz2_profile")});
   CFG.settings=r.settings;$("#name").textContent=r.settings.name||"UGV";
-  showMsg("Ustawienia zapisane.","ok")}
+  showMsg("Ustawienia zapisane.","ok");refreshCams()}
  catch(e){showError(e,"Ustawienia NIE zapisane: ")}}
 async function saveToken(){const t=$("#s_token").value.trim();
  if(t)sessionStorage.setItem("ugv_token",t);else sessionStorage.removeItem("ugv_token");
  $("#s_token").value="";
  try{CFG=await api("/api/config");$("#name").textContent=CFG.settings?.name||"UGV";
   showMsg(t?"Token przyjęty — połączono z panelem.":"Token usunięty z sesji.","ok");
-  render(true);refresh()}
+  render(true);refresh();refreshAlerts()}
  catch(e){showError(e,"Token odrzucony / brak połączenia: ")}}
 function bindView(){
  document.querySelectorAll("[data-t]").forEach(b=>{
@@ -281,7 +590,13 @@ function bindView(){
   b.onclick=()=>missionAction(b.dataset.mission));
  document.querySelectorAll("[data-del-sched]").forEach(b=>
   b.onclick=()=>delSched(Number(b.dataset.delSched)));
+ document.querySelectorAll("[data-ptz]").forEach(b=>
+  b.onclick=async()=>{const[cam,action]=b.dataset.ptz.split(":");
+   try{await api("/api/ptz","POST",{camera:Number(cam),action});
+    showMsg(`PTZ kamery ${cam}: ${action} wykonane.`,"ok")}
+   catch(e){showError(e,"PTZ NIE wykonane: ")}});
  const on=(id,fn)=>{const el=$(id);if(el)el.onclick=fn};
+ on("#btn-ev-refresh",loadEvents);
  on("#btn-reset-stop",async()=>{
   try{await api("/api/stop/reset","POST",{});
    showMsg("Zatrzask STOP zresetowany.","ok")}
@@ -303,8 +618,14 @@ $("#stop").onclick=async()=>{deadman.stop(false);
    "na potwierdzenie /ugv/status.","warn")}
  catch(e){showError(e,"⛔ STOP NIE potwierdzony przez serwer: ")}
  refresh()};
+queueWrite(queueRead());
 (async()=>{try{CFG=await api("/api/config");
   $("#name").textContent=CFG.settings?.name||"UGV"}
  catch(e){showError(e,"Konfiguracja niedostępna (token w Ustawieniach?): ")}
- refresh();setInterval(refresh,1000)})();
+ refresh();refreshAlerts();refreshMap();refreshCams();flushQueue();
+ setInterval(refresh,1000);
+ setInterval(refreshAlerts,2000);
+ setInterval(()=>{if(tab==="Pulpit"||tab==="Mapa")refreshMap()},5000);
+ setInterval(()=>{if(tab==="Diagnostyka")refreshDiag();
+  if(tab==="Pulpit"||tab==="Kamery")refreshCams()},15000)})();
 </script></body></html>

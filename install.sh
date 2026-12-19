@@ -1,33 +1,74 @@
 #!/usr/bin/env bash
-# Instalator UGV (M6). Domyślnie tryb demo — bez sprzętu, od razu.
-# Użycie: ./install.sh [--demo|--ros2] [--systemd]
+# Instalator UGV — instalacja użytkownika oddzielona od testów deweloperskich.
+#   ./install.sh [--demo|--ros2]        instalacja/sprawdzenie podstawowe (bez testów)
+#   ./install.sh --check                jawny tryb sprawdzenia użytkownika
+#   ./install.sh --dev-tests            testy deweloperskie (osobno, opcjonalnie)
+#   ./install.sh --backup DIR           kopia konfiguracji i danych panelu
+#   ./install.sh --rollback DIR         przywrócenie kopii
+#   ./install.sh --systemd              instalacja usług (sudo, jawnie)
+#   ./install.sh --version
 set -euo pipefail
 cd "$(dirname "$0")"
-MODE=demo; SYSTEMD=0
+MODE=demo; ACTION=install; ARG=""
 for a in "$@"; do case "$a" in
-  --demo) MODE=demo;; --ros2) MODE=ros2;; --systemd) SYSTEMD=1;;
-  *) echo "Nieznana opcja: $a"; exit 2;; esac; done
-command -v python3 >/dev/null || { echo "Brak python3"; exit 1; }
-mkdir -p config operator
-[ -f config/ugv.yaml ] || { echo "Brak config/ugv.yaml — pobierz kompletne repo"; exit 1; }
-# Konfiguracja jest faktycznie wczytywana (jedno źródło prawdy):
-python3 -c "import sys; sys.path.insert(0,'config'); import ugv_config as c; cfg=c.load(); print('Konfiguracja:', c.get(cfg,'vehicle.name'), 'port panelu', c.get(cfg,'operator.port'))"
-echo "== Testy hosta =="
-for t in tests/test_*.py; do echo "-- $t"; python3 "$t"; done
-if command -v g++ >/dev/null; then
-  g++ -std=c++17 tests/test_control_logic.cpp -o /tmp/ugv_tcl && /tmp/ugv_tcl
-fi
-if [ "$MODE" = ros2 ]; then
-  command -v colcon >/dev/null || { echo "Brak colcon/ROS 2 — patrz ros2_ws/INSTALACJA_SBC.md"; exit 1; }
-  (cd ros2_ws && colcon build --symlink-install)
-  echo "ROS 2 zbudowane. Start: source ros2_ws/install/setup.bash && ros2 launch ugv_bringup ugv.launch.py"
-fi
-if [ "$SYSTEMD" = 1 ]; then
-  echo "Instalacja systemd/udev wymaga sudo — wykonaj świadomie:"
-  echo "  sudo cp ros2_ws/src/ugv_bringup/systemd/ugv.service /etc/systemd/system/"
-  echo "  sudo cp ros2_ws/src/ugv_bringup/systemd/99-ugv-esp32.rules /etc/udev/rules.d/"
-  echo "  sudo systemctl daemon-reload && sudo udevadm control --reload"
-fi
-echo "== Gotowe ($MODE) =="
-echo "Panel operatora (demo): python3 operator/server.py  ->  http://localhost:8080"
-echo "UWAGA: pakiet przed testami fizycznymi — to nie jest zgoda na jazdę."
+  --demo) MODE=demo;; --ros2) MODE=ros2;;
+  --check) ACTION=check;; --dev-tests) ACTION=dev-tests;;
+  --systemd) ACTION=systemd;; --version) ACTION=version;;
+  --backup) ACTION=backup;; --rollback) ACTION=rollback;;
+  -*) echo "Nieznana opcja: $a" >&2; exit 2;;
+  *) ARG="$a";; esac; done
+[ "$ACTION" = version ] && { echo "UGV $(cat VERSION 2>/dev/null || echo dev)"; exit 0; }
+command -v python3 >/dev/null || { echo "BŁĄD: brak python3 — zainstaluj Python 3.10+." >&2; exit 1; }
+# Miejsce na dysku: jasny komunikat zamiast cichej awarii
+FREE_KB=$(df -Pk . | awk 'NR==2{print $4}')
+if [ "${FREE_KB:-0}" -lt 102400 ]; then
+  echo "BŁĄD: mało miejsca na dysku ($((FREE_KB/1024)) MB wolne, potrzeba min. 100 MB). Zwolnij miejsce i spróbuj ponownie." >&2; exit 1; fi
+[ -f config/ugv.yaml ] || { echo "BŁĄD: brak config/ugv.yaml — pobierz kompletne repozytorium." >&2; exit 1; }
+python3 - << 'PY'
+import sys; sys.path.insert(0,'config')
+import ugv_config as c
+cfg=c.load(); errs=c.validate(cfg)
+if errs:
+    print("BŁĄD konfiguracji config/ugv.yaml:"); [print(" -",e) for e in errs]; sys.exit(1)
+print("Konfiguracja OK:", c.get(cfg,'vehicle.name'), "port panelu", c.get(cfg,'operator.port'))
+PY
+case "$ACTION" in
+  check)
+    echo "Sprawdzenie użytkownika: python3 OK, konfiguracja OK, miejsce na dysku OK."
+    echo "Start panelu demo: python3 operator/server.py -> http://localhost:8080"
+    echo "To sprawdzenie nie uruchamia testów deweloperskich ani sprzętu.";;
+  dev-tests)
+    echo "== Testy deweloperskie (nie wymagane do obsługi) =="
+    for t in tests/test_*.py; do case "$t" in *browser*) echo "-- $t (przeglądarkowy, pomijam bez Playwright)"; continue;; esac
+      echo "-- $t"; python3 "$t"; done
+    if command -v g++ >/dev/null; then g++ -std=c++17 tests/test_control_logic.cpp -o /tmp/ugv_tcl && /tmp/ugv_tcl; fi;;
+  backup)
+    [ -n "$ARG" ] || { echo "Podaj katalog kopii: --backup DIR" >&2; exit 2; }
+    mkdir -p "$ARG"; cp config/ugv.yaml "$ARG/" 2>/dev/null || true
+    cp operator/operator_data.json "$ARG/" 2>/dev/null || true
+    cp operator/events.db "$ARG/" 2>/dev/null || true
+    echo "$(cat VERSION)" > "$ARG/VERSION"; echo "Kopia zapisana w $ARG";;
+  rollback)
+    [ -n "$ARG" ] && [ -d "$ARG" ] || { echo "Podaj istniejący katalog kopii: --rollback DIR" >&2; exit 2; }
+    cp "$ARG/ugv.yaml" config/ 2>/dev/null || true
+    cp "$ARG/operator_data.json" operator/ 2>/dev/null || true
+    cp "$ARG/events.db" operator/ 2>/dev/null || true
+    echo "Przywrócono kopię z $ARG. Panel startuje z zatrzaskiem STOP — ruch wymaga jawnego resetu i RC.";;
+  systemd)
+    echo "Instalacja usług systemd/udev (wymaga sudo, wykonujesz świadomie):"
+    sudo cp ros2_ws/src/ugv_bringup/systemd/ugv.service /etc/systemd/system/
+    sudo cp ros2_ws/src/ugv_bringup/systemd/99-ugv-esp32.rules /etc/udev/rules.d/
+    sudo systemctl daemon-reload && sudo udevadm control --reload
+    echo "Włącz autostart: sudo systemctl enable --now ugv.service"
+    echo "Restart usługi nie powoduje ruchu: panel/most startują z zatrzaskiem STOP.";;
+  install)
+    if [ "$MODE" = ros2 ]; then
+      command -v colcon >/dev/null || { echo "BŁĄD: brak colcon/ROS 2 — patrz ros2_ws/INSTALACJA_SBC.md (ROS2 runtime NIEWYKONANO w środowisku deweloperskim)." >&2; exit 1; }
+      (cd ros2_ws && colcon build --symlink-install)
+      echo "Start: source ros2_ws/install/setup.bash && ros2 launch ugv_bringup ugv.launch.py"
+    fi
+    echo "== Gotowe ($MODE), wersja $(cat VERSION) =="
+    echo "Panel demo: python3 operator/server.py -> http://localhost:8080"
+    echo "Dostęp poza localhost tylko LAN/VPN z UGV_OPERATOR_TOKEN (sterowanie) / UGV_VIEWER_TOKEN (podgląd). Bez publicznych portów."
+    echo "UWAGA: pakiet przed testami fizycznymi — to nie jest zgoda na jazdę.";;
+esac

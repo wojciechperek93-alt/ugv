@@ -1,17 +1,18 @@
-"""Adapter zdarzeń ROS /ugv/events -> Monitor (M5).
+"""Adapter zdarzeń ROS /ugv/events -> Monitor (M5 + Q1 pełny payload).
 
-Czyste mapowanie map_ros_event() jest testowane na hoście bez ROS.
-RosEventAdapter subskrybuje /ugv/events (std_msgs/String, JSON):
-- z istniejącym węzłem panelu: RosEventAdapter(monitor, node=adapter.node)
-  (zalecane w trybie real — jeden proces rclpy, jeden spin);
-- samodzielnie: RosEventAdapter(monitor) tworzy własny węzeł i wątek
-  spin; bez rclpy/ROS raportuje available=False i nic nie udaje.
-Nieznane/malformed zdarzenia są ignorowane (liczone w statusie),
-nie zamieniane w fałszywe alarmy.
+map_ros_event() zachowuje kontrakt (kind, msg). normalize_ros_event()
+zwraca pełny, oczyszczony payload do zapisu i banera alertów: klasa PL
+(„Wykryto osobę", nigdy „intruz"), confidence + niepewność, lokalizacja
+(x/y/frame_id albo lat/lon), dowód (URL klatki/zdjęcia, tylko http(s)
+lub ścieżka względna panelu), źródło i czas. Sekrety i nadmiarowe pola
+są odrzucane; brak lokalizacji/dowodu = None („niedostępne" w UI),
+nigdy wymyślane.
+RosEventAdapter subskrybuje /ugv/events (std_msgs/String, JSON);
+bez rclpy/ROS raportuje available=False. Malformed = ignorowane.
 """
-import json, threading, time
+import json, math, threading, time
+from urllib.parse import urlparse
 
-# type z /ugv/events (percepcja PL + misja EN) -> kind Monitora
 EVENT_KINDS = {
     "osoba": "person_detected", "person": "person_detected",
     "person_detected": "person_detected",
@@ -32,18 +33,65 @@ _LABELS = {
     "person_detected": "Wykryto osobę",
     "vehicle_detected": "Wykryto pojazd",
     "animal_detected": "Wykryto zwierzę",
-    "obstacle": "Przeszkoda",
+    "obstacle": "Wykryto przeszkodę",
     "link_lost": "Utrata łączności",
-    "fault": "FAULT",
+    "fault": "Awaria (FAULT)",
     "estop": "E-stop",
     "mission_done": "Patrol zakończony",
     "mission_started": "Patrol rozpoczęty",
     "mission_stop": "STOP misji",
+    "low_battery": "Niska bateria",
+    "critical_battery": "Krytyczny poziom baterii",
+    "system": "Zdarzenie systemowe",
 }
+_SECRET_KEYS = ("token", "password", "secret", "credential", "auth")
 
 
-def map_ros_event(payload):
-    """Payload /ugv/events (dict albo JSON str) -> (kind, msg) albo None."""
+def _num(v):
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _safe_url(v):
+    if not isinstance(v, str) or len(v) > 1000:
+        return None
+    v = v.strip()
+    if v.startswith("/") and not v.startswith("//"):
+        return v
+    u = urlparse(v)
+    if u.scheme in ("http", "https") and u.netloc and not u.username:
+        return v
+    return None
+
+
+def _location(p):
+    loc = p.get("location") or p.get("position") or p.get("pose") or {}
+    if not isinstance(loc, dict):
+        loc = {}
+    out = {}
+    for src, dst in (("x", "x"), ("y", "y"), ("z", "z"),
+                     ("lat", "lat"), ("latitude", "lat"),
+                     ("lon", "lon"), ("lng", "lon"), ("longitude", "lon")):
+        v = _num(loc.get(src, p.get(src)))
+        if v is not None and dst not in out:
+            out[dst] = round(v, 6)
+    frame = loc.get("frame_id") or p.get("frame_id") or p.get("frame")
+    if frame:
+        out["frame_id"] = str(frame)[:64]
+    zone = loc.get("zone") or p.get("zone") or p.get("area")
+    if zone:
+        out["zone"] = str(zone)[:128]
+    return out or None
+
+
+def normalize_ros_event(payload):
+    """Payload /ugv/events -> dict(kind,msg,label_pl,confidence,
+    uncertainty,location,evidence,source,ts,client_id) albo None."""
     if isinstance(payload, (str, bytes)):
         try:
             payload = json.loads(payload)
@@ -55,23 +103,73 @@ def map_ros_event(payload):
     kind = EVENT_KINDS.get(str(raw_type or "").strip().lower())
     if kind is None:
         return None
+    label_pl = _LABELS.get(kind, kind)
+    conf = _num(payload.get("confidence", payload.get("score")))
+    if conf is not None:
+        conf = conf / 100.0 if conf > 1.0 else conf
+        conf = max(0.0, min(1.0, conf))
+    unc = _num(payload.get("uncertainty"))
+    if unc is not None:
+        unc = unc / 100.0 if unc > 1.0 else unc
+        unc = max(0.0, min(1.0, unc))
+    elif conf is not None:
+        unc = round(1.0 - conf, 4)
+    ev = payload.get("evidence") if isinstance(
+        payload.get("evidence"), dict) else {}
+    evidence_url = _safe_url(
+        ev.get("image_url") or ev.get("frame_url") or ev.get("url")
+        or payload.get("image_url") or payload.get("frame_url")
+        or payload.get("snapshot_url") or payload.get("evidence_url"))
+    evidence = None
+    if evidence_url or ev.get("topic") or payload.get("image_topic"):
+        evidence = {"image_url": evidence_url,
+                    "topic": str(ev.get("topic")
+                                 or payload.get("image_topic"))[:128]
+                    if (ev.get("topic") or payload.get("image_topic"))
+                    else None}
     msg = str(payload.get("msg") or payload.get("message") or "").strip()
     if not msg:
-        msg = _LABELS.get(kind, kind)
+        msg = label_pl
         label = payload.get("label")
-        if label:
-            msg += f" ({label}"
-            conf = payload.get("confidence")
-            if isinstance(conf, (int, float)):
+        if label and str(label).lower() not in ("person", "osoba"):
+            msg += f" ({str(label)[:64]}"
+            if conf is not None:
                 msg += f", {conf:.0%}"
             msg += ")"
+        elif conf is not None:
+            msg += f" ({conf:.0%})"
         if payload.get("source") == "mock":
             msg += " [mock]"
-    return kind, msg
+    ts = _num(payload.get("ts", payload.get("timestamp")))
+    clean = {k: v for k, v in payload.items()
+             if not any(s in str(k).lower() for s in _SECRET_KEYS)
+             and isinstance(v, (str, int, float, bool, type(None)))}
+    return {
+        "kind": kind, "msg": msg[:500], "label_pl": label_pl,
+        "confidence": round(conf, 4) if conf is not None else None,
+        "uncertainty": unc,
+        "location": _location(payload),
+        "evidence": evidence,
+        "source": str(payload.get("source") or "")[:64] or None,
+        "camera": str(payload.get("camera") or "")[:64] or None,
+        "ts": ts,
+        "client_id": (str(payload.get("event_id")
+                          or payload.get("client_id"))[:128]
+                      if (payload.get("event_id")
+                          or payload.get("client_id")) else None),
+        "raw": {k: (str(v)[:256] if isinstance(v, str) else v)
+                for k, v in list(clean.items())[:32]},
+    }
+
+
+def map_ros_event(payload):
+    """Payload /ugv/events (dict albo JSON str) -> (kind, msg) albo None."""
+    n = normalize_ros_event(payload)
+    return (n["kind"], n["msg"]) if n else None
 
 
 class RosEventAdapter:
-    """Subskrypcja /ugv/events -> monitor.emit(kind, msg)."""
+    """Subskrypcja /ugv/events -> monitor.emit(kind, msg, payload=...)."""
 
     def __init__(self, monitor, topic="/ugv/events", node=None,
                  msg_type=None):
@@ -88,7 +186,7 @@ class RosEventAdapter:
         if String is None:
             try:
                 from std_msgs.msg import String
-            except Exception as exc:  # brak ROS 2 na tym komputerze
+            except Exception as exc:
                 self.last_error = f"ROS 2 niedostępne: {exc}"
                 return
         try:
@@ -110,17 +208,21 @@ class RosEventAdapter:
         self.handle_payload(getattr(msg, "data", ""))
 
     def handle_payload(self, payload, ts=None):
-        """Czysta ścieżka zdarzenia (testowalna bez ROS).
-        Zwraca wynik monitor.emit albo None dla ignorowanych."""
+        """Czysta ścieżka zdarzenia (testowalna bez ROS); pełny payload
+        trafia do magazynu, dedup po event_id/client_id z payloadu."""
         self.received += 1
-        mapped = map_ros_event(payload)
-        if mapped is None:
+        n = normalize_ros_event(payload)
+        if n is None:
             self.ignored += 1
             return None
-        kind, msg = mapped
+        when = ts if ts is not None else (n["ts"] or time.time())
         try:
-            result = self.monitor.emit(
-                kind, msg, ts=time.time() if ts is None else ts)
+            try:
+                result = self.monitor.emit(
+                    n["kind"], n["msg"], ts=when, payload=n,
+                    client_id=n["client_id"])
+            except TypeError:  # monitor o starym interfejsie
+                result = self.monitor.emit(n["kind"], n["msg"], ts=when)
         except Exception as exc:
             self.last_error = str(exc)
             return None
