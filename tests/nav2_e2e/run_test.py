@@ -2,7 +2,8 @@
 """Klient końcowego testu Nav2 NavigateToPose (dane syntetyczne).
 
 Kryteria PASS (wszystkie):
- 1. lifecycle bt_navigator i controller_server w stanie active,
+ 1. lifecycle bt_navigator, controller_server i planner_server
+    w stanie active (komplet 3 stanow, brak = niegotowe),
  2. akcja navigate_to_pose dostępna, cel (3,0) przyjęty,
  3. /cmd_vel niezerowe z dodatnią składową w stronę celu,
  4. akcja SUCCEEDED w limicie czasu i pozycja końcowa <=0.5 m od celu.
@@ -15,6 +16,19 @@ import time
 
 GOAL = (3.0, 0.0)
 TIMEOUT_S = 120.0
+REQUIRED_LIFECYCLE = ("bt_navigator", "controller_server",
+                      "planner_server")
+
+
+def lifecycle_ready(states):
+    """Gotowosc tylko przy komplecie wymaganych stanow active.
+
+    Czesciowy slownik (np. brak bt_navigator przy aktywnych
+    pozostalych) NIE jest gotowoscia: cel wyslany wtedy zostaje
+    odrzucony. Brak stanu = czekaj dalej / timeout FAIL.
+    """
+    return all(states.get(name) == "active"
+               for name in REQUIRED_LIFECYCLE)
 
 
 def evaluate(facts):
@@ -71,8 +85,7 @@ def main():
     states = {}
     while time.monotonic() < deadline:
         states = {}
-        for name in ("bt_navigator", "controller_server",
-                     "planner_server"):
+        for name in REQUIRED_LIFECYCLE:
             client = node.create_client(GetState, f"/{name}/get_state")
             if client.wait_for_service(timeout_sec=2.0):
                 future = client.call_async(GetState.Request())
@@ -81,17 +94,18 @@ def main():
                 if future.result() is not None:
                     states[name] = future.result().current_state.label
             node.destroy_client(client)
-        if states and all(s == "active" for s in states.values()):
+        if lifecycle_ready(states):
             break
         rclpy.spin_once(node, timeout_sec=1.0)
     facts["lifecycle_detail"] = str(states)
-    facts["lifecycle_active"] = bool(states) and all(
-        s == "active" for s in states.values())
+    facts["lifecycle_active"] = lifecycle_ready(states)
     print(f"[E2E] lifecycle: {states}", flush=True)
 
     # 2-4. Akcja NavigateToPose do celu wewnątrz geofence.
     action = ActionClient(node, NavigateToPose, "navigate_to_pose")
-    facts["action_available"] = action.wait_for_server(timeout_sec=30.0)
+    facts["action_available"] = (
+        facts["lifecycle_active"]
+        and action.wait_for_server(timeout_sec=30.0))
     print(f"[E2E] akcja dostępna: {facts['action_available']}",
           flush=True)
     if facts["action_available"]:

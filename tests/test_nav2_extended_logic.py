@@ -13,6 +13,7 @@ ROOT = pathlib.Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "tests" / "nav2_e2e"))
 sys.path.insert(0, str(ROOT / "tests" / "nav2_e2e" / "testdeps"))
 
+from run_test import lifecycle_ready  # noqa: E402
 from scenarios import (SCENARIOS, circle_rect_clearance,  # noqa: E402
                        evaluate_scenario, geofence_clearance, make_svg,
                        raycast_ranges)
@@ -50,6 +51,22 @@ def base_facts(**overrides):
     }
     facts.update(overrides)
     return facts
+
+
+def test_lifecycle_ready_requires_complete_set():
+    # Regresja P1: czesciowy slownik (brak bt_navigator) przeszedl
+    # jako gotowosc i cel zostal odrzucony.
+    assert not lifecycle_ready({})
+    assert not lifecycle_ready({"controller_server": "active",
+                                "planner_server": "active"})
+    assert not lifecycle_ready({"bt_navigator": "active",
+                                "controller_server": "active"})
+    assert not lifecycle_ready({"bt_navigator": "inactive",
+                                "controller_server": "active",
+                                "planner_server": "active"})
+    assert lifecycle_ready({"bt_navigator": "active",
+                            "controller_server": "active",
+                            "planner_server": "active"})
 
 
 def test_raycast_matches_static_geometry():
@@ -134,6 +151,7 @@ def test_serial_pty_roundtrip():
 
 
 if __name__ == "__main__":
+    test_lifecycle_ready_requires_complete_set()
     test_raycast_matches_static_geometry()
     test_clearances()
     test_evaluate_all_scenarios()
