@@ -136,8 +136,20 @@ def main():
         assert scan_secrets.scan(d), "atrapa sekretu wykryta"
         p.write_text("token = os.environ.get('X')\n")
         assert not scan_secrets.scan(d)
-        p.write_text("token = 'test-fixture-placeholder'\n")
+        # fixture jawny tylko w tests/ nie jest flagowany
+        tdir=pathlib.Path(d)/"tests"; tdir.mkdir()
+        (tdir/"fixture.py").write_text("token = 'test-fixture-placeholder'\n")
+        p.unlink()
         assert not scan_secrets.scan(d), "fixture testowy nie moze byc flagowany"
+        # regresja PR #11: syntetyczny token z 'test' w srodku w pliku
+        # produkcyjnym MUSI byc wykryty (wyjatek fixture tylko dla tests/)
+        conf=pathlib.Path(d)/"app.conf"
+        conf.write_text("token = '"+("Ab3testEf6h"*3)+"'\n")
+        assert scan_secrets.scan(d), "token z 'test' w produkcji wykryty"
+        # wzorzec dostawcy wykrywany takze w tests/ (bez wyjatkow)
+        conf.unlink()
+        (tdir/"fixture.py").write_text("k = 'ghp_"+("A"*36)+"'\n")
+        assert scan_secrets.scan(d), "wzorzec dostawcy wykryty"
     # manifest repo: niepusty; pełna weryfikacja na temp korzeniu powyżej
     # (repo może być równolegle edytowane przez inne części poprawek)
     assert verify_release.manifest(key=KEY)["files"]
