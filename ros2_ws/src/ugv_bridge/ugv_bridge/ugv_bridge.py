@@ -401,7 +401,14 @@ def gated_arbitrate(now, teleop, teleop_t, nav, nav_t,
     cmd, stop, source = arbitrate(now, teleop, teleop_t, nav, nav_t,
                                   teleop_timeout, cmd_timeout,
                                   teleop_stop=teleop_stop)
-    if auto_gate_ok is True or source not in ("teleop", "nav"):
+    if auto_gate_ok is True:
+        return cmd, stop, source
+    if source == "stop":
+        # Luka komend przy zamkniętej bramce: przyczyną STOP jest
+        # utrata zezwolenia, nie zwykła luka w ważnej misji. Bez tego
+        # ZeroAfterStopGate nie obserwował utraty bramki w postoju.
+        return (0.0, 0.0), 1, "stop_auto_gate"
+    if source not in ("teleop", "nav"):
         return cmd, stop, source
     if _is_zero_cmd(cmd):
         return (0.0, 0.0), 0, source
@@ -437,17 +444,49 @@ class ZeroAfterStopGate:
     zatrzask teleopa). Po resecie nadal obowiązuje zerowa ramka
     przed pierwszą niezerową komendą. To realizacja kontraktu
     gotowości AUTO, nie obejście STOP ani auto-resume po alarmie.
+
+    Kontrakt przejść (E2E #11, odbiór częściowy bc8df33): stan
+    bramki jest obserwowany w KAŻDYM cyklu (apply(auto_gate_ok=...)),
+    niezależnie od komendy — utrata zezwolenia po jego uzyskaniu
+    zatrzaskuje także podczas postoju (komenda zerowa) i luki
+    /cmd_vel, nie tylko podczas ruchu. Przed pierwszym uzyskaniem
+    zezwolenia (start systemu) zamknięta bramka nie zatrzaskuje:
+    pierwsze otwarcie bramki nie wymaga resetu. Nakładające się
+    przyczyny STOP zachowują silniejszy zatrzask: zatrzask teleopa
+    (zwalniany świeżym teleopem) nigdy nie nadpisuje utraty bramki
+    ani jawnego STOP. Reset operatora przy nadal zamkniętej bramce
+    nie wystarcza — kolejny cykl utraty zatrzaskuje ponownie, więc
+    skuteczny reset następuje po powrocie bramki. Zwykła luka przy
+    nieprzerwanie ważnej bramce nadal umożliwia recovery/cofanie
+    samą zerową ramką.
     """
 
     # Jedyne źródło STOP, po którym wolno wznowić ruch samą zerową
     # ramką: zwykła luka komend przy zachowanym zezwoleniu.
     GAP_SOURCE = "stop"
+    # Siła zatrzasku: teleop zwalnia świeże polecenie operatora,
+    # pozostałe przyczyny wyłącznie jawny reset /ugv/stop_cmd.
+    _LATCH_RANK = {"stop_teleop_latch": 1}
 
     def __init__(self):
         # Start mostu: gotowość AUTO też wymaga zerowej ramki.
         self.need_zero = True
         self.permission_latch = False
         self.latch_source = None
+        # Czy zezwolenie bramki AUTO kiedykolwiek obowiązywało.
+        # Utrata przed pierwszym uzyskaniem (start) nie zatrzaskuje.
+        self.permission_granted = False
+
+    def _latch(self, source):
+        """Zatrzasknij zezwolenie; słabsza przyczyna nie nadpisuje
+        silniejszej (np. teleop po utracie bramki AUTO)."""
+        rank = self._LATCH_RANK.get(source, 2)
+        current = self._LATCH_RANK.get(self.latch_source, 2) \
+            if self.permission_latch else 0
+        if rank > current:
+            self.latch_source = source
+        self.permission_latch = True
+        self.need_zero = True
 
     def operator_reset(self, source=None):
         """Jawna decyzja operatora zwalnia zatrzask zezwolenia.
@@ -456,7 +495,9 @@ class ZeroAfterStopGate:
         reset panelu) zwalnia każdy zatrzask; source="stop_teleop_latch"
         (świeże polecenie teleopa) zwalnia wyłącznie zatrzask teleopa,
         nigdy utraty bramki AUTO ani jawnego STOP. Po resecie pierwsza
-        niezerowa komenda nadal wymaga zerowej ramki."""
+        niezerowa komenda nadal wymaga zerowej ramki. Reset nie kasuje
+        historii zezwolenia: przy nadal zamkniętej bramce następny
+        cykl zatrzaskuje ponownie."""
         if source is not None and self.latch_source != source:
             return False
         self.permission_latch = False
@@ -464,12 +505,39 @@ class ZeroAfterStopGate:
         self.need_zero = True
         return True
 
-    def apply(self, cmd, stop, source):
+    def apply(self, cmd, stop, source, auto_gate_ok=None):
+        """Jeden cykl mostu. auto_gate_ok: bieżący stan bramki AUTO
+        (True/False) obserwowany niezależnie od komendy; None tylko
+        dla wywołań bez informacji o bramce — wtedy źródło
+        "stop_auto_gate" samo oznacza utratę zezwolenia
+        (fail-closed), a źródła ruchu/luki/teleopa oznaczają bramkę
+        otwartą. Most produkcyjny zawsze przekazuje bool."""
+        if auto_gate_ok is True:
+            self.permission_granted = True
+        elif auto_gate_ok is None and source in (
+                "nav", "teleop", self.GAP_SOURCE, "stop_teleop_latch"):
+            self.permission_granted = True
+        gate_lost = auto_gate_ok is False and self.permission_granted
+        if gate_lost:
+            # Utrata zezwolenia po jego uzyskaniu: zatrzask niezależnie
+            # od komendy (ruch, zero, luka, zatrzask teleopa, panel).
+            self._latch("stop_auto_gate")
+            if stop and source != self.GAP_SOURCE:
+                return (0.0, 0.0), 1, source
+            return (0.0, 0.0), 1, "stop_auto_gate"
         if stop:
             self.need_zero = True
-            if source != self.GAP_SOURCE:
-                self.permission_latch = True
-                self.latch_source = source
+            if source == self.GAP_SOURCE:
+                pass  # zwykła luka przy ważnej bramce: bez zatrzasku
+            elif source == "stop_auto_gate" and auto_gate_ok is False:
+                # Zamknięta bramka przed pierwszym zezwoleniem (start
+                # systemu): blokada bieżąca, bez zatrzasku. Utrata po
+                # uzyskaniu zezwolenia obsłużona wyżej (gate_lost).
+                pass
+            else:
+                # Jawny STOP, zatrzask teleopa, nieznane źródło oraz
+                # stop_auto_gate bez informacji o bramce (fail-closed).
+                self._latch(source)
             return cmd, stop, source
         if self.permission_latch:
             return (0.0, 0.0), 1, "stop_permission_latch"
@@ -690,6 +758,13 @@ class UgvBridge(Node):
                            self.get_parameter("teleop_timeout").value):
             self.teleop = None
             self.teleop_stop = False
+        # Stan bramki AUTO obserwowany w każdym cyklu, także przy
+        # zatrzasku panelu i podczas postoju/luki: utrata zezwolenia
+        # po jego uzyskaniu zatrzaskuje niezależnie od komendy.
+        try:
+            gate_ok = self.auto_gate.is_ok(now)
+        except Exception:
+            gate_ok = False
         if self.panel_stop:
             (throttle, steer), stop, self.source = (0.0, 0.0), 1, "stop_panel"
         else:
@@ -697,10 +772,6 @@ class UgvBridge(Node):
             # /cmd_vel i /cmd_vel_teleop; awaria/brak stanu bramki =
             # stop dla niezerowych komend SBC (zero/STOP przechodzą,
             # zatrzask STOP panelu powyżej ma pierwszeństwo).
-            try:
-                gate_ok = self.auto_gate.is_ok(now)
-            except Exception:
-                gate_ok = False
             (throttle, steer), stop, self.source = gated_arbitrate(
             now, self.teleop, self.teleop_time,
             self.cmd, self.cmd_time,
@@ -713,7 +784,7 @@ class UgvBridge(Node):
         # zatrzaskują zezwolenie do resetu operatora — powrót bramki
         # przy aktywnym strumieniu ruchu nie wznawia napędu.
         (throttle, steer), stop, self.source = self.zero_gate.apply(
-            (throttle, steer), stop, self.source)
+            (throttle, steer), stop, self.source, auto_gate_ok=gate_ok)
         line = json.dumps({"throttle": throttle, "steer": steer,
                            "stop": stop}, separators=(",", ":")) + "\n"
         try:
