@@ -1,0 +1,101 @@
+<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UGV — centrum operatorskie</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui;background:#0f1419;color:#e6edf3}
+header{display:flex;gap:12px;align-items:center;padding:10px 14px;background:#161d24;flex-wrap:wrap}
+header b{font-size:20px}.badge{padding:3px 10px;border-radius:12px;background:#22303d}
+#stop{background:#c0392b;color:#fff;border:0;border-radius:10px;padding:14px 26px;font-size:20px;font-weight:700;margin-left:auto;cursor:pointer}
+nav{display:flex;gap:6px;padding:8px 14px;flex-wrap:wrap}nav button{background:#22303d;color:#e6edf3;border:0;border-radius:8px;padding:10px 16px;cursor:pointer}
+nav button.on{background:#2f81f7}main{padding:12px 14px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.card{background:#161d24;border-radius:12px;padding:14px}.big{font-size:34px;font-weight:700}
+canvas{background:#0a0e12;border-radius:10px;width:100%;max-width:640px}
+.pad{display:grid;grid-template-columns:repeat(3,84px);gap:8px;justify-content:center}
+.pad button{height:72px;font-size:26px;border-radius:12px;border:0;background:#22303d;color:#fff;touch-action:none;cursor:pointer}
+.pad button:active{background:#2f81f7}input,select{background:#0a0e12;color:#e6edf3;border:1px solid #33404d;border-radius:8px;padding:9px;width:100%;margin:4px 0}
+.btn{background:#2f81f7;color:#fff;border:0;border-radius:8px;padding:11px 18px;cursor:pointer;margin:3px}
+img.cam{width:100%;border-radius:10px;background:#000;min-height:180px;object-fit:cover}
+li{margin:3px 0}.warn{color:#f39c12}.hidden{display:none}
+</style></head><body>
+<header><b id="name">UGV</b><span class="badge" id="state">…</span>
+<span class="badge" id="mode">…</span><span class="badge" id="batt">🔋 …</span>
+<span class="badge warn" id="reason"></span>
+<button id="stop">⛔ STOP</button></header>
+<nav id="tabs"></nav><main id="view"></main>
+<script>
+const $=s=>document.querySelector(s);let ST={},CFG={schedules:[],settings:{}};
+const TABS=["Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zdarzenia","Ustawienia"];
+let tab="Status";
+TABS.forEach(t=>{let b=document.createElement("button");b.textContent=t;
+ b.onclick=()=>{tab=t;render()};b.id="tab-"+t;$("#tabs").appendChild(b)});
+async function api(p,m="GET",body){let r=await fetch(p,{method:m,headers:{"Content-Type":"application/json"},
+ body:body?JSON.stringify(body):undefined});return r.json().catch(()=>({}))}
+async function refresh(){ST=await api("/api/status");
+ $("#state").textContent=(ST.demo?"DEMO · ":"")+(ST.state||(ST.available?"":"NIEDOSTĘPNY"));
+ $("#mode").textContent=ST.mode||"";$("#batt").textContent="🔋 "+(ST.battery_pct??"—")+"%";
+ $("#reason").textContent=ST.stop_reason||"";render()}
+function card(t,inner){return `<div class="card"><h3>${t}</h3>${inner}</div>`}
+function render(){TABS.forEach(t=>$("#tab-"+t).className=t==tab?"on":"");
+ const v=$("#view");
+ if(tab=="Status")v.innerHTML=`<div class="grid">
+  ${card("Stan",`<div class="big">${ST.state||"—"}</div>RC: ${ST.rc_ok?"aktywne":"BRAK"} · uzbrojony: ${ST.armed?"tak":"nie"}`)}
+  ${card("Bateria",`<div class="big">${ST.battery_pct??"—"}%</div>`)}
+  ${card("Prędkość",`<div class="big">${ST.speed_ms??"—"} m/s</div>`)}
+  ${card("Pozycja",`x=${ST.x??"—"} y=${ST.y??"—"} yaw=${ST.yaw??"—"}`)}
+  ${card("Misja",ST.mission?ST.mission.state:"—")}
+  ${card("Przyczyna stopu",ST.stop_reason||"brak — napęd dostępny")}</div>
+  <button class="btn" onclick="api('/api/stop/reset','POST',{}).then(refresh)">Reset STOP</button>`;
+ else if(tab=="Mapa"){v.innerHTML=card("Mapa / pozycja / waypointy",'<canvas id="map" width="640" height="480"></canvas>');
+  let c=$("#map").getContext("2d"),S=36,O=60;
+  c.strokeStyle="#22303d";for(let i=0;i<16;i++){c.beginPath();c.moveTo(i*S,0);c.lineTo(i*S,480);c.stroke();
+   c.beginPath();c.moveTo(0,i*S);c.lineTo(640,i*S);c.stroke()}
+  c.fillStyle="#f39c12";(ST.mission?.waypoints||[]).forEach((w,i)=>{
+   c.beginPath();c.arc(O+w[0]*S,420-w[1]*S,7,0,7);c.fill();c.fillText(i+1,O+w[0]*S+9,420-w[1]*S)});
+  c.save();c.translate(O+(ST.x||0)*S,420-(ST.y||0)*S);c.rotate(-(ST.yaw||0));
+  c.fillStyle="#2f81f7";c.beginPath();c.moveTo(16,0);c.lineTo(-11,-9);c.lineTo(-11,9);c.fill();c.restore()}
+ else if(tab=="Kamery"){let s=CFG.settings||{};
+  v.innerHTML=`<div class="grid">${[1,2].map(i=>card("Kamera "+i,
+   s["camera"+i]?`<img class="cam" src="${s["camera"+i]}">`:
+   "Brak adresu — ustaw URL MJPEG/RTSP-proxy w Ustawieniach.")).join("")}</div>`}
+ else if(tab=="Sterowanie")v.innerHTML=card("Teleop (przytrzymaj = deadman; puszczenie = stop)",
+  `<div class="pad"><span></span><button data-t="0.6,0">▲</button><span></span>
+   <button data-t="0,0.6">◀</button><button data-t="0,0">■</button><button data-t="0,-0.6">▶</button>
+   <span></span><button data-t="-0.4,0">▼</button><span></span></div>
+   <p>Teleop działa tylko przy aktywnym RC. STOP u góry zawsze dostępny.</p>`);
+ else if(tab=="Misje")v.innerHTML=card("Misja patrolowa",
+  `<p>Stan: <b>${ST.mission?.state}</b>, waypoint ${((ST.mission?.idx)||0)+1}/${ST.mission?.waypoints?.length||0}</p>
+   <button class="btn" onclick="mission('start')">▶ Start</button>
+   <button class="btn" onclick="mission('pause')">⏸ Pauza</button>
+   <button class="btn" onclick="mission('stop')">⏹ Stop</button>`);
+ else if(tab=="Harmonogramy")v.innerHTML=card("Harmonogramy patrolu (M5)",
+  `<div id="sched">${(CFG.schedules||[]).map((s,i)=>`<p>${s.time} — ${s.name}
+   <button class="btn" onclick="delSched(${i})">usuń</button></p>`).join("")||"Brak"}</div>
+   <input id="stime" type="time"><input id="sname" placeholder="Nazwa patrolu">
+   <button class="btn" onclick="addSched()">Dodaj</button>`);
+ else if(tab=="Zdarzenia"){v.innerHTML=card("Historia zdarzeń (M5)",'<div id="ev">Ładowanie…</div>');
+  Promise.all([api("/api/events?limit=100"),api("/api/notifications")]).then(([d,n])=>{
+   $("#ev").innerHTML="<p>Powiadomienia: "+Object.entries(n.channels||{})
+    .map(([k,v])=>k+"="+v).join(", ")+"</p><ul>"+
+    (d.events||[]).map(e=>`<li>${e.t} [${e.priority}/${e.kind}] ${e.msg}${e.notified?" 📲":""}</li>`).join("")+"</ul>"})}
+ else if(tab=="Ustawienia"){let s=CFG.settings||{};v.innerHTML=card("Ustawienia",
+  `Nazwa<input id="s_name" value="${s.name||""}">Kamera 1 URL<input id="s_camera1" value="${s.camera1||""}">
+   Kamera 2 URL<input id="s_camera2" value="${s.camera2||""}">
+   <button class="btn" onclick="saveSettings()">Zapisz</button>`)}
+ document.querySelectorAll("[data-t]").forEach(b=>{
+  let [t,s]=b.dataset.t.split(",").map(Number),iv;
+  let send=()=>api("/api/teleop","POST",{throttle:t,steer:s});
+  b.onpointerdown=e=>{e.preventDefault();send();iv=setInterval(send,150)};
+  ["pointerup","pointerleave","pointercancel"].forEach(ev=>b.addEventListener(ev,()=>{
+   clearInterval(iv);api("/api/teleop","POST",{throttle:0,steer:0})}))});
+}
+async function mission(a){await api("/api/mission","POST",{action:a});refresh()}
+async function addSched(){CFG.schedules.push({time:$("#stime").value,name:$("#sname").value});
+ await api("/api/schedules","POST",{schedules:CFG.schedules});render()}
+async function delSched(i){CFG.schedules.splice(i,1);
+ await api("/api/schedules","POST",{schedules:CFG.schedules});render()}
+async function saveSettings(){let r=await api("/api/settings","POST",
+ {name:$("#s_name").value,camera1:$("#s_camera1").value,camera2:$("#s_camera2").value});
+ CFG.settings=r.settings;$("#name").textContent=r.settings.name}
+$("#stop").onclick=async()=>{await api("/api/stop","POST",{});refresh()};
+(async()=>{CFG=await api("/api/config");$("#name").textContent=CFG.settings?.name||"UGV";
+ refresh();setInterval(refresh,1000)})();
+</script></body></html>

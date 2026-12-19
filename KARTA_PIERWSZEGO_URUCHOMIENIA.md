@@ -1,6 +1,6 @@
 # Karta pierwszego uruchomienia — etap 3–4 (RC + ESP32)
 
-Do wydruku / na telefon przy stole. Firmware v3.5 (2026-12-19, audyt + przegląd ChatGPT): zestaw
+Do wydruku / na telefon przy stole. Firmware v3.6-dev (2026-12-19, audyt Issue #1): zestaw
 pinów przełącza się sam zależnie od płytki. **Nie okablowuj ESP32-S3
 wg pinów C3** — na S3 GPIO20 to USB D+, a GPIO0/GPIO3 to piny strapping
 (sygnał RC przy resecie mógłby wprowadzić układ w tryb download).
@@ -132,3 +132,23 @@ Firmware v3.5 skompilowany 2026-12-19 w PlatformIO dla obu celów
   przy ~1250 µs, głębsze pchnięcie to hamowanie do zera.
 - Przełączenie AUTO↔MANUAL zatrzymuje pojazd do czasu neutralnych
   drążków i zerowej komendy z SBC.
+
+
+## Zmiany v3.6-dev (Issue #1, przegląd ChatGPT)
+
+- Uzbrojenie wymaga obu świeżych płyt EFeru i żywego kanału CH3 —
+  w teście 2 (sam RC, bez płyt) pojazd celowo NIE uzbroi się
+  (`state:DISARMED`), widać tylko impulsy `rc:[...]`.
+- CH5 w środku (1400–1600 µs) rozbraja; sekwencja arm jest konsumowana.
+- Utrata SBC w AUTO albo kanału CH3 = FAULT do pełnego re-arm.
+- Neutral = martwa strefa 40 µs, spójnie z mapowaniem drążków.
+
+
+## Bramka sprzętowa: failsafe HOTRC (wymaganie, nie opcja)
+
+Jeżeli odbiornik F-06A po utracie RF nadal generuje świeże impulsy
+(neutralny gaz + aktywne CH5/CH4), oprogramowanie NIE odróżni tego od
+działającego nadajnika. Przed dopuszczeniem jazdy: udowodnić na
+stanowisku zachowanie WSZYSTKICH kanałów po wyłączeniu nadajnika
+(impulsy w telemetrii `rc:[...]`) oraz niezawodne rozbrojenie na utratę
+RF i niezależny tor sprzętowy E-stop. Bez tego: bez jazdy.

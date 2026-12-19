@@ -1,0 +1,13 @@
+ugv_bridge:
+  ros__parameters:
+    port: /dev/ugv_esp32        # symlink udev, patrz ugv_bringup/systemd
+    baud: 115200
+    wheel_radius: 0.0825        # TBD pomiar pod obciążeniem
+    track_width: 0.55           # TBD pomiar
+    max_speed: 5.5              # TBD weryfikacja RPM
+    sign_fl: 1
+    sign_fr: 1
+    sign_rl: 1
+    sign_rr: 1
+    cmd_timeout: 0.4            # s; potem jawny stop=1 do ESP32
+    teleop_timeout: 0.5         # s; priorytet /cmd_vel_teleop nad /cmd_vel

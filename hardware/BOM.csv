@@ -1,0 +1,25 @@
+pozycja,ilosc,parametry,status,koszt_orientacyjny_pln,alternatywa,uwagi
+Hoverboard kompletny (płyta+2 silniki 350W 6.5"),2,EFeru FOC,posiadany,150 (cała rama),-,rewizja płyt TBD
+Rama stalowa kątownik + EURO 600x400,1,-,posiadany,wliczony,-,sprężystość do oceny
+Pakiet 10S hoverboard,2,36V nom / 42V maks,posiadany,0,-,stanowisko testowe
+Aparatura HOTRC CT-6A + F-06A,1,6 kanałów PWM,kandydat/TBD,150-250,HOTRC DS-600,potwierdzić posiadanie
+ESP32-S3 devkit,1,2xUART+USB CDC,kandydat,55,ESP32-C3 SuperMini 25,docelowo S3
+Grzybek E-stop 2xNC,1,styki NC x2,TBD,30-60,-,tor sprzętowy do walidacji
+Stycznik DC + rezystor precharge,1,>60V DC prąd TBD,TBD,80-200,rozłącznik DC,dobór po pomiarze szczytów
+Bezpiecznik główny + oprawka,1,DC >60V prąd TBD,TBD,30-80,-,nie automotive 32V
+Bezpieczniki gałęzi pomocniczych,3,5V/SBC/sieć,TBD,20,-,-
+DC/DC 5V,1,wejście do 60V min 3A,TBD,40-90,-,RC+ESP32
+DC/DC SBC,1,napięcie wg SBC TBD,TBD,50-120,-,po wyborze SBC
+Pomiar prądu szyny,1,Hall/bocznik zakres TBD,TBD,40-120,-,telemetria energii
+SBC CHERRY JAGUAR RK3588,1,Linux ROS2,kandydat,600-900,RPi5 / inny RK3588,niekupiony
+Router Teltonika RUT901,1,LTE+WiFi failover WireGuard,kandydat,500-700,tańszy odpowiednik TBD,anteny zewnętrzne
+LiDAR STL-27L,1,2D UART,kandydat,300-500,tańsze 2D,SLAM
+Kamera Tapo C530WS,1,PTZ WiFi/Ethernet,kandydat,250-350,kamera PoE,RTSP do potwierdzenia
+IMU MPU6050,1,I2C,kandydat/TBD,15-30,BNO085,potwierdzić posiadanie
+GPS NEO-M8N,1,UART,kandydat/TBD,60-100,NEO-M9N,pozycja przybliżona
+Radar mmWave,1,model TBD,posiadany,0,-,interfejs TBD
+Termowizja AMG8833,1,8x8 I2C,kandydat/TBD,120-180,-,detekcja ciepła nocą
+Pakiet 12S2P pryzmatyczny ~6.85kWh,1,50.4V maks,TBD,duży koszt TBD,-,NIE podłączać bez weryfikacji płyt
+BMS 12S,1,prąd napędu+ładowania TBD,TBD,200-500,-,po wyborze ogniw
+Ładowarka 50.4V,1,prąd TBD,TBD,200-400,-,po wyborze pakietu
+Okablowanie/złącza/termokurcze,1,zestaw,TBD,100-200,-,wg OKABLOWANIE.md

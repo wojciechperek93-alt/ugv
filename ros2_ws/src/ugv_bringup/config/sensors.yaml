@@ -1,0 +1,42 @@
+# Integracje czujników M3: parametryzowane, domyślnie WYŁĄCZONE.
+# Sterownik włączamy dopiero po potwierdzeniu modelu/interfejsu (TBD).
+sensors:
+  lidar:
+    enabled: false
+    model: "STL-27L (kandydat, TBD)"
+    interface: "UART/USB (TBD)"
+    topic: /scan
+    frame_id: lidar_link
+    range_max_m: 12.0        # TBD wg datasheet wybranego modelu
+  imu:
+    enabled: false
+    model: "MPU6050"
+    interface: "I2C (TBD adres/magistrala na SBC)"
+    topic: /imu/data
+    frame_id: imu_link
+  gps:
+    enabled: false
+    model: "NEO-M8N"
+    interface: "UART (TBD port)"
+    topic: /gps/fix
+    frame_id: gps_link
+    note: "tylko przybliżona pozycja globalna, nie do nawigacji lokalnej"
+  camera:
+    enabled: false
+    model: "Tapo C530WS (kandydat, TBD)"
+    interface: "RTSP/PoE (TBD adres; sekrety poza repo)"
+    topic: /camera/image_raw
+    frame_id: camera_link
+  mmwave:
+    enabled: false
+    model: "posiadany, model TBD"
+    interface: "TBD (UART?)"
+    topic: /radar/targets
+    frame_id: radar_link
+  thermal:
+    enabled: false
+    model: "AMG8833 8x8"
+    interface: "I2C"
+    topic: /thermal/image
+    frame_id: thermal_link
+    note: "pomocniczy detektor źródeł ciepła w nocy, nie kamera termowizyjna"

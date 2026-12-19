@@ -35,6 +35,38 @@ except ImportError:
     serial = None
 
 
+def valid_telemetry(tel):
+    if not isinstance(tel, dict):
+        return False
+    for key in ("rpm_fl", "rpm_fr", "rpm_rl", "rpm_rr"):
+        v = tel.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False
+        if not (-32768 <= v <= 32767):  # int16; też odrzuca 10**400
+            return False
+    for key in ("vbat_f", "vbat_r"):
+        v = tel.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False
+        if not (0 <= v <= 60):
+            return False
+    return tel.get("fb_f") in (0, 1) and tel.get("fb_r") in (0, 1)
+
+
+def twist_to_cmd(linear_x, angular_z, max_speed, track_width):
+    """Twist -> (throttle, steer) ESP32, kinematyka differential drive.
+
+    v_left = v - omega*track/2, v_right = v + omega*track/2;
+    ESP32: speed = (L+R)/2, steer = (R-L)/2, normalizacja przez max_speed.
+    ESP32 dodatkowo ogranicza AUTO do PATROL_LIMIT komendy.
+    """
+    if not (math.isfinite(linear_x) and math.isfinite(angular_z)):
+        return None
+    throttle = linear_x / max_speed
+    steer = angular_z * track_width / (2.0 * max_speed)
+    return (max(-1.0, min(1.0, throttle)), max(-1.0, min(1.0, steer)))
+
+
 class UgvBridge(Node):
     def __init__(self):
         super().__init__("ugv_bridge")
@@ -43,19 +75,22 @@ class UgvBridge(Node):
         self.declare_parameter("wheel_radius", 0.0825)  # koło 6,5"
         self.declare_parameter("track_width", 0.55)     # ZMIERZ
         self.declare_parameter("max_speed", 5.5)        # m/s ~20 km/h
-        self.declare_parameter("max_yaw_rate", 1.5)     # rad/s
-
+        for w in ("fl", "fr", "rl", "rr"):
+            self.declare_parameter(f"sign_{w}", 1)  # kalibracja znaku RPM koła
+        
         self.wheel_r = self.get_parameter("wheel_radius").value
         self.track = self.get_parameter("track_width").value
         self.max_speed = self.get_parameter("max_speed").value
-        self.max_yaw = self.get_parameter("max_yaw_rate").value
 
         if serial is None:
             raise RuntimeError("Brak pyserial: pip install pyserial")
+        if not all(math.isfinite(v) and v > 0
+                   for v in (self.max_speed, self.track, self.wheel_r)):
+            raise ValueError("max_speed/track_width/wheel_radius muszą być > 0")
         self.ser = serial.Serial(
             self.get_parameter("port").value,
             self.get_parameter("baud").value,
-            timeout=0.1,
+            timeout=0.1, write_timeout=0.2,
         )
 
         self.cmd = (0.0, 0.0)
@@ -75,27 +110,35 @@ class UgvBridge(Node):
 
     def on_cmd_vel(self, msg: Twist):
         # NaN/inf odrzucamy w całości: min/max z NaN potrafi dać 100% komendy.
-        if not (math.isfinite(msg.linear.x) and math.isfinite(msg.angular.z)):
-            self.get_logger().warn("cmd_vel: NaN/inf, ignoruję",
+        cmd = twist_to_cmd(msg.linear.x, msg.angular.z,
+                           self.max_speed, self.track)
+        if cmd is None:  # NaN/inf: STOP od razu, nie kontynuuj poprzedniej
+            self.get_logger().warn("cmd_vel: NaN/inf, stop",
                                    throttle_duration_sec=5.0)
+            self.cmd = (0.0, 0.0)
+            self.cmd_time = time.monotonic()
             return
-        throttle = max(-1.0, min(1.0, msg.linear.x / self.max_speed))
-        steer = max(-1.0, min(1.0, msg.angular.z / self.max_yaw))
-        self.cmd = (throttle, steer)
+        self.cmd = cmd
         self.cmd_time = time.monotonic()
 
     def send_cmd(self):
         # brak świeżego /cmd_vel przez 0,4 s -> wyślij stop
         throttle, steer = self.cmd
+        stop = 0
         if time.monotonic() - self.cmd_time > 0.4:
-            throttle, steer = 0.0, 0.0
-        line = json.dumps({"throttle": throttle, "steer": steer}) + "\n"
+            # Brak /cmd_vel = jawny STOP, nie ciche zero-heartbeat:
+            # ESP32 kasuje gotowość AUTO, wymaga nowej zerowej ramki.
+            throttle, steer, stop = 0.0, 0.0, 1
+        line = json.dumps({"throttle": throttle, "steer": steer,
+                           "stop": stop}, separators=(",", ":")) + "\n"
         try:
             with self.ser_lock:
                 self.ser.write(line.encode())
         except Exception as exc:  # port zniknął (restart ESP32)
+            # Jeden właściciel portu (wątek odczytu): zapis tylko zgłasza
+            # potrzebę reconnectu, nie zamyka portu równolegle z read.
             self.get_logger().warn(f"Serial write: {exc}", throttle_duration_sec=5.0)
-            self.reconnect()
+            self.need_reconnect = True
 
     def reconnect(self):
         # ESP32 po restarcie wraca jako ten sam /dev/ttyACMx — otwórz port
@@ -111,7 +154,8 @@ class UgvBridge(Node):
         try:
             self.ser = serial.Serial(
                 self.get_parameter("port").value,
-                self.get_parameter("baud").value, timeout=0.1)
+                self.get_parameter("baud").value, timeout=0.1,
+                write_timeout=0.2)
             self.get_logger().info("Serial: połączono ponownie")
         except Exception as exc:
             self.get_logger().warn(f"Serial reconnect: {exc}",
@@ -120,16 +164,32 @@ class UgvBridge(Node):
 
     def read_telemetry(self):
         while rclpy.ok():
+            if getattr(self, "need_reconnect", False):
+                self.need_reconnect = False
+                self.reconnect()
             try:
-                raw = self.ser.readline().decode(errors="ignore").strip()
+                raw = self.ser.readline(4096).decode(errors="ignore").strip()
                 if not raw.startswith("{"):
                     continue
                 tel = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                # Błąd danych != awaria portu: nie reconnectuj, tylko zgłoś.
+                self.get_logger().warn(f"Telemetria: zła ramka ({exc})",
+                                       throttle_duration_sec=5.0)
+                continue
             except Exception:
                 self.reconnect()  # bez tego: ciasna pętla 100% CPU na martwym porcie
                 continue
-            self.publish_odom(tel)
-            self.publish_battery(tel)
+            if not valid_telemetry(tel):
+                self.get_logger().warn("Telemetria: zły schemat/wartości",
+                                       throttle_duration_sec=5.0)
+                continue
+            try:
+                self.publish_odom(tel)
+                self.publish_battery(tel)
+            except Exception as exc:  # zła telemetria nie zabija wątku
+                self.get_logger().warn(f"Telemetria: {exc}",
+                                       throttle_duration_sec=5.0)
 
     def publish_odom(self, tel):
         # Stare RPM po odpięciu płyty NIE mogą dalej całkować pozycji.
@@ -140,8 +200,10 @@ class UgvBridge(Node):
         def rpm_to_ms(rpm):
             return rpm * 2 * math.pi * self.wheel_r / 60.0
 
-        v_left = rpm_to_ms((tel.get("rpm_fl", 0) + tel.get("rpm_rl", 0)) / 2)
-        v_right = rpm_to_ms((tel.get("rpm_fr", 0) + tel.get("rpm_rr", 0)) / 2)
+        s = {w: (1 if self.get_parameter(f"sign_{w}").value >= 0 else -1)
+             for w in ("fl", "fr", "rl", "rr")}
+        v_left = rpm_to_ms((s["fl"] * tel["rpm_fl"] + s["rl"] * tel["rpm_rl"]) / 2)
+        v_right = rpm_to_ms((s["fr"] * tel["rpm_fr"] + s["rr"] * tel["rpm_rr"]) / 2)
         v = (v_left + v_right) / 2
         omega = (v_right - v_left) / self.track
 

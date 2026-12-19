@@ -1,0 +1,5 @@
+ugv_detection:
+  ros__parameters:
+    image_topic: /camera/image_raw   # TBD wg kamery (Tapo C530WS RTSP -> most)
+    model_path: ""                   # TBD: ścieżka wag YOLO na SBC
+    min_confidence: 0.5

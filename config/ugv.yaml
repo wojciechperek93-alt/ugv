@@ -1,0 +1,30 @@
+# Domyślna konfiguracja UGV — jedno źródło prawdy dla modułów.
+# Wartości TBD wymagają pomiaru/kalibracji (hardware/PYTANIA_I_POMIARY_TBD.md).
+vehicle:
+  name: "UGV patrolowy"
+  max_speed_ms: 5.5          # ~20 km/h
+  patrol_limit: 0.4          # komenda AUTO (nie gwarancja prędkości)
+  wheel_radius_m: 0.0825     # koło 6,5" — TBD pomiar z obciążeniem
+  track_width_m: 0.55        # TBD pomiar
+esp32:
+  port: "/dev/ugv-esp32"     # udev; alternatywnie /dev/ttyACM0
+  baud: 115200
+  sbc_failsafe_ms: 500
+  rc_failsafe_ms: 300
+operator:
+  host: "0.0.0.0"
+  port: 8080
+  demo: true                 # false dopiero z ROS 2 i sprzętem
+monitoring:
+  min_battery_pct: 30
+  # Sekrety kanałów TYLKO ze zmiennych środowiskowych, nigdy tutaj.
+sensors:                     # kandydaci, domyślnie wyłączone
+  lidar: {model: "STL-27L", enabled: false}
+  imu: {model: "MPU6050", enabled: false}
+  gps: {model: "NEO-M8N", enabled: false}
+  camera: {model: "Tapo C530WS", enabled: false}
+  radar: {model: "TBD (posiadany)", enabled: false}
+  thermal: {model: "AMG8833", enabled: false}
+network:
+  router: "Teltonika RUT901 (kandydat)"
+  vpn: "WireGuard (klient, klucze poza repo)"

@@ -1,5 +1,5 @@
 /*
- * UGV patrolowy 4x4 — kontroler niskiego poziomu ESP32 (v3.5, wg założeń 2026-12-16)
+ * UGV patrolowy 4x4 — kontroler niskiego poziomu ESP32 (v3.9-dev, wg założeń 2026-12-16)
  *
  * Sprzęt:
  *  - 2x płyta hoverboarda z firmware EFeru hoverboard-firmware-hack-FOC
@@ -43,6 +43,7 @@
 #include <Arduino.h>
 #include <esp_task_wdt.h>
 #include <math.h>
+#include "control_logic.h"
 
 // ---------------- Konfiguracja ----------------
 // Piny zależą od płytki — NIE używaj zestawu C3 na S3:
@@ -147,62 +148,63 @@ void IRAM_ATTR rcIsr(void *arg) {
   }
 }
 
+// Atomowy snapshot RC na obieg pętli: decyzje (arm/failsafe) zapadają
+// na jednej próbce, a now jest pobierane PO snapshotcie (brak przepełnienia
+// now-lastMs, gdy ISR zapisze nowszy timestamp w trakcie obiegu).
+static uint16_t snapPulse[6];
+static uint32_t snapMs[6];
+void snapshotRc() {
+  noInterrupts();
+  for (int i = 0; i < 6; i++) { snapPulse[i] = rcPulse[i]; snapMs[i] = rcLastMs[i]; }
+  interrupts();
+}
 float rcNorm(int ch) {  // -1..1, martwa strefa 40 us, bez skoku na jej brzegu
-  int d = (int)rcPulse[ch] - 1500;
+  int d = (int)snapPulse[ch] - 1500;
   if (abs(d) < 40) return 0;
   float v = (abs(d) - 40) / 460.0f;
   return constrain(d > 0 ? v : -v, -1.0f, 1.0f);
 }
 bool rcFresh(int ch, uint32_t now) {
-  return rcLastMs[ch] != 0 && (now - rcLastMs[ch]) < RC_FAILSAFE_MS;
+  return snapMs[ch] != 0 && (int32_t)(now - snapMs[ch]) >= 0 && (now - snapMs[ch]) < RC_FAILSAFE_MS;
 }
 bool rcSwitch(int ch, uint32_t now) {
-  return rcFresh(ch, now) && rcPulse[ch] > 1600;
+  return rcFresh(ch, now) && snapPulse[ch] > 1600;
 }
 // Gaz z zabezpieczeniem przed failsafe odbiornika (patrz nagłówek):
 // skrajnie niski impuls CH2 = stop, nie pełny wsteczny.
 static const uint16_t RC_FS_GUARD_US = 1080;
-float rcThrottle() {
-  uint16_t p = rcPulse[1];
-  if (p <= RC_FS_GUARD_US) return 0;            // strefa hamulca / failsafe
-  if (p < 1250)  // głębokie pchnięcie = hamowanie: -0,5 przy 1250 us -> 0 przy 1080
-    return -0.5f * (p - RC_FS_GUARD_US) / (float)(1250 - RC_FS_GUARD_US);
-  if (p < 1460)  // wsteczny: 0 przy 1460 us -> -0,5 przy 1250 us (bez nieciągłości)
-    return -0.5f * (1460 - p) / 210.0f;
-  return rcNorm(1);
-}
-bool rcNeutral() {  // gaz i skręt w martwej strefie
-  return abs((int)rcPulse[1] - 1500) < 60 && abs((int)rcPulse[0] - 1500) < 60;
-}
+float rcThrottle() { return throttleFromPulse(snapPulse[1]); }
+bool rcNeutral() { return rcNeutralPulse(snapPulse[1], snapPulse[0]); }
 
 // ---------------- Stan ----------------
 float cmdThrottle = 0, cmdSteer = 0;      // po ALC/rampie, -1..1
 float sbcThrottle = 0, sbcSteer = 0;
-uint32_t sbcLastMs = 0;
+bool sbcStop = false;
+StopLatch sbcStopLatch;  // zdarzenie STOP z paczki ramek do smStep()
+uint32_t sbcLastMs = 0, sbcSeq = 0;
 String sbcLine;
 
 void parseSbc() {
+  static bool discard = false;  // przepełniona ramka: odrzucaj do końca linii
   int budget = 256;
   while (Serial.available() && budget-- > 0) {
     char c = Serial.read();
+    if (discard) { if (c == '\n') { discard = false; sbcLine = ""; } continue; }
     if (c == '\n') {
-      float t, s;
-      // prosty parser: szuka liczb po "throttle" i "steer"
-      int ti = sbcLine.indexOf("\"throttle\"");
-      int si = sbcLine.indexOf("\"steer\"");
-      int tc = ti >= 0 ? sbcLine.indexOf(':', ti) : -1;
-      int sc = si >= 0 ? sbcLine.indexOf(':', si) : -1;
-      if (tc >= 0 && sc >= 0) {
-        t = strtof(sbcLine.c_str() + tc + 1, nullptr);
-        s = strtof(sbcLine.c_str() + sc + 1, nullptr);
-        if (isfinite(t) && isfinite(s)) {  // NaN/inf z JSON nie przechodzi
-          sbcThrottle = constrain(t, -1, 1);
-          sbcSteer = constrain(s, -1, 1) * INV_STEER;
-          sbcLastMs = millis();
-        }
+      float t, st; bool stop;
+      // Ścisła gramatyka z control_logic.h (ta sama w testach hosta).
+      // Błędna ramka NIE odświeża timeoutu.
+      if (parseSbcFrame(sbcLine.c_str(), t, st, stop)) {
+        sbcThrottle = t;
+        sbcSteer = st * INV_STEER;
+        sbcStop = stop;
+        sbcStopLatch.onFrame(stop);  // stop:1 nie ginie pod kolejną ramką
+        sbcLastMs = millis();
+        sbcSeq++;
       }
       sbcLine = "";
     } else if (sbcLine.length() < 128) sbcLine += c;
+    else { discard = true; sbcLine = ""; }  // reszta linii też odrzucona
   }
 }
 
@@ -231,10 +233,12 @@ void setup() {
 
 void loop() {
   esp_task_wdt_reset();
-  uint32_t now = millis();
   parseSbc();
-  if (readFeedback(BoardFront, fbFront)) fbFrontMs = now;
-  if (readFeedback(BoardRear, fbRear)) fbRearMs = now;
+  uint32_t nowFb = millis();
+  if (readFeedback(BoardFront, fbFront)) fbFrontMs = nowFb;
+  if (readFeedback(BoardRear, fbRear)) fbRearMs = nowFb;
+  snapshotRc();
+  uint32_t now = millis();
   // Świeżość feedbacku: bez tego telemetria po odpięciu płyty pokazuje
   // stare vbat/RPM i wygląda, jakby UART nadal gadał.
   bool fbF = fbFrontMs != 0 && (now - fbFrontMs) < 500;
@@ -243,42 +247,26 @@ void loop() {
   // Kanały krytyczne muszą być świeże osobno — jeden żywy kanał nie
   // maskuje martwego gazu/arm. CH3/CH4/CH6 bez sygnału = pozycja bezpieczna.
   bool rcOk = rcFresh(0, now) && rcFresh(1, now) && rcFresh(4, now);
-  bool fsGuard = rcFresh(1, now) && rcPulse[1] <= RC_FS_GUARD_US;
-  bool ch5Down = rcFresh(4, now) && rcPulse[4] < 1400;
+  bool fsGuard = rcFresh(1, now) && snapPulse[1] <= RC_FS_GUARD_US;
+  bool ch5Down = rcFresh(4, now) && snapPulse[4] < 1400;
 
-  // --- Maszyna stanów: DISARMED / ARMED / FAULT / ESTOP ---
-  // Każda awaria i każdy E-stop wymagają pełnej sekwencji re-arm:
-  // CH5 w dół, gaz+skręt neutralne, dopiero potem CH5 w górę.
-  static bool armReady = false;    // widziano CH5 w dół przy neutralnych drążkach
-  static bool armedLatch = false;
-  static bool faultLatch = false;  // utrata płyty / fs_guard w trakcie jazdy
-  static bool swEstop = false;     // przycisk CH3 (zatrzask)
-  static bool mushLatch = false;   // grzybek (zatrzask)
-  static bool fbSeenF = false, fbSeenR = false;
-  if (fbF) fbSeenF = true;
-  if (fbR) fbSeenR = true;
-
-  if (rcSwitch(2, now)) swEstop = true;
-  if (digitalRead(PIN_ESTOP) == HIGH) mushLatch = true;
-  // Awarie w trakcie uzbrojenia: jedna płyta nie może ciągnąć pojazdu sama,
-  // a fs_guard (możliwy failsafe odbiornika) zatrzymuje WSZYSTKO, też AUTO.
-  if (armedLatch && ((fbSeenF && !fbF) || (fbSeenR && !fbR))) faultLatch = true;
-  if (armedLatch && fsGuard) faultLatch = true;
-
-  if (!rcOk || swEstop || mushLatch || faultLatch) armedLatch = false;
-  if (ch5Down) {
-    if (!rcSwitch(2, now)) swEstop = false;
-    if (digitalRead(PIN_ESTOP) == LOW) mushLatch = false;
-    faultLatch = false;
-    armReady = rcOk && rcNeutral();  // uzbrojenie tylko z neutralnych drążków
-  }
-  if (!rcOk) armReady = false;
-  // Uzbrojenie następuje tylko w chwili, gdy drążki są neutralne —
-  // CH5 w górę przy wciśniętym gazie nie uzbraja.
-  if (rcOk && armReady && rcSwitch(4, now) && rcNeutral() &&
-      !swEstop && !mushLatch && !faultLatch)
-    armedLatch = true;
-  if (ch5Down) armedLatch = false;
+  // --- Maszyna stanów: czysta funkcja smStep() z control_logic.h,
+  // ta sama w firmware i testach hosta (sekwencje arm/fault/AUTO). ---
+  static SmState sm;
+  bool sbcFresh = sbcLastMs != 0 && (now - sbcLastMs) < SBC_FAILSAFE_MS;
+  SmInputs in{};
+  in.rcOk = rcOk; in.neutral = rcNeutral(); in.fbF = fbF; in.fbR = fbR;
+  in.fsGuard = fsGuard; in.mushroom = digitalRead(PIN_ESTOP) == HIGH;
+  in.ch3High = rcSwitch(2, now); in.ch3Fresh = rcFresh(2, now);
+  in.ch4High = rcSwitch(3, now); in.ch4Fresh = rcFresh(3, now);
+  in.ch5High = rcSwitch(4, now); in.ch5Down = ch5Down;
+  bool stopEvent = sbcStopLatch.consume();
+  in.sbcFresh = sbcFresh; in.sbcStop = (sbcStop && sbcFresh) || stopEvent;
+  in.sbcZero = fabsf(sbcThrottle) < 0.05f && fabsf(sbcSteer) < 0.05f;
+  in.sbcSeq = sbcSeq;
+  smStep(sm, in);
+  bool armedLatch = sm.armed, faultLatch = sm.fault;
+  bool swEstop = sm.swEstop, mushLatch = sm.mushLatch, autoReady = sm.autoReady;
 
   bool estop = mushLatch || swEstop;
   bool armed = armedLatch && rcOk;
@@ -296,15 +284,17 @@ void loop() {
   bool boardsOk = fbF && fbR;  // bez obu płyt napęd stoi (test RC: cmd = 0)
   if (armed && !estop && !faultLatch && boardsOk && !modeHold && !fsGuard) {
     if (autoMode) {
-      if (now - sbcLastMs < SBC_FAILSAFE_MS) {
-        wantT = sbcThrottle * PATROL_LIMIT;
-        wantS = sbcSteer * PATROL_LIMIT;
+      if (autoReady && sbcFresh && !sbcStop && !stopEvent) {
+        // Martwa strefa AUTO: komenda uznana za neutralną (<0,05)
+        // daje dokładnie zero, nie ułamek PATROL_LIMIT.
+        wantT = fabsf(sbcThrottle) < 0.05f ? 0 : sbcThrottle * PATROL_LIMIT;
+        wantS = fabsf(sbcSteer) < 0.05f ? 0 : sbcSteer * PATROL_LIMIT;
       }
     } else if (rcOk) {
       // Limit z pokrętła CH6; bez sygnału = limit minimalny,
       // nie ostatnia pozycja pokrętła.
       float limit = rcFresh(5, now)
-          ? 0.3f + 0.7f * constrain((rcPulse[5] - 1000) / 1000.0f, 0.0f, 1.0f)
+          ? 0.3f + 0.7f * constrain((snapPulse[5] - 1000) / 1000.0f, 0.0f, 1.0f)
           : 0.3f;
       wantT = rcThrottle() * limit;
       wantS = rcNorm(0) * limit * INV_STEER;
@@ -326,7 +316,9 @@ void loop() {
   static uint32_t lastMs = 0;
   float dt = min((now - lastMs) / 1000.0f, 0.05f);  // zacięcie pętli != skok komendy
   lastMs = now;
-  if (estop || !armed || faultLatch || modeHold) {
+  // Zablokowane AUTO/STOP: zero od razu, bez polegania na rampie hamowania.
+  bool autoBlocked = autoMode && (!autoReady || sbcStop || stopEvent || !sbcFresh);
+  if (estop || !armed || faultLatch || modeHold || autoBlocked) {
     cmdThrottle = cmdSteer = 0;
   } else {
     auto ramp = [&](float cur, float want) {
@@ -360,7 +352,7 @@ void loop() {
       "\"vbat_f\":%.2f,\"vbat_r\":%.2f,\"temp_f\":%.1f,\"temp_r\":%.1f}\n",
       estop ? "ESTOP" : faultLatch ? "FAULT" : armed ? "ARMED" : "DISARMED",
       armed, autoMode, estop, faultLatch, rcOk, fsGuard, fbF, fbR,
-      rcPulse[0], rcPulse[1], rcPulse[2], rcPulse[3], rcPulse[4], rcPulse[5],
+      snapPulse[0], snapPulse[1], snapPulse[2], snapPulse[3], snapPulse[4], snapPulse[5],
       cmdThrottle, cmdSteer,
       fbFront.speedL_meas, fbFront.speedR_meas,
       fbRear.speedL_meas, fbRear.speedR_meas,
