@@ -58,6 +58,13 @@ Bezpieczeństwo (CYBER-2/3/5 + A2):
   w real reset dopiero po potwierdzeniu neutralnego stanu. Brak
   samowznowienia misji po stopie/awarii; start przy zatrzasku = 403.
 - Monitoring/harmonogramy (M5) działają w demo i w real.
+- POWER (Issue #3): status zasilania SBC ze świeżością w /api/status
+  (pole power) i zakładce Zasilanie; wake/shutdown/restart/harmonogram
+  wake przez /api/power/* z nonce+idempotencją. W DEMO działa mock
+  kontrolera domowego; w REAL adapter jest jawnie nieaktywny bez
+  konfiguracji (503) — autorytetem przy wyłączonym SBC jest osobny
+  kontroler domowy power/home_controller.py (role wake/shutdown/
+  view/admin, VPN). Wake nie uzbraja; wyłączenie nie jest E-stopem.
 
 Uruchomienie: python3 operator/server.py [--host H] [--port 8080] [--real]
 """
@@ -79,6 +86,9 @@ import diagnostics as diag_mod  # noqa: E402
 import ptz as ptz_mod  # noqa: E402
 import demo_camera  # noqa: E402
 import security as sec_mod  # noqa: E402
+sys.path.insert(0, str(ROOT))
+from power.power_controller import (  # noqa: E402
+    PowerController, PowerError, ReplayGuard, create_adapter)
 
 DEADMAN_S = 0.4
 TOKEN_HEADER = "X-UGV-Token"
@@ -291,7 +301,8 @@ class App:
                  data_path=None, events_path=None, monitor=None,
                  viewer_token=None, admin_token=None, session_ttl=None,
                  login_max_failures=None, login_window_s=None,
-                 security_log_path=None, max_concurrent=None, env=None):
+                 security_log_path=None, max_concurrent=None, env=None,
+                 power_controller=None):
         self.real = real
         self._env = os.environ if env is None else env
         # token=None -> z env; token="" -> świadomie bez tokenu operatora
@@ -338,6 +349,13 @@ class App:
             self.max_concurrent)
         self._last_teleop_log = 0.0
         self.vehicle = None if real else DemoVehicle()
+        # POWER: DEMO = mock kontrolera domowego (niezależny od demo
+        # pojazdu); REAL = jawnie nieaktywny bez konfiguracji —
+        # właściwy kontroler domowy działa poza SBC
+        # (power/home_controller.py).
+        self.power = power_controller or PowerController(
+            create_adapter("real" if real else "demo"))
+        self.power_replay = ReplayGuard()
         self.adapter = adapter
         if real and self.adapter is None:
             from ros_adapter import RosAdapter
@@ -556,6 +574,48 @@ class App:
         except Exception:
             return False
 
+    # -- POWER (wake/shutdown/restart/harmonogram wake) ----------------
+    def power_status(self):
+        """Status POWER ze świeżością; REAL bez konfiguracji jawnie
+        nieaktywny (inactive_reason), bez fałszywego online."""
+        return self.power.refresh()
+
+    def power_command(self, action, data, actor="operator"):
+        """Komenda POWER z ochroną replay/duplikat (nonce + okno
+        czasu + idempotency_key), jak w kontrolerze domowym."""
+        data = data or {}
+        try:
+            verdict, cached = self.power_replay.check(
+                actor, f"power_{action}", data.get("nonce"),
+                data.get("ts"), data.get("idempotency_key"))
+        except PowerError as exc:
+            raise ApiError(exc.http_status, exc.message,
+                           {"code": exc.code,
+                            "power": self.power.status()}) from None
+        if verdict == "duplicate":
+            return {**cached, "duplicate": True}
+        try:
+            if action == "schedule":
+                entries = self.power.set_schedule(
+                    data.get("schedule"))
+                result = {"ok": True, "schedule": entries,
+                          "power": self.power.status()}
+            elif action in ("wake", "shutdown", "restart"):
+                fn = getattr(self.power, action)
+                result = {"ok": True, "power": fn(actor=actor)}
+            else:
+                raise ApiError(404, f"nieznana komenda POWER: {action}")
+        except PowerError as exc:
+            raise ApiError(exc.http_status, exc.message,
+                           {"code": exc.code,
+                            "power": self.power.status()}) from None
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.power_replay.record_result(
+            actor, f"power_{action}", data.get("idempotency_key"),
+            result)
+        return result
+
     def status(self):
         if self.real:
             st = self.adapter.status()
@@ -584,6 +644,7 @@ class App:
         except Exception:
             st["active_alerts"] = None
         st["security"] = self.security_status()
+        st["power"] = self.power_status()
         return st
 
     def map_data(self):
@@ -951,6 +1012,8 @@ POST_ROLES = {
     "/api/alerts/ack": "operator", "/api/ptz": "operator",
     "/api/settings": "admin", "/api/demo/person": "operator",
     "/api/demo/rc": "operator",
+    "/api/power/wake": "operator", "/api/power/shutdown": "operator",
+    "/api/power/restart": "operator", "/api/power/schedule": "operator",
 }
 
 
@@ -1252,6 +1315,12 @@ def make_handler(app):
             elif path == "/api/ptz/status":
                 self.send_json({"ptz": ptz_mod.ptz_status(
                     app.store["settings"])})
+            elif path == "/api/power/status":
+                self.send_json({"ok": True,
+                                "power": app.power_status()})
+            elif path == "/api/power/schedule":
+                self.send_json({"ok": True,
+                                "schedule": app.power.schedule})
             else:
                 self.send_json({"ok": False, "error": "not found"}, 404)
 
@@ -1505,6 +1574,14 @@ def make_handler(app):
                                            "settings": app.store["settings"]})
                 if path == "/api/demo/person":
                     return self.send_json(app.demo_person_event())
+                if path.startswith("/api/power/"):
+                    action = path.rsplit("/", 1)[1]
+                    result = app.power_command(action, data,
+                                               actor=auth["role"])
+                    app.sec_log("command", ip=self.client_ip,
+                                role=auth["role"],
+                                command=f"power_{action}")
+                    return self.send_json(result)
                 if path == "/api/demo/rc":  # tylko demo: symulacja utraty RC
                     if not app.vehicle:
                         return self.send_json(
