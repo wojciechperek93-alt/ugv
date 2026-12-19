@@ -1,0 +1,92 @@
+"""Demo kamery: symulowany obraz w DEMO, brak fałszywego feedu w REAL."""
+import json, sys, tempfile, threading, urllib.request, urllib.error
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "operator")); sys.path.insert(0, str(ROOT / "sim"))
+import demo_camera  # noqa: E402
+import server  # noqa: E402
+
+
+def make_app(real=False):
+    tmp = Path(tempfile.mkdtemp())
+    adapter = None
+    if real:
+        class FakeAdapter:
+            stop_latch = False
+            def status(self):
+                return {"available": False, "demo": False}
+        adapter = FakeAdapter()
+    return server.App(real=real, adapter=adapter, token="",
+                      data_path=tmp / "data.json",
+                      events_path=tmp / "events.db")
+
+
+def http(app, path, method="GET"):
+    srv = server.make_server("127.0.0.1", 0, app)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.server_address[1]}{path}",
+            method=method, data=b"{}" if method == "POST" else None,
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.headers.get_content_type(), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get_content_type(), e.read()
+    finally:
+        srv.shutdown()
+
+
+def test_frame_is_png_and_changes():
+    a = demo_camera.render_frame(1, t=1_700_000_000)
+    b = demo_camera.render_frame(1, t=1_700_000_006)
+    assert a.startswith(b"\x89PNG") and len(a) > 5000
+    assert a != b  # osoba/znacznik czasu się poruszają
+    assert demo_camera.render_frame(2, t=1_700_000_000).startswith(b"\x89PNG")
+
+
+def test_demo_endpoint_and_cameras_status():
+    app = make_app()
+    code, ctype, body = http(app, "/api/demo/camera/1.png")
+    assert code == 200 and ctype == "image/png" and body.startswith(b"\x89PNG")
+    cams = app.cameras_status(force=True)
+    assert cams["camera1"]["available"] and cams["camera1"]["source"] == "demo"
+    assert cams["camera2"]["stream_url"] == "/api/demo/camera/2.mjpeg"
+
+
+def test_real_no_camera_no_fake_feed():
+    app = make_app(real=True)
+    code, _, _ = http(app, "/api/demo/camera/1.png")
+    assert code == 404
+    cams = app.cameras_status(force=True)
+    assert not cams["camera1"]["available"]  # jawnie brak obrazu
+
+
+def test_demo_person_event_has_evidence():
+    app = make_app()
+    code, _, body = http(app, "/api/demo/person", method="POST")
+    assert code == 200
+    alerts = app.monitor.store.active_alerts()
+    assert alerts and alerts[0]["kind"] == "person_detected"
+    payload = alerts[0].get("payload") or {}
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    assert payload["evidence"]["image_url"] == "/api/demo/camera/1.png"
+    assert payload["source"] == "demo"
+
+
+def test_ui_contract():
+    html = (ROOT / "operator" / "index.html").read_text()
+    assert "/api/demo/camera/${i}.mjpeg" in html
+    assert "Obraz symulowany (DEMO)" in html
+    assert "brak obrazu" in html  # REAL bez kamery
+    assert "btn-demo-person" in html
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(dict(globals()).items()):
+        if name.startswith("test_"):
+            fn(); print(name, "OK")
+    print("test_demo_camera: PASS")

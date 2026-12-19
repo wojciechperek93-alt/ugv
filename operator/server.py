@@ -39,6 +39,7 @@ from monitoring import (EventStore, Monitor, Notifier, Scheduler,  # noqa: E402
 from ros_adapter import validate_waypoints  # noqa: E402
 import diagnostics as diag_mod  # noqa: E402
 import ptz as ptz_mod  # noqa: E402
+import demo_camera  # noqa: E402
 
 DEADMAN_S = 0.4
 DATA = Path(__file__).parent / "data.json"
@@ -338,9 +339,19 @@ class App:
         out = {}
         for i in (1, 2):
             url = self.store["settings"].get(f"camera{i}") or ""
-            probe = ptz_mod.probe_url(url) if url else {
-                "available": False, "configured": False,
-                "error": "brak adresu"}
+            if not url and not self.real:
+                # DEMO bez skonfigurowanej kamery: symulowany strumień
+                # (jawnie oznaczony), żeby pulpit nie był pusty. REAL
+                # bez kamery nadal = brak obrazu, bez fałszywego feedu.
+                probe = {"available": True, "configured": False,
+                         "source": "demo",
+                         "stream_url": f"/api/demo/camera/{i}.mjpeg",
+                         "snapshot_url": f"/api/demo/camera/{i}.png",
+                         "error": None}
+            else:
+                probe = ptz_mod.probe_url(url) if url else {
+                    "available": False, "configured": False,
+                    "error": "brak adresu"}
             out[f"camera{i}"] = {
                 **probe, "url_configured": bool(url),
                 "model": self.store["settings"].get(f"camera{i}_model", ""),
@@ -353,6 +364,20 @@ class App:
             self.status(), self.store["settings"],
             cameras=self.cameras_status(),
             disk_path=self.monitor.store.path)
+
+    def demo_person_event(self):
+        """DEMO: zdarzenie 'Wykryto osobę' z klatką dowodową z
+        symulowanej kamery (evidence = snapshot demo)."""
+        if self.real:
+            raise ApiError(404, "demo/person niedostępne w trybie real")
+        return self.monitor.emit(
+            "person_detected",
+            "Wykryto osobę (DEMO — symulacja, kamera 1)",
+            payload={"class": "osoba", "confidence": 0.92,
+                     "uncertainty": 0.08, "source": "demo",
+                     "location": None, "location_available": False,
+                     "evidence": {"image_url": "/api/demo/camera/1.png",
+                                  "source": "demo"}})
 
     def ack_alert(self, event_id, action="ack", minutes=15):
         try:
@@ -661,6 +686,43 @@ def make_handler(app):
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "private, no-store")
                 self.end_headers(); self.wfile.write(body)
+            elif path.startswith("/api/demo/camera/"):
+                # Symulowane kamery tylko w DEMO; REAL = 404 (brak obrazu).
+                if app.real:
+                    return self.send_json(
+                        {"ok": False,
+                         "error": "brak obrazu: kamery demo niedostępne "
+                                  "w trybie real"}, 404)
+                name = path[len("/api/demo/camera/"):]
+                cam, _, ext = name.partition(".")
+                if cam not in ("1", "2") or ext not in ("png", "mjpeg"):
+                    return self.send_json({"ok": False, "error": "not found"}, 404)
+                if ext == "png":
+                    body = demo_camera.render_frame(int(cam))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers(); self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header(
+                    "Content-Type",
+                    "multipart/x-mixed-replace; boundary=ugvdemo")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    while True:
+                        frame = demo_camera.render_frame(int(cam))
+                        self.wfile.write(
+                            b"--ugvdemo\r\nContent-Type: image/png\r\n"
+                            b"Content-Length: " +
+                            str(len(frame)).encode() + b"\r\n\r\n" +
+                            frame + b"\r\n")
+                        self.wfile.flush()
+                        time.sleep(0.2)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
             elif path == "/api/ptz/status":
                 self.send_json({"ptz": ptz_mod.ptz_status(
                     app.store["settings"])})
@@ -759,6 +821,8 @@ def make_handler(app):
                     app._camera_probe = {}
                     return self.send_json({"ok": True,
                                            "settings": app.store["settings"]})
+                if path == "/api/demo/person":
+                    return self.send_json(app.demo_person_event())
                 if path == "/api/demo/rc":  # tylko demo: symulacja utraty RC
                     if not app.vehicle:
                         return self.send_json(
