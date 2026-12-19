@@ -256,7 +256,9 @@ def test_app_api():
         code, d = req("/api/diagnostics")
         assert code == 200 and any(i["id"] == "lidar" for i in d["items"])
         code, cams = req("/api/cameras")
-        assert cams["cameras"]["camera1"]["available"] is False
+        # DEMO bez kamery: symulowany feed (jawnie source=demo), nie pusty kafelek
+        assert cams["cameras"]["camera1"]["available"] is True
+        assert cams["cameras"]["camera1"]["source"] == "demo"
         code, bad = req("/api/settings",
                         {"ptz1_type": "http",
                          "ptz1_url": "http://u:p@cam/ptz"})
