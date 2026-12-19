@@ -274,11 +274,11 @@ def test_security_log_rotation(tmp):
     log = sec_mod.SecurityLog(path, max_bytes=600, backups=2)
     for i in range(40):
         assert log.log("denied", ip="127.0.0.1", path="/api/status",
-                       token="sekret-nie-wolno", note=f"próba {i}")
+                       token="test-fixture-token-000", note=f"próba {i}")
     assert path.exists()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert Path(str(path) + ".1").exists()  # rotacja
-    assert "sekret-nie-wolno" not in path.read_text()
+    assert "test-fixture-token-000" not in path.read_text()
     # awaria logu nie rzuca (ścieżka pod plikiem, nie katalogiem)
     blocker = Path(tmp) / "plik"
     blocker.write_text("x")

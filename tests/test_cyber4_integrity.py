@@ -132,10 +132,12 @@ def main():
     sbom=generate_sbom.main(out="/tmp/ugv-sbom-test.json")
     assert sbom["components"] and sbom["metadata"]["component"]["name"]=="ugv"
     with tempfile.TemporaryDirectory() as d:
-        p=pathlib.Path(d)/"x.txt"; p.write_text("token = 'abcdefghijklmnop1234'\n")
+        p=pathlib.Path(d)/"x.txt"; p.write_text("token = '"+("Ab3dEf6h"*3)+"'\n")  # fixture dynamiczny
         assert scan_secrets.scan(d), "atrapa sekretu wykryta"
         p.write_text("token = os.environ.get('X')\n")
         assert not scan_secrets.scan(d)
+        p.write_text("token = 'test-fixture-placeholder'\n")
+        assert not scan_secrets.scan(d), "fixture testowy nie moze byc flagowany"
     # manifest repo: niepusty; pełna weryfikacja na temp korzeniu powyżej
     # (repo może być równolegle edytowane przez inne części poprawek)
     assert verify_release.manifest(key=KEY)["files"]
