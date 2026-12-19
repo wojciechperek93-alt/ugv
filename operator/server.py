@@ -8,23 +8,37 @@ ros_adapter — status /ugv/status + /odom + /battery_state +
 /ugv/mission_cmd (String JSON), jawny STOP /ugv/stop_cmd (String JSON).
 Bez ROS 2 status = unavailable (nie udajemy danych), komendy = 503.
 
-Bezpieczeństwo (CYBER-2/3/5):
+Bezpieczeństwo (CYBER-2/3/5 + A2):
 - Role z env (bez domyślnych haseł, porównanie timing-safe):
-  UGV_VIEWER_TOKEN = odczyt, UGV_OPERATOR_TOKEN = sterowanie/misje/
-  STOP, UGV_ADMIN_TOKEN = ustawienia/adresy kamer/odwołanie sesji.
-  Nagłówek X-UGV-Token albo Authorization: Bearer ...; preferowana
-  krótkotrwała sesja: POST /api/session (token -> X-UGV-Session,
-  TTL UGV_SESSION_TTL_S, domyślnie 900 s), DELETE /api/session
-  (własna), admin DELETE /api/sessions (wszystkie). Limit nieudanych
-  logowań per IP (UGV_LOGIN_MAX_FAILURES/UGV_LOGIN_WINDOW_S, 429);
-  uwierzytelniony operator zawsze może wysłać STOP.
+  UGV_VIEWER_TOKEN = odczyt, UGV_OPERATOR_TOKEN = sterowanie/misje,
+  UGV_ADMIN_TOKEN = ustawienia/adresy kamer/odwołanie sesji.
+  Identyczne tokeny dwóch ról = błąd konfiguracji (App/main odrzuca,
+  fail-closed). Brak UGV_ADMIN_TOKEN = brak operacji admina: operator
+  NIE dziedziczy admina.
+- Bootstrap/rotacja/odwołanie sesji spójnie: POST /api/session
+  wymienia token roli (nagłówek X-UGV-Token / Bearer) na krótkotrwałą
+  sesję X-UGV-Session (TTL UGV_SESSION_TTL_S, domyślnie 900 s),
+  wiązaną z IP i odciskiem tokenu; ponowny bootstrap ze starą sesją
+  atomowo ją odwołuje (rotacja), rotacja/zmiana tokenu roli
+  unieważnia sesje wydane na stary token. DELETE /api/session =
+  własna, admin DELETE /api/sessions = wszystkie. Limit nieudanych
+  logowań per IP (UGV_LOGIN_MAX_FAILURES/UGV_LOGIN_WINDOW_S, 429).
+- Komendy ruchu tylko z ważną sesją operatora (teleop niezerowy,
+  mission start/resume; jawne demo loopback bez tokenów = sesja
+  demo operatora). Sam token roli ruchu nie wykonuje — najpierw
+  bootstrap sesji. STOP działa zawsze, także bez sesji i bez tokenu
+  (ścieżka priorytetowa, poza limitem logowań/równoległości; nadal
+  Origin/Referer zgodny z Host). Teleop zerowy też zawsze.
 - REAL wymaga uwierzytelnienia także na loopback; real bez żadnego
-  tokenu w env = odmowa startu (main) i odmowa operacji (role None).
-  Tylko jawne DEMO bez tokenów, z loopback i Host loopback, dostaje
-  rolę operator. Bind poza loopback wymaga skonfigurowanego tokenu.
-  Migracja: gdy UGV_ADMIN_TOKEN nie jest ustawiony, operator zachowuje
-  prawa admina (instalacja jednotokenowa); po ustawieniu admina
-  operator ustawień już nie zmienia.
+  tokenu w env = odmowa startu (main) i odmowa operacji (role None),
+  poza STOP. Tylko jawne DEMO bez tokenów, z loopback i Host
+  loopback, dostaje rolę operator. Bind poza loopback wymaga
+  skonfigurowanego tokenu.
+- Ścieżki danych domyślnie poza repo: UGV_STATE_DIR >
+  XDG_STATE_HOME/ugv > ~/.local/state/ugv (brak HOME: /var/lib/ugv);
+  demo w podkatalogu demo. data.json/events.db/security.jsonl nie
+  powstają w repo przy braku env; jawne --data/--events-db /
+  UGV_OPERATOR_DATA/UGV_OPERATOR_EVENTS_DB mają pierwszeństwo.
 - POST/DELETE: Origin/Referer zgodny z Host (jeśli obecny), nagłówek
   tokenu/sesji (CSRF), Content-Type application/json, body <= 64 KiB
   (413), timeout odczytu, limit równoległości (503) z wyjątkiem STOP
@@ -40,7 +54,7 @@ Bezpieczeństwo (CYBER-2/3/5):
   127.0.0.1:8080 (real i demo).
 - Teleop tylko przy aktywnym RC (rc_ok ze statusu mostu, brak pola =
   False), komenda wygasa po 0,4 s bez odświeżenia (deadman).
-- STOP zawsze dostępny (z tokenem, jeśli ustawiony) i zatrzaskuje się;
+- STOP zawsze dostępny (też bez sesji/tokenu) i zatrzaskuje się;
   w real reset dopiero po potwierdzeniu neutralnego stanu. Brak
   samowznowienia misji po stopie/awarii; start przy zatrzasku = 403.
 - Monitoring/harmonogramy (M5) działają w demo i w real.
@@ -67,7 +81,6 @@ import demo_camera  # noqa: E402
 import security as sec_mod  # noqa: E402
 
 DEADMAN_S = 0.4
-DATA = Path(__file__).parent / "data.json"
 TOKEN_HEADER = "X-UGV-Token"
 SESSION_HEADER = "X-UGV-Session"
 ROLES = {"viewer": 1, "operator": 2, "admin": 3}
@@ -81,6 +94,26 @@ def _env_num(name, default, lo, hi, cast=int):
         return max(lo, min(hi, cast(os.environ.get(name, default))))
     except (TypeError, ValueError):
         return default
+
+
+def resolve_state_dir(env=None, real=False):
+    """Domyślny katalog danych panelu, zawsze poza repo:
+    UGV_STATE_DIR (dokładnie ten katalog) > XDG_STATE_HOME/ugv >
+    ~/.local/state/ugv > /var/lib/ugv (brak HOME). Demo bez jawnego
+    UGV_STATE_DIR używa podkatalogu demo (nie miesza się z REAL)."""
+    env = os.environ if env is None else env
+    explicit = env.get("UGV_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    base = sec_mod.default_state_dir(env)
+    return base if real else base / "demo"
+
+
+def default_data_paths(env=None, real=False):
+    """(data.json, events.db, security.jsonl) w katalogu stanu."""
+    state = resolve_state_dir(env=env, real=real)
+    return state / "data.json", state / "events.db", \
+        state / "security.jsonl"
 
 
 class ApiError(Exception):
@@ -258,16 +291,30 @@ class App:
                  data_path=None, events_path=None, monitor=None,
                  viewer_token=None, admin_token=None, session_ttl=None,
                  login_max_failures=None, login_window_s=None,
-                 security_log_path=None, max_concurrent=None):
+                 security_log_path=None, max_concurrent=None, env=None):
         self.real = real
+        self._env = os.environ if env is None else env
         # token=None -> z env; token="" -> świadomie bez tokenu operatora
         # (testy/demo). Analogicznie viewer_token/admin_token.
-        self.token = os.environ.get("UGV_OPERATOR_TOKEN", "") \
+        self.token = self._env.get("UGV_OPERATOR_TOKEN", "") \
             if token is None else token
-        self.viewer_token = os.environ.get("UGV_VIEWER_TOKEN", "") \
+        self.viewer_token = self._env.get("UGV_VIEWER_TOKEN", "") \
             if viewer_token is None else viewer_token
-        self.admin_token = os.environ.get("UGV_ADMIN_TOKEN", "") \
+        self.admin_token = self._env.get("UGV_ADMIN_TOKEN", "") \
             if admin_token is None else admin_token
+        self._validate_role_tokens(self._configured_tokens())
+        # Ścieżki danych: jawny argument > env > katalog stanu poza
+        # repo (UGV_STATE_DIR/XDG/~/.local/state/ugv[/demo]); nigdy
+        # operator/data.json ani operator/events.db z domyślnej ścieżki.
+        _def_data, _def_events, _def_seclog = default_data_paths(
+            env=self._env, real=real)
+        self.state_dir = _def_data.parent
+        self.data_path = Path(data_path or
+                              self._env.get("UGV_OPERATOR_DATA") or
+                              _def_data)
+        self.events_path = Path(events_path or
+                                self._env.get("UGV_OPERATOR_EVENTS_DB") or
+                                _def_events)
         self.session_ttl = session_ttl if session_ttl is not None else \
             _env_num("UGV_SESSION_TTL_S", 900, 1, 86400)
         self.sessions = sec_mod.SessionStore(self.session_ttl)
@@ -277,10 +324,14 @@ class App:
             login_window_s if login_window_s is not None else
             _env_num("UGV_LOGIN_WINDOW_S", 300, 1, 86400))
         if security_log_path is None and \
-                not os.environ.get("UGV_SECURITY_LOG") and events_path:
-            # obok bazy zdarzeń (testy: katalog tymczasowy, nie repo)
-            security_log_path = Path(events_path).parent / "security.jsonl"
-        self.security_log = sec_mod.SecurityLog(security_log_path)
+                not self._env.get("UGV_SECURITY_LOG"):
+            # jawna baza zdarzeń (testy): log obok niej; inaczej
+            # katalog stanu. Nigdy repo.
+            security_log_path = (self.events_path.parent /
+                                 "security.jsonl") if events_path or \
+                self._env.get("UGV_OPERATOR_EVENTS_DB") else _def_seclog
+        self.security_log = sec_mod.SecurityLog(
+            security_log_path, env=self._env)
         self.max_concurrent = max_concurrent if max_concurrent is not None \
             else _env_num("UGV_MAX_CONCURRENT", 16, 1, 256)
         self.request_semaphore = threading.BoundedSemaphore(
@@ -293,10 +344,8 @@ class App:
             self.adapter = RosAdapter()
         # M5: historia zdarzeń + reguły/powiadomienia + harmonogramy
         self.monitor = monitor or Monitor(
-            EventStore(events_path or Path(__file__).parent / "events.db"),
-            Notifier())
-        self.scheduler = Scheduler(
-            state_path=events_path or Path(__file__).parent / "events.db")
+            EventStore(self.events_path), Notifier())
+        self.scheduler = Scheduler(state_path=self.events_path)
         self.ros_events = None
         if real:
             # Restart panelu REAL: zatrzask STOP od startu, bez
@@ -317,7 +366,6 @@ class App:
             except Exception:
                 pass
         self.monitor.emit("system", "Panel operatora uruchomiony")
-        self.data_path = Path(data_path) if data_path else DATA
         self.store = {"schedules": [], "settings": dict(SETTINGS_DEFAULTS)}
         if self.data_path.exists():
             try:
@@ -334,13 +382,66 @@ class App:
         self._monitor_sig_t = 0.0
 
     def save(self):
+        parent_existed = self.data_path.parent.exists()
+        self.data_path.parent.mkdir(parents=True, exist_ok=True)
+        if not parent_existed:
+            try:
+                os.chmod(self.data_path.parent, 0o700)
+            except OSError:
+                pass
         self.data_path.write_text(
             json.dumps(self.store, ensure_ascii=False, indent=1))
+        try:
+            os.chmod(self.data_path, 0o600)
+        except OSError:
+            pass
 
     # -- uwierzytelnienie / role ----------------------------------------
     def _configured_tokens(self):
         return {"admin": self.admin_token, "operator": self.token,
                 "viewer": self.viewer_token}
+
+    @staticmethod
+    def _validate_role_tokens(tokens):
+        """Identyczne tokeny dwóch ról = błąd konfiguracji
+        (fail-closed): jeden sekret nie może dawać dwóch ról ani
+        podnosić niższej roli do wyższej."""
+        seen = {}
+        for role, value in tokens.items():
+            if not value:
+                continue
+            for other_role, other in seen.items():
+                if hmac.compare_digest(str(value), str(other)):
+                    raise ValueError(
+                        f"tokeny ról {other_role} i {role} są identyczne "
+                        "— każda rola wymaga odrębnego tokenu "
+                        "(UGV_VIEWER_TOKEN/UGV_OPERATOR_TOKEN/"
+                        "UGV_ADMIN_TOKEN)")
+            seen[role] = value
+
+    def rotate_tokens(self, viewer_token=None, operator_token=None,
+                      admin_token=None):
+        """Rotacja tokenów ról (None = bez zmian, "" = usunięcie):
+        waliduje odrębność, a sesje ról, których token się zmienił,
+        odwołuje. Zwraca liczbę odwołanych sesji."""
+        new = self._configured_tokens()
+        for role, value in (("viewer", viewer_token),
+                            ("operator", operator_token),
+                            ("admin", admin_token)):
+            if value is not None:
+                new[role] = value
+        self._validate_role_tokens(new)
+        changed = [role for role in new
+                   if new[role] != self._configured_tokens()[role]]
+        self.viewer_token = new["viewer"]
+        self.token = new["operator"]
+        self.admin_token = new["admin"]
+        revoked = sum(self.sessions.revoke_role(role) for role in changed)
+        if changed:
+            self.sec_log("config_change", what="token_rotation",
+                         roles=",".join(sorted(changed)),
+                         revoked_sessions=revoked)
+        return revoked
 
     @property
     def auth_required(self):
@@ -362,6 +463,18 @@ class App:
                 matched = role
         return matched
 
+    def _role_fingerprint(self, role):
+        """Odcisk bieżącego tokenu roli do wiązania sesji; demo bez
+        tokenów ma stały odcisk demo (po ustawieniu tokenu sesje demo
+        przestają działać)."""
+        configured = self._configured_tokens().get(role)
+        if configured:
+            return sec_mod.SessionStore.credential_fingerprint(configured)
+        if role == "operator" and self._demo_implicit:
+            return sec_mod.SessionStore.credential_fingerprint(
+                "ugv-demo-implicit-operator")
+        return None
+
     @staticmethod
     def _given_token(headers):
         given = headers.get(TOKEN_HEADER) or ""
@@ -372,12 +485,23 @@ class App:
 
     def authenticate(self, headers, client_ip=None, host=None):
         """{role, method} — sesja ma pierwszeństwo i nie ma fallbacku
-        na token (utrata/odwołanie sesji = brak sterowania). Jawne demo
-        bez tokenów: operator tylko z loopback i dla Host loopback
+        na token (utrata/odwołanie sesji = brak sterowania). Sesja
+        działa tylko z IP bootstrapu i dopóki token jej roli się nie
+        zmienił (rotacja tokenu = odwołanie sesji). Jawne demo bez
+        tokenów: operator tylko z loopback i dla Host loopback
         (ochrona przed DNS-rebinding). REAL bez tokenów: zawsze None."""
         session_id = headers.get(SESSION_HEADER) or ""
         if session_id:
-            role = self.sessions.lookup(session_id)
+            entry = self.sessions.lookup_entry(session_id, ip=client_ip)
+            if entry is not None:
+                bound = entry.get("fingerprint")
+                current = self._role_fingerprint(entry["role"])
+                if bound is not None and (current is None or
+                                          not hmac.compare_digest(
+                                              str(bound), str(current))):
+                    self.sessions.revoke(session_id)
+                    entry = None
+            role = entry["role"] if entry else None
             return {"role": role,
                     "method": "session" if role else "session_invalid"}
         given = self._given_token(headers)
@@ -398,14 +522,12 @@ class App:
         return self.authenticate(headers, client_ip, host)["role"]
 
     def role_satisfies(self, role, min_role):
+        """Ścisła hierarchia ról: operator NIE jest adminem, także gdy
+        UGV_ADMIN_TOKEN nie jest ustawiony (brak admina = brak
+        operacji admina)."""
         if role is None:
             return False
-        if ROLES.get(role, 0) >= ROLES[min_role]:
-            return True
-        # Migracja jednotokenowa: bez UGV_ADMIN_TOKEN operator jest
-        # adminem; po skonfigurowaniu admina rozdzielenie jest ścisłe.
-        return min_role == "admin" and role == "operator" \
-            and not self.admin_token
+        return ROLES.get(role, 0) >= ROLES[min_role]
 
     def authorized(self, headers, write=False, min_role=None,
                    client_ip=None, host=None):
@@ -819,9 +941,11 @@ def _csp_header():
 
 
 CSP_HEADER = _csp_header()
-# endpoint POST -> minimalna rola (admin dziedziczy operatora/viewera)
+# endpoint POST -> minimalna rola (admin >= operator >= viewer;
+# operator NIE jest adminem). /api/stop i ruch teleop/misji mają
+# osobne reguły w _post (STOP zawsze, ruch tylko z sesją).
 POST_ROLES = {
-    "/api/stop": "operator", "/api/stop/reset": "operator",
+    "/api/stop/reset": "operator",
     "/api/teleop": "operator", "/api/mission": "operator",
     "/api/schedules": "operator", "/api/events": "operator",
     "/api/alerts/ack": "operator", "/api/ptz": "operator",
@@ -1148,7 +1272,8 @@ def make_handler(app):
             role = app._token_role(given) if given else None
             if role is None and not given:
                 # jawne demo bez tokenów: sesja operatora z loopback
-                auth = app.authenticate(self.headers, self.client_ip,
+                # (stara sesja w nagłówku = rotacja, nie przeszkoda)
+                auth = app.authenticate({}, self.client_ip,
                                         self.headers.get("Host"))
                 if auth["method"] == "demo":
                     role = auth["role"]
@@ -1157,12 +1282,61 @@ def make_handler(app):
                 app.sec_log("login_fail", ip=self.client_ip, path=path)
                 return self.send_json(
                     {"ok": False, "error": "brak lub zły token roli"}, 403)
-            session_id, expires = app.sessions.create(role, self.client_ip)
-            app.sec_log("login_ok", ip=self.client_ip, role=role)
+            # Rotacja: bootstrap z tokenem przy ważnej sesji tej samej
+            # roli atomowo odwołuje starą sesję. Zły token starej
+            # sesji nie odwołuje; token innej roli jej nie rotuje.
+            old_id = self.headers.get(SESSION_HEADER) or ""
+            old = app.sessions.lookup_entry(old_id, ip=self.client_ip) \
+                if old_id else None
+            rotated = bool(old and old["role"] == role)
+            session_id, expires = app.sessions.create(
+                role, self.client_ip,
+                fingerprint=app._role_fingerprint(role),
+                replace_id=old_id if rotated else None)
+            app.sec_log("login_ok", ip=self.client_ip, role=role,
+                        rotated=rotated)
             self.send_json({"ok": True, "session_id": session_id,
                             "role": role, "expires_at": expires,
-                            "ttl_s": app.session_ttl,
+                            "ttl_s": app.session_ttl, "rotated": rotated,
                             "header": SESSION_HEADER})
+
+        def _discard_body_lenient(self):
+            """STOP: treść body nie może zablokować zatrzymania —
+            odrzuć ją bez walidacji JSON/Content-Type."""
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except (TypeError, ValueError):
+                length = 0
+            if length <= 0:
+                return
+            if length > MAX_BODY_BYTES:
+                self.close_connection = True
+                return
+            try:
+                self.connection.settimeout(5)
+                self.rfile.read(length)
+            except (TimeoutError, OSError):
+                self.close_connection = True
+            finally:
+                try:
+                    self.connection.settimeout(30)
+                except OSError:
+                    pass
+
+        @staticmethod
+        def _teleop_is_zero(data):
+            try:
+                return float(data.get("throttle", 0)) == 0.0 and \
+                    float(data.get("steer", 0)) == 0.0
+            except (TypeError, ValueError):
+                return False
+
+        def _is_motion_command(self, path, data):
+            if path == "/api/teleop":
+                return not self._teleop_is_zero(data)
+            if path == "/api/mission":
+                return data.get("action") in ("start", "resume")
+            return False
 
         def _post(self, path):
             if not path.startswith("/api/"):
@@ -1172,19 +1346,56 @@ def make_handler(app):
                 return
             if path == "/api/session":
                 return self._post_session(path)
-            auth = self._require(POST_ROLES.get(path, "operator"), path)
-            if auth is None:
-                return
-            data = self._read_json_body(path)
-            if data is None:
-                return
+            if path == "/api/stop":
+                # STOP zawsze: bez sesji, bez tokenu, poza limitem
+                # logowań (Origin/Host sprawdzone wyżej). Zatrzymanie
+                # jest kierunkiem bezpiecznym.
+                self._discard_body_lenient()
+                auth = app.authenticate(self.headers, self.client_ip,
+                                        self.headers.get("Host"))
+                code, body = app.stop()
+                app.sec_log("command", ip=self.client_ip,
+                            role=auth["role"] or "unauthenticated",
+                            method=auth["method"], command="stop",
+                            result=code)
+                return self.send_json(body, code)
+            if path in ("/api/teleop", "/api/mission"):
+                data = self._read_json_body(path)
+                if data is None:
+                    return
+                if path == "/api/teleop" and self._teleop_is_zero(data):
+                    # Komenda zerowa = zatrzymanie: zawsze, jak STOP.
+                    try:
+                        return self.send_json(app.teleop(0.0, 0.0))
+                    except ApiError as exc:
+                        return self.send_json(
+                            {"ok": False, "error": exc.message,
+                             **exc.extra}, exc.code)
+                auth = self._require("operator", path)
+                if auth is None:
+                    return
+                if self._is_motion_command(path, data) and \
+                        auth["method"] not in ("session", "demo"):
+                    # Ruch tylko z ważną sesją: sam token roli służy
+                    # do bootstrapu sesji, nie do sterowania.
+                    self._log_denied(path, "session_required",
+                                     auth["role"])
+                    return self.send_json(
+                        {"ok": False, "auth_error": False,
+                         "session_required": True,
+                         "error": "komenda ruchu wymaga ważnej sesji "
+                                  "operatora — najpierw POST /api/session "
+                                  f"z tokenem roli, potem nagłówek "
+                                  f"{SESSION_HEADER}"}, 403)
+            else:
+                auth = self._require(POST_ROLES.get(path, "operator"),
+                                     path)
+                if auth is None:
+                    return
+                data = self._read_json_body(path)
+                if data is None:
+                    return
             try:
-                if path == "/api/stop":  # STOP zawsze (po autoryzacji)
-                    code, body = app.stop()
-                    app.sec_log("command", ip=self.client_ip,
-                                role=auth["role"], command="stop",
-                                result=code)
-                    return self.send_json(body, code)
                 if path == "/api/stop/reset":
                     code, body = app.reset_stop()
                     app.sec_log("command", ip=self.client_ip,
@@ -1315,13 +1526,13 @@ def make_handler(app):
                 return
             if path == "/api/session":
                 session_id = self.headers.get(SESSION_HEADER) or ""
-                role = app.sessions.lookup(session_id)
+                role = app.sessions.lookup(session_id, ip=self.client_ip)
                 if role is None:
                     self._log_denied(path, "session_invalid")
                     return self.send_json(
                         {"ok": False,
                          "error": "brak aktywnej sesji do odwołania"}, 403)
-                app.sessions.revoke(session_id)
+                app.sessions.revoke(session_id, ip=self.client_ip)
                 app.sec_log("session_revoke", ip=self.client_ip, role=role,
                             scope="own")
                 return self.send_json({"ok": True, "revoked": 1})
@@ -1368,15 +1579,22 @@ def main(argv=None):
                     help="domyślnie UGV_OPERATOR_HOST lub 127.0.0.1; "
                          "poza loopback wymaga UGV_OPERATOR_TOKEN")
     ap.add_argument("--real", action="store_true", help="ROS 2 zamiast demo")
-    ap.add_argument("--data", default=os.environ.get("UGV_OPERATOR_DATA"),
-                    help="plik configu panelu (harmonogramy/ustawienia)")
-    ap.add_argument("--events-db",
-                    default=os.environ.get("UGV_OPERATOR_EVENTS_DB"),
-                    help="plik SQLite historii zdarzeń")
+    ap.add_argument("--data", default=None,
+                    help="plik configu panelu (domyślnie "
+                         "UGV_OPERATOR_DATA albo katalog stanu: "
+                         "UGV_STATE_DIR/XDG_STATE_HOME/ugv/"
+                         "~/.local/state/ugv, demo: podkatalog demo)")
+    ap.add_argument("--events-db", default=None,
+                    help="plik SQLite historii zdarzeń (domyślnie "
+                         "UGV_OPERATOR_EVENTS_DB albo katalog stanu)")
     args = ap.parse_args(argv)
     tokens = {role: os.environ.get(env, "") for role, env in (
         ("viewer", "UGV_VIEWER_TOKEN"), ("operator", "UGV_OPERATOR_TOKEN"),
         ("admin", "UGV_ADMIN_TOKEN"))}
+    try:
+        App._validate_role_tokens(tokens)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.real and not any(tokens.values()):
         ap.error("tryb REAL wymaga uwierzytelnienia także na loopback: "
                  "ustaw UGV_OPERATOR_TOKEN (i opcjonalnie "
@@ -1387,9 +1605,13 @@ def main(argv=None):
             token=next((t for t in tokens.values() if t), ""))
     except ValueError as exc:
         ap.error(str(exc))
-    APP = App(real=args.real, token=tokens["operator"],
-              viewer_token=tokens["viewer"], admin_token=tokens["admin"],
-              data_path=args.data, events_path=args.events_db)
+    try:
+        APP = App(real=args.real, token=tokens["operator"],
+                  viewer_token=tokens["viewer"],
+                  admin_token=tokens["admin"],
+                  data_path=args.data, events_path=args.events_db)
+    except ValueError as exc:
+        ap.error(str(exc))
     APP.start_background()  # demo tick + monitoring także w real
     roles = ",".join(r for r, t in tokens.items() if t) or \
         "brak (jawne DEMO, tylko loopback)"

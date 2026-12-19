@@ -7,16 +7,23 @@ Ustawienia panelu per kamera:
 
 Bezpieczeństwo połączeń do kamer:
 - Allowlista zarejestrowanych kamer: env UGV_CAMERA_ALLOWLIST =
-  "host:port,host2:port" (port opcjonalny = port schematu). Rzeczywiste
-  połączenie (bez wstrzykniętego opener-a testowego) do adresu spoza
-  allowlisty jest odrzucane; pusta allowlista = brak połączeń do kamer
-  (fail-closed), dopóki operator jej nie skonfiguruje.
-- Walidacja po DNS: nazwa z allowlisty musi rozwiązywać się na adres
-  prywatny/loopback/link-local albo adres jawnie wpisany na allowliście
-  (ochrona przed DNS-rebinding na adres publiczny). Dla HTTP połączenie
-  idzie na zwalidowany adres IP z nagłówkiem Host (brak drugiego
-  rozwiązania nazwy między walidacją a połączeniem); dla HTTPS nazwa
-  zostaje (walidacja certyfikatu).
+  "host:port,IP:port" (port opcjonalny przy IP = każdy port tej
+  kamery). Dla URL z nazwą wymagane są OBA wpisy: nazwa:port kamery
+  ORAZ konkretny, zarejestrowany adres IP tej kamery; dla URL z IP
+  wymagany jest wpis tego IP:port. Sama nazwa bez zarejestrowanego
+  IP nie wystarcza. Rzeczywiste połączenie (bez wstrzykniętego
+  opener-a testowego) do adresu spoza allowlisty jest odrzucane;
+  pusta allowlista = brak połączeń do kamer (fail-closed), dopóki
+  operator jej nie skonfiguruje.
+- Pinning po DNS: KAŻDY adres, na który nazwa się rozwiązuje, musi
+  być zarejestrowanym IP kamery — dowolny inny adres (także
+  prywatny/loopback, np. po zmianie DNS / DNS-rebinding) odrzuca
+  połączenie przed jego wykonaniem. Połączenie idzie zawsze na
+  przypięte zarejestrowane IP (brak drugiego rozwiązania nazwy
+  między walidacją a połączeniem), z nagłówkiem Host = nazwa kamery;
+  dla HTTPS dodatkowo SNI i weryfikacja certyfikatu odbywają się
+  dla nazwy kamery (nie dla IP), przy zachowanej pełnej weryfikacji
+  TLS. Proxy z env nie jest używane (nie omija pinningu).
 - Redirecty są odrzucane (3xx = błąd, także przy opener-ze testowym).
 - Poświadczenia wyłącznie z env, osobne per kamera:
   UGV_CAMERA1_USER/UGV_CAMERA1_PASS, UGV_CAMERA2_USER/UGV_CAMERA2_PASS
@@ -25,7 +32,8 @@ Bezpieczeństwo połączeń do kamer:
 - Parametry ONVIF/XML walidowane (akcja z tabeli, profil o ograniczonym
   alfabecie, escape XML), limity timeoutu i rozmiaru odpowiedzi.
 """
-import base64, ipaddress, os, re, socket, urllib.error, urllib.request
+import base64, http.client, ipaddress, os, re, socket, ssl
+import urllib.error, urllib.request
 from urllib.parse import urlparse, urlunparse
 from xml.sax.saxutils import escape as xml_escape
 
@@ -80,8 +88,13 @@ def parse_allowlist(raw=None, env=None):
                 raise ValueError(f"allowlista kamer: zły wpis {part!r}")
         elif part.count(":") == 1:
             host, port = part.rsplit(":", 1)
+        host = host.rstrip(".")  # cam.local. == cam.local
         if not host or any(c in host for c in " /@#?"):
             raise ValueError(f"allowlista kamer: zły host {part!r}")
+        try:  # kanoniczna postać IP (też IPv6) do porównań pinningu
+            host = str(ipaddress.ip_address(host))
+        except ValueError:
+            pass
         if port is not None:
             try:
                 port = int(port)
@@ -106,6 +119,25 @@ def _url_host_port(u):
 
 def _allowlist_match(host, port, entries):
     return any(host == h and (p is None or p == port) for h, p in entries)
+
+
+def _canonical_ip(host):
+    """Kanoniczny tekst IP albo None, gdy host jest nazwą."""
+    try:
+        return str(ipaddress.ip_address(str(host).rstrip(".")))
+    except ValueError:
+        return None
+
+
+def _registered_ips(entries, port):
+    """Konkretne IP zarejestrowane na allowliście dla portu kamery
+    (wpis IP bez portu = ten adres na porcie z wpisu nazwy)."""
+    out = set()
+    for host, entry_port in entries:
+        ip = _canonical_ip(host)
+        if ip is not None and (entry_port is None or entry_port == port):
+            out.add(ip)
+    return out
 
 
 def validate_url(url, what="URL", enforce_allowlist=False, env=None):
@@ -138,6 +170,12 @@ def validate_url(url, what="URL", enforce_allowlist=False, env=None):
             raise ValueError(
                 f"{what}: {host}:{port} poza allowlistą kamer "
                 "(UGV_CAMERA_ALLOWLIST)")
+        if _canonical_ip(host) is None and \
+                not _registered_ips(entries, port):
+            raise ValueError(
+                f"{what}: brak zarejestrowanego IP kamery {host}:{port} "
+                "na allowliście — dopisz konkretne IP kamery do "
+                "UGV_CAMERA_ALLOWLIST (sama nazwa nie wystarcza)")
     return url
 
 
@@ -178,47 +216,57 @@ def _resolve(host, port, resolver=None):
 
 
 def _check_allowlist_dns(url, env=None, resolver=None):
-    """Zwraca URL do połączenia (HTTP: zwalidowane IP + Host) albo
-    rzuca ValueError. Wywoływane przed każdym rzeczywistym połączeniem
-    oraz — gdy allowlista jest ustawiona — także przy opener-ze
-    testowym, żeby testy mockowały tę samą politykę."""
+    """Pinning kamery: zwraca (url_na_IP, host_header, pinned_ip,
+    tls_hostname) albo rzuca ValueError. Wywoływane przed każdym
+    rzeczywistym połączeniem oraz — gdy allowlista jest ustawiona —
+    także przy opener-ze testowym, żeby testy mockowały tę samą
+    politykę. DNS musi rozwiązywać się wyłącznie na zarejestrowane
+    IP kamery; dowolny inny adres (też prywatny) = odrzucenie."""
     entries = parse_allowlist(env=env)
     u = urlparse(url)
     host, port = _url_host_port(u)
+    host = host.rstrip(".")
     if not entries:
         raise ValueError("brak allowlisty kamer (UGV_CAMERA_ALLOWLIST) — "
                          "połączenia do kamer zablokowane (fail-closed)")
     if not _allowlist_match(host, port, entries):
         raise ValueError(f"kamera {host}:{port} poza allowlistą "
                          "(UGV_CAMERA_ALLOWLIST)")
-    try:
-        literal = ipaddress.ip_address(host)
-    except ValueError:
-        literal = None
+    literal = _canonical_ip(host)
     if literal is not None:
-        return url, None  # jawnie zarejestrowany adres IP
-    resolved = _resolve(host, port, resolver=resolver)
-    if not resolved:
-        raise ValueError(f"kamera {host}: DNS bez adresu")
-    allowed_ips = {h for h, p in entries if p is None or p == port}
-    for ip_text in resolved:
-        try:
-            ip = ipaddress.ip_address(ip_text)
-        except ValueError:
-            raise ValueError(f"kamera {host}: DNS zwrócił zły adres") \
-                from None
-        if ip_text in allowed_ips:
-            continue
-        if not (ip.is_private or ip.is_loopback or ip.is_link_local):
+        pinned = literal  # jawnie zarejestrowany adres IP:port
+    else:
+        registered = _registered_ips(entries, port)
+        if not registered:
             raise ValueError(
-                f"kamera {host}: DNS rozwiązuje się na adres publiczny "
-                f"{ip_text} (możliwy DNS-rebinding) — odrzucono")
-    if u.scheme == "http":
-        # Połączenie na zwalidowane IP; Host zachowuje nazwę kamery.
-        ip0 = resolved[0]
-        netloc = f"[{ip0}]:{port}" if ":" in ip0 else f"{ip0}:{port}"
-        return urlunparse(u._replace(netloc=netloc)), host
-    return url, None
+                f"kamera {host}:{port}: brak zarejestrowanego IP na "
+                "allowliście — dopisz konkretne IP kamery do "
+                "UGV_CAMERA_ALLOWLIST (sama nazwa nie wystarcza, "
+                "fail-closed)")
+        resolved = _resolve(host, port, resolver=resolver)
+        if not resolved:
+            raise ValueError(f"kamera {host}: DNS bez adresu")
+        pinned = None
+        for ip_text in resolved:
+            ip = _canonical_ip(ip_text)
+            if ip is None:
+                raise ValueError(f"kamera {host}: DNS zwrócił zły adres")
+            if ip not in registered:
+                raise ValueError(
+                    f"kamera {host}: DNS rozwiązuje się na "
+                    f"niezarejestrowany adres {ip} (zarejestrowane IP "
+                    "kamery są na allowliście; możliwa zmiana DNS / "
+                    "DNS-rebinding) — odrzucono")
+            if pinned is None:
+                pinned = ip
+    # Połączenie na przypięte IP; Host/SNI/weryfikacja TLS: nazwa.
+    netloc = f"[{pinned}]:{port}" if ":" in pinned else f"{pinned}:{port}"
+    default_port = 443 if u.scheme == "https" else 80
+    host_header = host if port == default_port else f"{host}:{port}"
+    if ":" in host and not host.startswith("["):
+        host_header = f"[{host}]" + ("" if port == default_port
+                                     else f":{port}")
+    return urlunparse(u._replace(netloc=netloc)), host_header, pinned, host
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -226,15 +274,61 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # 3xx wraca jako HTTPError, nie podążamy za nim
 
 
-def _real_opener():
-    return urllib.request.build_opener(_NoRedirect).open
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """TCP na przypięte IP, TLS (SNI + weryfikacja certyfikatu) dla
+    nazwy kamery. Kontekst domyślny = pełna weryfikacja certyfikatu
+    i hostname; pinning zmienia tylko adres TCP, nie tożsamość TLS."""
+
+    def __init__(self, pinned_ip, tls_hostname, port=443, timeout=None,
+                 context=None):
+        super().__init__(tls_hostname, port=port, timeout=timeout,
+                         context=context or ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+        self._tls_hostname = tls_hostname
+
+    def connect(self):
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port), self.timeout,
+            self.source_address)
+        if self._tunnel_host:  # proxy wyłączone w openerze; obronnie
+            self._tunnel()
+        self.sock = self._context.wrap_socket(
+            self.sock, server_hostname=self._tls_hostname)
 
 
-def _open_checked(req, timeout, opener, camera=None, env=None):
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_ip, tls_hostname, port):
+        super().__init__(context=ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+        self._tls_hostname = tls_hostname
+        self._port = port
+
+    def https_open(self, req):
+        return self.do_open(self._connection, req, context=self._context)
+
+    def _connection(self, host, timeout=None, context=None, **_kw):
+        return _PinnedHTTPSConnection(
+            self._pinned_ip, self._tls_hostname, port=self._port,
+            timeout=timeout, context=context)
+
+
+def _real_opener(pinned_ip=None, tls_hostname=None, port=None):
+    # Bez proxy z env: proxy omijałby pinning IP i widziałby poświadczenia.
+    handlers = [_NoRedirect, urllib.request.ProxyHandler({})]
+    if pinned_ip and tls_hostname:
+        handlers.append(_PinnedHTTPSHandler(
+            pinned_ip, tls_hostname, port or 443))
+    return urllib.request.build_opener(*handlers).open
+
+
+def _open_checked(req, timeout, opener, camera=None, env=None,
+                  pinned_ip=None, tls_hostname=None, port=None):
     """Wykonaj żądanie z limitami; zwraca kod HTTP albo rzuca
-    RuntimeError (redirect / za duża odpowiedź / błąd kamery)."""
+    RuntimeError (redirect / za duża odpowiedź / błąd kamery).
+    Rzeczywisty opener łączy się na pinned_ip (HTTPS: SNI/weryfikacja
+    dla tls_hostname)."""
     timeout = max(0.1, min(MAX_TIMEOUT_S, float(timeout)))
-    open_fn = opener or _real_opener()
+    open_fn = opener or _real_opener(pinned_ip, tls_hostname, port)
     try:
         with open_fn(req, timeout=timeout) as r:
             code = getattr(r, "status", 200)
@@ -279,12 +373,13 @@ def probe_url(url, timeout=2.0, opener=None, camera=None, env=None,
     if not url:
         return {"available": False, "configured": False,
                 "error": "brak adresu"}
+    pinned_ip = tls_hostname = None
     try:
         validate_url(url, "kamera")
         entries = parse_allowlist(env=env)
         if opener is None or entries:
-            target, host_header = _check_allowlist_dns(
-                url, env=env, resolver=resolver)
+            target, host_header, pinned_ip, tls_hostname = \
+                _check_allowlist_dns(url, env=env, resolver=resolver)
         else:
             target, host_header = url, None  # opener testowy, brak polityki
     except ValueError as exc:
@@ -294,12 +389,16 @@ def probe_url(url, timeout=2.0, opener=None, camera=None, env=None,
     headers = _headers(camera, env=env)
     if host_header:
         headers["Host"] = host_header
+    port = _url_host_port(urlparse(url))[1]
     last = None
     for method in ("HEAD", "GET"):
         req = urllib.request.Request(target, method=method, headers=headers)
+        req.ugv_pinned_ip = pinned_ip
+        req.ugv_tls_hostname = tls_hostname
         try:
             code = _open_checked(req, timeout, opener, camera=camera,
-                                 env=env)
+                                 env=env, pinned_ip=pinned_ip,
+                                 tls_hostname=tls_hostname, port=port)
             return {"available": code < 400, "configured": True,
                     "status": code}
         except urllib.error.HTTPError as exc:
@@ -371,10 +470,10 @@ def ptz_command(settings, camera, action, opener=None, timeout=3.0,
     target = _fill_template(url, action, pan, tilt, zoom) \
         if ptype == "http" else url
     entries = parse_allowlist(env=env)
-    host_header = None
+    host_header = pinned_ip = tls_hostname = None
     if opener is None or entries:
-        target, host_header = _check_allowlist_dns(
-            target, env=env, resolver=resolver)
+        target, host_header, pinned_ip, tls_hostname = \
+            _check_allowlist_dns(target, env=env, resolver=resolver)
     headers = _headers(camera, env=env)
     if host_header:
         headers["Host"] = host_header
@@ -387,8 +486,13 @@ def ptz_command(settings, camera, action, opener=None, timeout=3.0,
             target, data=_onvif_body(action, profile), method="POST",
             headers={**headers,
                      "Content-Type": "application/soap+xml; charset=utf-8"})
+    req.ugv_pinned_ip = pinned_ip
+    req.ugv_tls_hostname = tls_hostname
     try:
-        code = _open_checked(req, timeout, opener, camera=camera, env=env)
+        code = _open_checked(
+            req, timeout, opener, camera=camera, env=env,
+            pinned_ip=pinned_ip, tls_hostname=tls_hostname,
+            port=_url_host_port(urlparse(url))[1])
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"kamera PTZ odrzuciła komendę: HTTP {exc.code}") \
             from None

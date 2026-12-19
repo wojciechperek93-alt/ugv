@@ -1,16 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- SROS2 policy enclave ugv_perception: minimalne uprawnienia (CYBER-1). -->
+<!-- SROS2 enclave /ugv_perception (węzeł ugv_detection): tylko zdarzenia,
+     zero komend ruchu. -->
 <policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <enclaves>
     <enclave path="/ugv_perception">
       <profiles>
-        <profile ns="/" node="ugv_perception">
+        <profile ns="/" node="ugv_detection">
           <topics publish="ALLOW">
-        <topic>/ugv/events</topic>
-        <topic>/ugv/detection_status</topic>
+            <topic>/ugv/events</topic>
+            <topic>/ugv/detection_status</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
           </topics>
           <topics subscribe="ALLOW">
-        <topic>/camera/image_raw</topic>
+            <topic>/camera/image_raw</topic>
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
           </topics>
           <services reply="DENY"/>
           <services request="DENY"/>

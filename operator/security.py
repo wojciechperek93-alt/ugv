@@ -9,8 +9,12 @@ Trzy niezależne klocki, wszystkie stdlib i testowalne bez HTTP:
   Awaria dziennika NIGDY nie rzuca wyjątku do wywołującego — w
   szczególności nie może zablokować STOP.
 - SessionStore: krótkotrwałe sesje (domyślnie 15 min) wydawane w
-  zamian za token roli. W pamięci trzymany jest tylko SHA-256 id
-  sesji, więc wyciek stanu procesu nie daje używalnych sesji.
+  zamian za token roli (bootstrap). W pamięci trzymany jest tylko
+  SHA-256 id sesji, więc wyciek stanu procesu nie daje używalnych
+  sesji. Sesja jest wiązana z IP klienta i odciskiem (SHA-256)
+  tokenu roli, z którego powstała: rotacja tokenu unieważnia sesje
+  wydane na stary token, a rotacja sesji (nowy bootstrap z tokenem
+  przy starej sesji) atomowo odwołuje poprzednią.
 - LoginRateLimiter: limit nieudanych prób logowania per IP w oknie
   czasowym. Ta sama (błędna) próba powtarzana przez polling UI liczy
   się raz; różne zgadywane tokeny liczą się osobno.
@@ -61,14 +65,29 @@ def _env_int(env, name, default, lo, hi):
         return default
 
 
+def default_state_dir(env=None):
+    """Katalog stanu poza repo: UGV_STATE_DIR > XDG_STATE_HOME/ugv >
+    ~/.local/state/ugv > /var/lib/ugv (gdy brak HOME)."""
+    env = os.environ if env is None else env
+    explicit = env.get("UGV_STATE_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = env.get("XDG_STATE_HOME")
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / "ugv"
+    home = env.get("HOME")
+    if home and Path(home).is_absolute():
+        return Path(home) / ".local" / "state" / "ugv"
+    return Path("/var/lib/ugv")
+
+
 class SecurityLog:
     """Append-only JSONL z rotacją (rozmiar + liczba kopii), 0600."""
 
     def __init__(self, path=None, max_bytes=None, backups=None, env=None):
         env = os.environ if env is None else env
         self.path = Path(path or env.get("UGV_SECURITY_LOG") or
-                         Path.home() / ".local" / "share" / "ugv" /
-                         "security.jsonl")
+                         default_state_dir(env) / "security.jsonl")
         self.max_bytes = max_bytes if max_bytes is not None else _env_int(
             env, "UGV_SECURITY_LOG_MAX_BYTES", 1_000_000, 1024, 100_000_000)
         self.backups = backups if backups is not None else _env_int(
@@ -132,16 +151,25 @@ class SecurityLog:
 
 
 class SessionStore:
-    """Sesje w pamięci: id -> SHA-256, rola, wygaśnięcie, IP."""
+    """Sesje w pamięci: SHA-256(id) -> rola, wygaśnięcie, IP, odcisk
+    tokenu bootstrapu. Odcisk pozwala unieważnić sesje po rotacji
+    tokenu roli bez trzymania samego tokenu przy sesji."""
 
     def __init__(self, ttl_s=900):
         self.ttl_s = max(1, int(ttl_s))
-        self._sessions = {}  # sha256(id) -> {role, expires, ip}
+        self._sessions = {}  # sha256(id) -> {role, expires, ip, fingerprint}
         self._lock = threading.Lock()
 
     @staticmethod
     def _digest(session_id):
         return hashlib.sha256(str(session_id).encode()).hexdigest()
+
+    @staticmethod
+    def credential_fingerprint(credential):
+        """Odcisk tokenu roli do wiązania sesji (None = brak tokenu)."""
+        if not credential:
+            return None
+        return hashlib.sha256(str(credential).encode()).hexdigest()
 
     def _purge_locked(self, now):
         dead = [k for k, v in self._sessions.items()
@@ -150,31 +178,67 @@ class SessionStore:
             del self._sessions[k]
         return len(dead)
 
-    def create(self, role, ip=None):
+    def create(self, role, ip=None, fingerprint=None, replace_id=None):
+        """Nowa sesja; replace_id = atomowa rotacja: poprzednia sesja
+        jest odwoływana w tej samej operacji (brak okna, w którym
+        działają obie). Zwraca (session_id, expires)."""
+        if not role or not isinstance(role, str):
+            raise ValueError("sesja wymaga roli")
         session_id = secrets.token_urlsafe(32)
         expires = time.time() + self.ttl_s
         with self._lock:
             self._purge_locked(time.time())
+            if replace_id:
+                self._sessions.pop(self._digest(replace_id), None)
             self._sessions[self._digest(session_id)] = {
-                "role": role, "expires": expires, "ip": ip}
+                "role": role, "expires": expires, "ip": ip,
+                "fingerprint": fingerprint}
         return session_id, expires
 
-    def lookup(self, session_id):
-        """Rola aktywnej sesji albo None (brak/wygasła/odwołana)."""
+    def lookup_entry(self, session_id, ip=None):
+        """Kopia wpisu aktywnej sesji albo None (brak/wygasła/odwołana
+        albo inne IP niż przy bootstrapie, gdy oba znane)."""
         if not session_id:
             return None
         now = time.time()
         with self._lock:
             self._purge_locked(now)
             entry = self._sessions.get(self._digest(session_id))
-            return entry["role"] if entry else None
+            if entry is None:
+                return None
+            if ip is not None and entry.get("ip") is not None and \
+                    str(ip) != str(entry["ip"]):
+                return None
+            return dict(entry)
 
-    def revoke(self, session_id):
+    def lookup(self, session_id, ip=None):
+        """Rola aktywnej sesji albo None."""
+        entry = self.lookup_entry(session_id, ip=ip)
+        return entry["role"] if entry else None
+
+    def revoke(self, session_id, ip=None):
         if not session_id:
             return False
         with self._lock:
-            return self._sessions.pop(self._digest(session_id),
-                                      None) is not None
+            self._purge_locked(time.time())
+            entry = self._sessions.get(self._digest(session_id))
+            if entry is None:
+                return False
+            if ip is not None and entry.get("ip") is not None and \
+                    str(ip) != str(entry["ip"]):
+                return False
+            del self._sessions[self._digest(session_id)]
+            return True
+
+    def revoke_role(self, role):
+        """Odwołaj wszystkie sesje roli (rotacja/usunięcie jej tokenu)."""
+        with self._lock:
+            self._purge_locked(time.time())
+            dead = [k for k, v in self._sessions.items()
+                    if v["role"] == role]
+            for k in dead:
+                del self._sessions[k]
+            return len(dead)
 
     def revoke_all(self):
         with self._lock:

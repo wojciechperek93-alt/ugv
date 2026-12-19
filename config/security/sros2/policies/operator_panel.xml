@@ -1,21 +1,30 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- SROS2 policy enclave operator_panel: minimalne uprawnienia (CYBER-1). -->
+<!-- SROS2 enclave /operator_panel: teleop/misja/STOP + podgląd stanu.
+     Bez bezpośredniego /cmd_vel (AUTO należy do Nav2/misji). -->
 <policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <enclaves>
     <enclave path="/operator_panel">
       <profiles>
         <profile ns="/" node="operator_panel">
           <topics publish="ALLOW">
-        <topic>/cmd_vel_teleop</topic>
-        <topic>/ugv/stop_cmd</topic>
-        <topic>/ugv/mission_cmd</topic>
+            <topic>/cmd_vel_teleop</topic>
+            <topic>/ugv/stop_cmd</topic>
+            <topic>/ugv/mission_cmd</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
           </topics>
           <topics subscribe="ALLOW">
-        <topic>/ugv/status</topic>
-        <topic>/ugv/mission_status</topic>
-        <topic>/ugv/events</topic>
-        <topic>/battery_state</topic>
-        <topic>/map</topic>
+            <topic>/ugv/status</topic>
+            <topic>/ugv/mission_status</topic>
+            <topic>/ugv/events</topic>
+            <topic>/ugv/link_status</topic>
+            <topic>/ugv/detection_status</topic>
+            <topic>/battery_state</topic>
+            <topic>/map</topic>
+            <topic>/odom_filtered</topic>
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/clock</topic>
           </topics>
           <services reply="DENY"/>
           <services request="DENY"/>

@@ -79,7 +79,10 @@ def test_roles_sessions_and_hardening(tmp):
         assert "failed_logins" in st["security"]
         assert c.json("/api/teleop", "POST",
                       {"throttle": 0.5, "steer": 0}, tok(VIEW))[0] == 403
-        assert c.json("/api/stop", "POST", {}, tok(VIEW))[0] == 403
+        # STOP działa zawsze, także bez sesji i z rolą viewer (A2)
+        assert c.json("/api/stop", "POST", {}, tok(VIEW))[0] == 200
+        assert c.json("/api/stop", "POST", {})[0] == 200
+        assert c.json("/api/stop/reset", "POST", {}, tok(OPER))[0] == 200
         # operator steruje, ale nie zmienia ustawień admina
         assert c.json("/api/teleop", "POST",
                       {"throttle": 0, "steer": 0,
@@ -150,14 +153,20 @@ def test_roles_sessions_and_hardening(tmp):
         assert c.json("/api/settings", "POST", None, tok(ADMIN),
                       raw=big)[0] == 413
 
-        # świeżość komend: stara/przyszła odrzucona, świeża (ms) OK
+        # świeżość komend: stara/przyszła odrzucona, świeża (ms) OK;
+        # ruch niezerowy tylko z sesją (sam token = session_required)
+        _, _, fresh_sess = c.json("/api/session", "POST", {}, tok(OPER))
+        fresh_sh = {"X-UGV-Session": fresh_sess["session_id"]}
+        code, _, denied = c.json("/api/teleop", "POST",
+                                 {"throttle": 0.5, "steer": 0}, tok(OPER))
+        assert code == 403 and denied["session_required"] is True
         now = time.time()
         assert c.json("/api/teleop", "POST",
                       {"throttle": 0.5, "steer": 0, "ts": now - 10},
-                      tok(OPER))[0] == 409
+                      fresh_sh)[0] == 409
         assert c.json("/api/teleop", "POST",
                       {"throttle": 0.5, "steer": 0, "ts": now + 10},
-                      tok(OPER))[0] == 409
+                      fresh_sh)[0] == 409
         assert c.json("/api/mission", "POST",
                       {"action": "pause", "ts": now - 10},
                       tok(OPER))[0] == 409
@@ -192,6 +201,11 @@ def test_real_requires_auth_demo_implicit():
         def status(self):
             return {"available": False, "demo": False}
 
+        def stop(self):
+            self.stop_latch = True
+            return {"published": True, "confirmed": True,
+                    "stop_latch": True}
+
     with tempfile.TemporaryDirectory() as tmp:
         app = server.App(real=True, adapter=FakeAdapter(), token="",
                          viewer_token="", admin_token="",
@@ -201,7 +215,10 @@ def test_real_requires_auth_demo_implicit():
         c = Client(app)
         try:
             assert c.json("/api/status")[0] == 403
-            assert c.json("/api/stop", "POST", {})[0] == 403
+            # STOP zawsze, także bez sesji/tokenu w REAL (A2)
+            assert c.json("/api/stop", "POST", {})[0] == 200
+            assert c.json("/api/teleop", "POST",
+                          {"throttle": 0.5, "steer": 0})[0] == 403
         finally:
             c.close(); app.close()
     # start REAL bez tokenów = odmowa
@@ -302,7 +319,7 @@ def test_ptz_allowlist_dns_redirect(tmp):
                 "ptz1_url": "http://cam.local/ptz?action={action}"}
     try:
         os.environ["UGV_CAMERA_ALLOWLIST"] = \
-            "cam.local:80,192.168.1.50:8080"
+            "cam.local:80,192.168.1.50:80"
         os.environ["UGV_CAMERA1_USER"] = "cam1user"
         os.environ["UGV_CAMERA1_PASS"] = "cam1pass-secret"
         os.environ.pop("UGV_PTZ_USER", None)
@@ -448,6 +465,353 @@ console.log("cyber2 UI JS XSS: OK");
     print(p.stdout.strip())
 
 
+def test_no_admin_and_identical_tokens(tmp):
+    # brak admina = brak operacji admina; operator nie dziedziczy
+    app = make_app(tmp, admin_token="")
+    c = Client(app)
+    try:
+        assert app.role_satisfies("operator", "admin") is False
+        assert app.role_satisfies("admin", "admin") is True
+        assert app.role_satisfies("operator", "operator") is True
+        assert c.json("/api/settings", "POST", {"name": "x"},
+                      tok(OPER))[0] == 403
+        _, _, sess = c.json("/api/session", "POST", {}, tok(OPER))
+        sh = {"X-UGV-Session": sess["session_id"]}
+        assert c.json("/api/settings", "POST", {"name": "x"}, sh)[0] == 403
+        assert c.json("/api/sessions", "DELETE", headers=tok(OPER))[0] == 403
+        assert c.json("/api/sessions", "DELETE", headers=sh)[0] == 403
+        code, _, st = c.json("/api/status", headers=tok(OPER))
+        assert code == 200 and st["security"]["admin_configured"] is False
+    finally:
+        c.close(); app.close()
+    # identyczne tokeny ról: błąd konfiguracji (fail-closed)
+    for kw in ({"token": "same", "viewer_token": "same"},
+               {"token": "same", "admin_token": "same"},
+               {"viewer_token": "same", "admin_token": "same"}):
+        try:
+            make_app(tmp, **kw)
+            raise AssertionError(f"identyczne tokeny przeszły: {kw}")
+        except ValueError as exc:
+            assert "identyczne" in str(exc)
+    # identyczne tokeny z env: start procesu odrzucony
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("UGV_")}
+    env.update({"UGV_OPERATOR_TOKEN": "same-token",
+                "UGV_ADMIN_TOKEN": "same-token",
+                "UGV_STATE_DIR": str(Path(tmp) / "state")})
+    p = subprocess.run([sys.executable, str(ROOT / "operator/server.py"),
+                        "--port", "0"],
+                       capture_output=True, text=True, timeout=10, env=env)
+    assert p.returncode != 0 and "identyczne" in p.stderr, p.stderr
+    print("a2 brak-admina/identyczne-tokeny: OK")
+
+
+def test_motion_session_stop_always(tmp):
+    app = make_app(tmp)
+    c = Client(app)
+    try:
+        # sam token: ruch odrzucony, pojazd/misja bez zmian
+        code, _, r = c.json("/api/teleop", "POST",
+                            {"throttle": 0.5, "steer": 0}, tok(OPER))
+        assert code == 403 and r["session_required"] is True, r
+        code, _, r = c.json("/api/mission", "POST", {"action": "start"},
+                            tok(OPER))
+        assert code == 403 and r["session_required"] is True, r
+        assert app.vehicle.mission["state"] == "idle"
+        # akcje zatrzymujące/planowanie z tokenem operatora działają
+        assert c.json("/api/mission", "POST", {"action": "pause"},
+                      tok(OPER))[0] == 200
+        # sesja operatora: ruch działa; resume też tylko z sesją
+        _, _, sess = c.json("/api/session", "POST", {}, tok(OPER))
+        sh = {"X-UGV-Session": sess["session_id"]}
+        assert c.json("/api/teleop", "POST",
+                      {"throttle": 0.5, "steer": 0}, sh)[0] == 200
+        assert c.json("/api/teleop", "POST",
+                      {"throttle": 0, "steer": 0}, sh)[0] == 200
+        assert c.json("/api/mission", "POST", {"action": "start"},
+                      sh)[0] == 200
+        assert c.json("/api/mission", "POST", {"action": "pause"},
+                      tok(OPER))[0] == 200
+        assert c.json("/api/mission", "POST", {"action": "resume"},
+                      tok(OPER))[0] == 403
+        assert c.json("/api/mission", "POST", {"action": "resume"},
+                      sh)[0] == 200
+        # sesja viewer nie rusza; token admina bez sesji też nie
+        _, _, vsess = c.json("/api/session", "POST", {}, tok(VIEW))
+        assert c.json("/api/teleop", "POST",
+                      {"throttle": 0.5, "steer": 0},
+                      {"X-UGV-Session": vsess["session_id"]})[0] == 403
+        code, _, r = c.json("/api/teleop", "POST",
+                            {"throttle": 0.5, "steer": 0}, tok(ADMIN))
+        assert code == 403 and r["session_required"] is True
+        # STOP zawsze: bez auth, zły token, zła sesja, viewer
+        for headers in (None, tok("zly"), tok(VIEW),
+                        {"X-UGV-Session": "nie-ma-takiej"}):
+            assert c.json("/api/stop", "POST", {}, headers)[0] == 200
+            assert app.vehicle.stop_latch is True
+        # teleop zerowy zawsze (jak STOP), ruch przy zatrzasku nie
+        assert c.json("/api/teleop", "POST",
+                      {"throttle": 0, "steer": 0})[0] == 200
+        assert c.json("/api/teleop", "POST",
+                      {"throttle": 0.5, "steer": 0}, sh)[0] == 403
+        assert c.json("/api/stop/reset", "POST", {}, tok(OPER))[0] == 200
+    finally:
+        c.close(); app.close()
+    print("a2 ruch-tylko-sesja/STOP-zawsze: OK")
+
+
+def test_session_bootstrap_rotation_revocation(tmp):
+    app = make_app(tmp)
+    c = Client(app)
+    try:
+        _, _, s1 = c.json("/api/session", "POST", {}, tok(OPER))
+        sh1 = {"X-UGV-Session": s1["session_id"]}
+        assert s1["rotated"] is False
+        # rotacja: token + stara sesja -> nowa, stara odwołana atomowo
+        code, _, s2 = c.json("/api/session", "POST", {},
+                             {**tok(OPER), **sh1})
+        assert code == 200 and s2["rotated"] is True, s2
+        sh2 = {"X-UGV-Session": s2["session_id"]}
+        assert c.json("/api/status", headers=sh1)[0] == 403
+        assert c.json("/api/status", headers=sh2)[0] == 200
+        # zły token nie odwołuje istniejącej sesji
+        assert c.json("/api/session", "POST", {},
+                      {**tok("zly"), **sh2})[0] == 403
+        assert c.json("/api/status", headers=sh2)[0] == 200
+        # token innej roli nie rotuje cudzej sesji
+        _, _, s3 = c.json("/api/session", "POST", {},
+                          {**tok(VIEW), **sh2})
+        assert s3["role"] == "viewer" and s3["rotated"] is False
+        assert c.json("/api/status", headers=sh2)[0] == 200
+        # wiązanie IP sesji
+        assert app.authenticate(sh2, client_ip="192.168.1.99")["role"] \
+            is None
+        assert app.authenticate(sh2, client_ip="127.0.0.1")["role"] \
+            == "operator"
+        # rotacja tokenu operatora odwołuje jego sesje, nie viewer
+        revoked = app.rotate_tokens(operator_token="oper-tok-2")
+        assert revoked >= 1
+        assert c.json("/api/status", headers=sh2)[0] == 403
+        assert c.json("/api/status", headers={
+            "X-UGV-Session": s3["session_id"]})[0] == 200
+        assert c.json("/api/session", "POST", {}, tok(OPER))[0] == 403
+        _, _, s4 = c.json("/api/session", "POST", {}, tok("oper-tok-2"))
+        sh4 = {"X-UGV-Session": s4["session_id"]}
+        assert c.json("/api/status", headers=sh4)[0] == 200
+        # rotacja na identyczny token admina: błąd, sesja zostaje
+        try:
+            app.rotate_tokens(operator_token=ADMIN)
+            raise AssertionError("rotacja na identyczny token przeszła")
+        except ValueError:
+            pass
+        assert c.json("/api/status", headers=sh4)[0] == 200
+        # bezpośrednia zmiana tokenu też unieważnia sesje (odcisk)
+        app.token = "oper-tok-3"
+        assert c.json("/api/status", headers=sh4)[0] == 403
+        assert c.json("/api/session", "POST", {},
+                      tok("oper-tok-3"))[0] == 200
+    finally:
+        c.close(); app.close()
+    # demo bez tokenów: bootstrap sesji operatora z loopback + ruch
+    with tempfile.TemporaryDirectory() as tmp2:
+        app = server.App(real=False, token="", viewer_token="",
+                         admin_token="",
+                         data_path=Path(tmp2) / "d.json",
+                         events_path=Path(tmp2) / "e.db")
+        c = Client(app)
+        try:
+            code, _, sess = c.json("/api/session", "POST", {})
+            assert code == 200 and sess["role"] == "operator", sess
+            assert c.json("/api/teleop", "POST",
+                          {"throttle": 0.5, "steer": 0},
+                          {"X-UGV-Session": sess["session_id"]})[0] == 200
+            assert c.json("/api/stop", "POST", {})[0] == 200
+        finally:
+            c.close(); app.close()
+    print("a2 bootstrap/rotacja/odwołanie sesji: OK")
+
+
+def test_state_dir_paths(tmp):
+    # rozdzielczość katalogu stanu
+    assert server.resolve_state_dir(
+        {"UGV_STATE_DIR": "/srv/ugv"}, real=True) == Path("/srv/ugv")
+    assert server.resolve_state_dir(
+        {"UGV_STATE_DIR": "/srv/ugv"}, real=False) == Path("/srv/ugv")
+    assert server.resolve_state_dir(
+        {"XDG_STATE_HOME": "/xdg"}, real=True) == Path("/xdg/ugv")
+    assert server.resolve_state_dir(
+        {"XDG_STATE_HOME": "/xdg"}, real=False) == Path("/xdg/ugv/demo")
+    assert server.resolve_state_dir(
+        {"HOME": "/home/op"}, real=True) == \
+        Path("/home/op/.local/state/ugv")
+    assert server.resolve_state_dir(
+        {"HOME": "/home/op", "XDG_STATE_HOME": "relative"},
+        real=True) == Path("/home/op/.local/state/ugv")
+    assert server.resolve_state_dir({}, real=True) == Path("/var/lib/ugv")
+    repo_files = [ROOT / "operator/data.json", ROOT / "operator/events.db"]
+    before = [(f.stat().st_mtime_ns, f.stat().st_size)
+              if f.exists() else None for f in repo_files]
+
+    class FakeAdapter:
+        stop_latch = False
+
+        def status(self):
+            return {"available": False, "demo": False}
+
+    # REAL bez jawnych ścieżek: state dir z env, nic w repo
+    state = Path(tmp) / "state"
+    app = server.App(real=True, adapter=FakeAdapter(),
+                     env={"UGV_STATE_DIR": str(state),
+                          "UGV_OPERATOR_TOKEN": OPER,
+                          "UGV_ADMIN_TOKEN": ADMIN})
+    try:
+        assert app.data_path == state / "data.json"
+        assert app.events_path == state / "events.db"
+        assert app.security_log.path == state / "security.jsonl"
+        assert (state / "events.db").exists()
+        app.save()
+        assert (state / "data.json").exists()
+        assert app.sec_log("command", command="stop") is True
+        assert (state / "security.jsonl").exists()
+    finally:
+        app.close()
+    # DEMO bez env ścieżek: ~/.local/state/ugv/demo
+    home = Path(tmp) / "home"
+    app = server.App(real=False, token="", viewer_token="",
+                     admin_token="", env={"HOME": str(home)})
+    try:
+        demo_state = home / ".local/state/ugv/demo"
+        assert app.data_path == demo_state / "data.json"
+        assert app.events_path == demo_state / "events.db"
+        assert (demo_state / "events.db").exists()
+        app.save()
+        assert (demo_state / "data.json").exists()
+    finally:
+        app.close()
+    after = [(f.stat().st_mtime_ns, f.stat().st_size)
+             if f.exists() else None for f in repo_files]
+    assert before == after, "domyślne ścieżki zapisały coś w repo"
+    print("a2 ścieżki stanu poza repo: OK")
+
+
+def test_ptz_pinned_ip_tls(tmp):
+    saved = {k: os.environ.get(k) for k in ("UGV_CAMERA_ALLOWLIST",)}
+    calls = []
+
+    class Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def read(self, n=-1):
+            return b"ok"
+
+        def geturl(self):
+            return calls[-1].full_url
+
+    def opener(req, timeout=None):
+        calls.append(req)
+        return Resp()
+
+    settings = {"ptz1_type": "http",
+                "ptz1_url": "http://cam.local/ptz?action={action}"}
+    try:
+        os.environ["UGV_CAMERA_ALLOWLIST"] = \
+            "cam.local:80,192.168.1.50:80"
+        # DNS na inny adres prywatny (niezarejestrowany): odrzucone
+        for resolved in (["192.168.1.51"], ["10.0.0.5"],
+                         ["192.168.1.50", "192.168.1.51"]):
+            before = len(calls)
+            try:
+                ptz_mod.ptz_command(settings, 1, "left", opener=opener,
+                                    resolver=lambda h, p, r=resolved: r)
+                raise AssertionError(f"DNS {resolved} przeszedł")
+            except ValueError:
+                pass
+            assert len(calls) == before
+        # zmiana DNS między wywołaniami: najpierw OK, potem odrzucone
+        answers = iter([["192.168.1.50"], ["192.168.1.99"]])
+        ptz_mod.ptz_command(settings, 1, "left", opener=opener,
+                            resolver=lambda h, p: next(answers))
+        try:
+            ptz_mod.ptz_command(settings, 1, "left", opener=opener,
+                                resolver=lambda h, p: next(answers))
+            raise AssertionError("zmiana DNS przeszła")
+        except ValueError:
+            pass
+        # wpis IP bez portu też rejestruje adres; IPv6 pinning działa
+        os.environ["UGV_CAMERA_ALLOWLIST"] = "cam.local:80,192.168.1.50"
+        ptz_mod.ptz_command(settings, 1, "left", opener=opener,
+                            resolver=lambda h, p: ["192.168.1.50"])
+        os.environ["UGV_CAMERA_ALLOWLIST"] = "cam.local:80,[fd00::50]:80"
+        ptz_mod.ptz_command(settings, 1, "left", opener=opener,
+                            resolver=lambda h, p: ["fd00::50"])
+        assert calls[-1].full_url.startswith("http://[fd00::50]:80/")
+        # sama nazwa bez zarejestrowanego IP: fail-closed
+        os.environ["UGV_CAMERA_ALLOWLIST"] = "cam.local:80"
+        try:
+            ptz_mod.ptz_command(settings, 1, "left", opener=opener,
+                                resolver=lambda h, p: ["192.168.1.50"])
+            raise AssertionError("nazwa bez IP przeszła")
+        except ValueError as exc:
+            assert "zarejestrowanego IP" in str(exc)
+        try:
+            ptz_mod.validate_url("http://cam.local/x",
+                                 enforce_allowlist=True)
+            raise AssertionError("validate_url bez IP przeszedł")
+        except ValueError:
+            pass
+        # HTTPS: połączenie na przypięte IP, Host/SNI = nazwa kamery
+        os.environ["UGV_CAMERA_ALLOWLIST"] = \
+            "cam.local:443,192.168.1.50:443"
+        https = {"ptz1_type": "http",
+                 "ptz1_url": "https://cam.local/ptz?action={action}"}
+        ptz_mod.ptz_command(https, 1, "left", opener=opener,
+                            resolver=lambda h, p: ["192.168.1.50"])
+        req = calls[-1]
+        assert req.full_url.startswith("https://192.168.1.50:443/"), \
+            req.full_url
+        assert req.get_header("Host") == "cam.local"
+        assert req.ugv_pinned_ip == "192.168.1.50"
+        assert req.ugv_tls_hostname == "cam.local"
+        # połączenie TLS: TCP na IP, SNI/weryfikacja dla nazwy
+        import socket as socket_mod
+        import ssl as ssl_mod
+        conn = ptz_mod._PinnedHTTPSConnection(
+            "192.168.1.50", "cam.local", port=443, timeout=2)
+        assert conn._context.check_hostname is True
+        assert conn._context.verify_mode != ssl_mod.CERT_NONE
+        seen = {}
+
+        class FakeContext:
+            def wrap_socket(self, sock, server_hostname=None):
+                seen["server_hostname"] = server_hostname
+                return sock
+
+        conn._context = FakeContext()
+        real_create = socket_mod.create_connection
+        socket_mod.create_connection = \
+            lambda addr, timeout=None, source=None: \
+            seen.setdefault("addr", addr) or object()
+        try:
+            conn.connect()
+        finally:
+            socket_mod.create_connection = real_create
+        assert seen["addr"] == ("192.168.1.50", 443), seen
+        assert seen["server_hostname"] == "cam.local", seen
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    print("a2 ptz pinning IP/TLS SNI: OK")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_roles_sessions_and_hardening(tmp)
@@ -460,6 +824,16 @@ def main():
         test_ptz_allowlist_dns_redirect(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         test_ui_xss_and_session(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        test_no_admin_and_identical_tokens(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        test_motion_session_stop_always(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        test_session_bootstrap_rotation_revocation(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        test_state_dir_paths(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        test_ptz_pinned_ip_tls(tmp)
     print("cyber2: OK")
 
 

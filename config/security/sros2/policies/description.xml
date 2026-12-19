@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SROS2 enclave /description (robot_state_publisher z
+     description.launch.py): URDF + TF statyczne czujników/bazy. -->
+<policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <enclaves>
+    <enclave path="/description">
+      <profiles>
+        <profile ns="/" node="robot_state_publisher">
+          <topics publish="ALLOW">
+            <topic>/robot_description</topic>
+            <topic>/tf</topic>
+            <topic>/tf_static</topic>
+            <topic>/rosout</topic>
+            <topic>/parameter_events</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/joint_states</topic>
+            <topic>/clock</topic>
+          </topics>
+          <services reply="DENY"/>
+          <services request="DENY"/>
+          <actions reply="DENY"/>
+          <actions request="DENY"/>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

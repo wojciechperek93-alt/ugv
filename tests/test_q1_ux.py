@@ -262,7 +262,7 @@ def test_app_api():
         code, bad = req("/api/settings",
                         {"ptz1_type": "http",
                          "ptz1_url": "http://u:p@cam/ptz"})
-        assert code == 400
+        assert code in (400, 403)  # admin wymagany / walidacja URL
         code, bad = req("/api/ptz", {"camera": 1, "action": "left"})
         assert code == 400  # nieskonfigurowane = jawny błąd
         print("q1 app API alerts/map/diagnostics/ptz: OK")

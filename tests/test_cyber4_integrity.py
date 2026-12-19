@@ -1,9 +1,117 @@
 #!/usr/bin/env python3
-"""CYBER-4: SBOM, skan sekretów, manifest, update guard."""
-import json, pathlib, sys, tempfile
+"""CYBER-4: SBOM, skan sekretów, podpisany manifest, update guard."""
+import json, math, os, pathlib, sys, tempfile, time
 ROOT=pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0,str(ROOT/"scripts"))
 import generate_sbom, scan_secrets, verify_release, update_guard
+
+KEY="testowy-klucz-hmac-do-manifestu-0123456789"
+
+def good_state(now):
+    return {"source":"esp32","timestamp":now,"armed":False,
+            "stop_latch":True,"state":"DISARMED","speed":0.0}
+
+def test_update_guard(now):
+    assert update_guard.allowed(good_state(now),now=now)[0] is True
+    assert update_guard.allowed({**good_state(now),"source":"bridge",
+        "state":"ESTOP","speed":0.01},now=now)[0] is True
+    # sam zatrzask STOP nie wystarcza (regresja A3)
+    assert update_guard.allowed({"stop_latch":True},now=now)[0] is False
+    assert update_guard.allowed({"armed":True,"stop_latch":True},now=now)[0] is False
+    assert update_guard.allowed({"armed":False,"stop_latch":False},now=now)[0] is False
+    bad=[{**good_state(now),"armed":True},
+         {**good_state(now),"stop_latch":False},
+         {**good_state(now),"state":"ARMED"},
+         {**good_state(now),"state":"STOPPED"},
+         {**good_state(now),"state":""},
+         {**good_state(now),"source":"panel"},
+         {**good_state(now),"source":None},
+         {**good_state(now),"timestamp":now-60},          # stale
+         {**good_state(now),"timestamp":now+60},          # przyszłość
+         {**good_state(now),"timestamp":float("nan")},
+         {**good_state(now),"speed":1.5},                 # w ruchu
+         {**good_state(now),"speed":float("nan")},
+         {**good_state(now),"speed":None},
+         {**good_state(now),"fault":True}]
+    for key in ("source","timestamp","armed","stop_latch","state","speed"):
+        s=good_state(now); del s[key]; bad.append(s)
+    for s in bad:
+        assert update_guard.allowed(s,now=now)[0] is False, s
+    # age_s zamiast timestamp; stary age_s odrzucany
+    s=good_state(now); del s["timestamp"]; s["age_s"]=1.0
+    assert update_guard.allowed(s,now=now)[0] is True
+    s["age_s"]=60.0
+    assert update_guard.allowed(s,now=now)[0] is False
+    # postój potwierdzony RPM wszystkich kół; jedno koło w ruchu = odmowa
+    s=good_state(now); del s["speed"]
+    s.update(rpm_fl=0,rpm_fr=0,rpm_rl=0,rpm_rr=0)
+    assert update_guard.allowed(s,now=now)[0] is True
+    s["rpm_rr"]=120
+    assert update_guard.allowed(s,now=now)[0] is False
+
+def test_verify_release():
+    # pusty manifest = błąd (kontrakt: niepusta lista błędów)
+    assert verify_release.verify({"files":{}},key=KEY)
+    assert verify_release.verify({},key=KEY)
+    assert verify_release.verify(None,key=KEY)
+    with tempfile.TemporaryDirectory() as d:
+        root=pathlib.Path(d)
+        (root/"VERSION").write_text("9.9.9\n")
+        (root/"a.txt").write_text("alfa\n")
+        (root/"sub").mkdir(); (root/"sub"/"b.txt").write_text("beta\n")
+        m=verify_release.manifest(root=root,key=KEY)
+        assert m["signature"].startswith("hmac-sha256:")
+        assert verify_release.verify(m,key=KEY,root=root)==[]
+        # klucz z pliku (poza korzeniem wydania) i z env
+        with tempfile.NamedTemporaryFile("w",delete=False) as f:
+            f.write(KEY+"\n"); kf=pathlib.Path(f.name)
+        try:
+            assert verify_release.verify(m,key_file=str(kf),root=root)==[]
+        finally:
+            kf.unlink()
+        old=os.environ.get(verify_release.KEY_ENV)
+        os.environ[verify_release.KEY_ENV]=KEY
+        try:
+            assert verify_release.verify(m,root=root)==[]
+            # brak klucza = odmowa, także dla poprawnie podpisanego
+            del os.environ[verify_release.KEY_ENV]
+            assert verify_release.verify(m,root=root)
+        finally:
+            if old is None: os.environ.pop(verify_release.KEY_ENV,None)
+            else: os.environ[verify_release.KEY_ENV]=old
+        # zły klucz / zły podpis
+        assert verify_release.verify(m,key="inny-klucz-hmac-0123456789abcdef",root=root)
+        m_bad=json.loads(json.dumps(m)); m_bad["signature"]="hmac-sha256:"+"0"*64
+        assert verify_release.verify(m_bad,key=KEY,root=root)
+        # brak podpisu
+        m_unsigned=json.loads(json.dumps(m)); m_unsigned["signature"]=None
+        assert verify_release.verify(m_unsigned,key=KEY,root=root)
+        # zmieniony artefakt
+        (root/"a.txt").write_text("zmieniony\n")
+        assert "a.txt" in verify_release.verify(m,key=KEY,root=root)
+        (root/"a.txt").write_text("alfa\n")
+        # zmieniona lista: usunięty wpis (artefakt poza manifestem + podpis)
+        m_cut=json.loads(json.dumps(m)); del m_cut["files"]["a.txt"]
+        errs=verify_release.verify(m_cut,key=KEY,root=root)
+        assert errs and any("a.txt" in e for e in errs), errs
+        # dopisany wpis / brakujący artefakt
+        m_extra=json.loads(json.dumps(m)); m_extra["files"]["brak.txt"]="0"*64
+        assert verify_release.verify(m_extra,key=KEY,root=root)
+        # nowy artefakt na dysku poza manifestem
+        (root/"nowy.txt").write_text("nowy\n")
+        errs=verify_release.verify(m,key=KEY,root=root)
+        assert any("nowy.txt" in e for e in errs), errs
+        (root/"nowy.txt").unlink()
+        # pusta lista nawet z podpisem jest błędem; podpisać jej nie wolno
+        try:
+            verify_release.sign_manifest({"version":"1","files":{}},key=KEY)
+            raise AssertionError("pusty manifest podpisany")
+        except ValueError:
+            pass
+        # ścieżka uciekająca z korzenia
+        m_trav=json.loads(json.dumps(m)); m_trav["files"]["../x"]="0"*64
+        assert verify_release.verify(m_trav,key=KEY,root=root)
+
 def main():
     sbom=generate_sbom.main(out="/tmp/ugv-sbom-test.json")
     assert sbom["components"] and sbom["metadata"]["component"]["name"]=="ugv"
@@ -12,12 +120,11 @@ def main():
         assert scan_secrets.scan(d), "atrapa sekretu wykryta"
         p.write_text("token = os.environ.get('X')\n")
         assert not scan_secrets.scan(d)
-    m=verify_release.manifest(); assert not verify_release.verify(m)
-    m2=json.loads(json.dumps(m)); k=next(iter(m2["files"])); m2["files"][k]="0"*64
-    assert verify_release.verify(m2)==[k]
-    assert update_guard.allowed({"armed":True,"stop_latch":True})[0] is False
-    assert update_guard.allowed({"armed":False,"stop_latch":False})[0] is False
-    assert update_guard.allowed({"armed":False,"stop_latch":True,"state":"DISARMED"})[0] is True
+    # manifest repo: niepusty; pełna weryfikacja na temp korzeniu powyżej
+    # (repo może być równolegle edytowane przez inne części poprawek)
+    assert verify_release.manifest(key=KEY)["files"]
+    test_update_guard(time.time())
+    test_verify_release()
     ci=(ROOT/"docs/ci-workflow.yml").read_text()
     assert "permissions:" in ci and "contents: read" in ci
     assert "scan_secrets" in ci and "generate_sbom" in ci

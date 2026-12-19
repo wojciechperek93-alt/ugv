@@ -87,6 +87,9 @@ def test_real_fake_adapter(tmp):
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     tok = {"X-UGV-Token": "sekret-test"}
+    code, sess = call(base, "/api/session", {}, tok)
+    assert code == 200 and sess["session_id"], (code, sess)
+    tok = {"X-UGV-Session": sess["session_id"]}
     try:
         # autoryzacja: 403 bez tokenu i ze złym, 200 z nagłówkiem/Bearer
         code, body = call(base, "/api/status")

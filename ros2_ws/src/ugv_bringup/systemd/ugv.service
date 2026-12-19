@@ -1,6 +1,22 @@
 # Instalacja: patrz ros2_ws/INSTALACJA_SBC.md (cp do /etc/systemd/system/,
 # daemon-reload, enable --now). Dostosuj User/ścieżki/ROS_DISTRO do SBC:
 # Ubuntu 22.04 -> humble, 24.04 -> jazzy.
+#
+# Profil chroniony SROS2 (CYBER-1, fail-closed): ExecStartPre sprawdza
+# keystore i artefakty wszystkich enclave; brak kluczy = usługa nie
+# startuje = brak sterowania. Keystore provisionowany POZA repo w
+# /etc/ugv/sros2_keystore (0700, właściciel ugv; pod ProtectSystem=
+# strict jest tylko do odczytu). Dane runtime: /var/lib/ugv
+# (StateDirectory), logi ROS: /var/log/ugv/ros (LogsDirectory) —
+# home i repo są read-only, nic nie pisze do ~/.ros ani do repo.
+# Opcje uruchomienia (enable_*, potwierdzenie maski keepout) wyłącznie
+# w /etc/ugv/ugv.env (chmod 600), np.:
+#   UGV_ENABLE_SENSORS=true
+#   UGV_ENABLE_NAVIGATION=true
+#   UGV_ENABLE_MISSIONS=true
+#   UGV_ENABLE_DETECTION=true
+#   UGV_KEEPOUT_CONFIRMED=true   # dopiero po weryfikacji maski/polygonu;
+#                                # brak/false = Nav2 bez autostartu = brak AUTO
 [Unit]
 Description=UGV ROS 2 bringup (most ESP32 + EKF + opis)
 After=network-online.target
@@ -13,7 +29,19 @@ SupplementaryGroups=dialout
 WorkingDirectory=/home/ugv/ugv/ros2_ws
 Environment=ROS_DISTRO=humble
 Environment=ROS_DOMAIN_ID=0
-ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv/ros2_ws/install/setup.bash && exec ros2 launch ugv_bringup ugv.launch.py'
+Environment=UGV_PROTECTED_PROFILE=1
+Environment=ROS_SECURITY_ENABLE=true
+Environment=ROS_SECURITY_STRATEGY=Enforce
+Environment=ROS_SECURITY_KEYSTORE=/etc/ugv/sros2_keystore
+Environment=UGV_STATE_DIR=/var/lib/ugv
+Environment=UGV_LOG_DIR=/var/log/ugv
+Environment=ROS_LOG_DIR=/var/log/ugv/ros
+EnvironmentFile=-/etc/ugv/ugv.env
+StateDirectory=ugv ugv/maps
+LogsDirectory=ugv ugv/ros
+ReadWritePaths=/var/lib/ugv /var/log/ugv
+ExecStartPre=/home/ugv/ugv/scripts/check_sros2_profile.sh
+ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv/ros2_ws/install/setup.bash && exec ros2 launch ugv_bringup ugv.launch.py enable_sensors:=${UGV_ENABLE_SENSORS:-false} enable_navigation:=${UGV_ENABLE_NAVIGATION:-false} enable_missions:=${UGV_ENABLE_MISSIONS:-false} enable_detection:=${UGV_ENABLE_DETECTION:-false} keepout_confirmed:=${UGV_KEEPOUT_CONFIRMED:-false}'
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGINT
@@ -21,7 +49,6 @@ TimeoutStopSec=15
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=ugv
-
 
 # CYBER-3 hardening
 NoNewPrivileges=true
