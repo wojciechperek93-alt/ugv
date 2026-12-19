@@ -1,7 +1,8 @@
 """Węzeł misji patrolowej: waypointy -> Nav2 NavigateToPose (ActionClient).
 
-Komendy operatora: /ugv/mission_cmd (std_msgs/String:
-start|pause|resume|stop|obstacle|obstacle_cleared).
+Komendy operatora: /ugv/mission_cmd (std_msgs/String JSON
+{"action":"start|pause|resume|stop|cancel|waypoints|obstacle|
+obstacle_cleared","waypoints":[[x,y,yaw],...]}; plain-text też działa).
 Łączność: /ugv/link_status (lost|ok). Przeszkoda też z /ugv/events
 (JSON {"type": "obstacle"} — np. przyszły radar mmWave).
 Status: /ugv/mission_status (JSON), zdarzenia: /ugv/events (JSON
@@ -86,15 +87,32 @@ class MissionNode(Node):
 
     # --- wejścia ---------------------------------------------------------
     def on_cmd(self, msg):
-        cmd = msg.data.strip().lower()
+        raw = msg.data.strip()
+        cmd, waypoints = raw.lower(), None
+        if raw.startswith("{"):
+            try:
+                data = json.loads(raw)
+                cmd = str(data.get("action", "")).lower()
+                waypoints = data.get("waypoints")
+            except (ValueError, TypeError, AttributeError):
+                self.get_logger().warn(f"Zła komenda misji JSON: {raw!r}")
+                return
         m = self.mission
+        if cmd in ("waypoints", "route") or (cmd == "start" and waypoints):
+            try:
+                m.set_waypoints(waypoints or [])
+            except Exception as exc:
+                self.get_logger().warn(f"waypoints odrzucone: {exc}")
+                return
+            if cmd != "start":
+                self.publish_status(); return
         if cmd == "start":
             m.start(operator=True)
         elif cmd == "pause":
             m.pause()
         elif cmd == "resume":
             m.resume(operator=True)
-        elif cmd == "stop":
+        elif cmd in ("stop", "cancel"):
             m.stop()
         elif cmd == "obstacle":
             m.obstacle()

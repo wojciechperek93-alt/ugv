@@ -11,7 +11,9 @@ rozjechały się po kalibracji. Przykład:
   ros2 launch ugv_bringup ugv.launch.py battery_profile:=12S lidar_z:=0.42
 """
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import (DeclareLaunchArgument, IncludeLaunchDescription,
+                            GroupAction)
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -46,7 +48,13 @@ def generate_launch_description():
          for name, value in GEOMETRY_ARGS.items()] +
         [DeclareLaunchArgument(
             "battery_profile", default_value="10S",
-            description="Profil pakietu mostu: 10S, 12S albo unknown")] +
+            description="Profil pakietu mostu: 10S, 12S albo unknown"),
+         DeclareLaunchArgument("use_sim_time", default_value="false"),
+         DeclareLaunchArgument("enable_sensors", default_value="false"),
+         DeclareLaunchArgument("enable_navigation", default_value="false"),
+         DeclareLaunchArgument("enable_missions", default_value="false"),
+         DeclareLaunchArgument("enable_detection", default_value="false"),
+         DeclareLaunchArgument("nav_mode", default_value="mapping")] +
         [desc,
          Node(package="ugv_bridge", executable="ugv_bridge",
               parameters=[bridge_cfg, {
@@ -58,4 +66,35 @@ def generate_launch_description():
               }], output="screen"),
          Node(package="robot_localization", executable="ekf_node",
               name="ekf_filter_node", parameters=[ekf_cfg],
-              remappings=[("odometry/filtered", "/odom_filtered")])])
+              remappings=[("odometry/filtered", "/odom_filtered")]),
+         # Opcjonalne podsystemy (domyślnie wyłączone do kalibracji):
+         GroupAction([IncludeLaunchDescription(
+             PythonLaunchDescriptionSource(PathJoinSubstitution(
+                 [FindPackageShare("ugv_bringup"), "launch",
+                  "sensors.launch.py"])),
+             launch_arguments={"use_sim_time":
+                               LaunchConfiguration("use_sim_time")}.items())],
+             condition=IfCondition(LaunchConfiguration("enable_sensors"))),
+         GroupAction([IncludeLaunchDescription(
+             PythonLaunchDescriptionSource(PathJoinSubstitution(
+                 [FindPackageShare("ugv_navigation"), "launch",
+                  "navigation.launch.py"])),
+             launch_arguments={"use_sim_time":
+                               LaunchConfiguration("use_sim_time"),
+                               "mode": LaunchConfiguration("nav_mode")}.items())],
+             condition=IfCondition(LaunchConfiguration("enable_navigation"))),
+         GroupAction([IncludeLaunchDescription(
+             PythonLaunchDescriptionSource(PathJoinSubstitution(
+                 [FindPackageShare("ugv_missions"), "launch",
+                  "missions.launch.py"])),
+             launch_arguments={"use_sim_time":
+                               LaunchConfiguration("use_sim_time")}.items())],
+             condition=IfCondition(LaunchConfiguration("enable_missions"))),
+         GroupAction([IncludeLaunchDescription(
+             PythonLaunchDescriptionSource(PathJoinSubstitution(
+                 [FindPackageShare("ugv_perception"), "launch",
+                  "detection.launch.py"])),
+             launch_arguments={"use_sim_time":
+                               LaunchConfiguration("use_sim_time")}.items())],
+             condition=IfCondition(LaunchConfiguration("enable_detection"))),
+        ])

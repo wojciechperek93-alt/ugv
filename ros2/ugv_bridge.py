@@ -236,6 +236,7 @@ class UgvBridge(Node):
         self.cmd = None; self.cmd_time = 0.0
         self.teleop = None; self.teleop_time = 0.0
         self.teleop_stop = False  # jawny STOP z teleopa (np. NaN)
+        self.panel_stop = False   # zatrzask /ugv/stop_cmd z panelu
         self.last_tel = None; self.last_tel_time = 0.0
         self.source = "stop"
         self.x = self.y = self.yaw = 0.0
@@ -244,6 +245,8 @@ class UgvBridge(Node):
         self.create_subscription(Twist, "/cmd_vel", self.on_cmd_vel, 10)
         self.create_subscription(Twist, "/cmd_vel_teleop",
                                  self.on_teleop, 10)
+        self.create_subscription(String, "/ugv/stop_cmd",
+                                 self.on_stop_cmd, 10)
         self.status_pub = self.create_publisher(String, "/ugv/status", 10)
         self.diag_pub = self.create_publisher(
             DiagnosticArray, "/diagnostics", 10)
@@ -286,6 +289,18 @@ class UgvBridge(Node):
             self.teleop = cmd
             self.teleop_stop = False
         self.teleop_time = time.monotonic()
+
+    def on_stop_cmd(self, msg):
+        # Jawny STOP panelu: zatrzask stop=1 do ESP32, blokuje też Nav2;
+        # reset tylko jawną komendą {"stop": false} po neutralnym stanie.
+        try:
+            data = json.loads(msg.data)
+            self.panel_stop = bool(data.get("stop")) if isinstance(data, dict) \
+                else msg.data.strip().lower() in ("stop", "true", "1")
+        except (ValueError, TypeError):
+            self.panel_stop = msg.data.strip().lower() in ("stop", "true", "1")
+        if self.panel_stop:
+            self.cmd = None; self.teleop = None
 
     def publish_status(self):
         age = time.monotonic() - self.last_tel_time if self.last_tel else 999
@@ -337,7 +352,10 @@ class UgvBridge(Node):
                            self.get_parameter("teleop_timeout").value):
             self.teleop = None
             self.teleop_stop = False
-        (throttle, steer), stop, self.source = arbitrate(
+        if self.panel_stop:
+            (throttle, steer), stop, self.source = (0.0, 0.0), 1, "stop_panel"
+        else:
+            (throttle, steer), stop, self.source = arbitrate(
             now, self.teleop, self.teleop_time,
             self.cmd, self.cmd_time,
             self.get_parameter("teleop_timeout").value,

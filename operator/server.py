@@ -181,7 +181,19 @@ class App:
         self.monitor = monitor or Monitor(
             EventStore(events_path or Path(__file__).parent / "events.db"),
             Notifier())
-        self.scheduler = Scheduler()
+        self.scheduler = Scheduler(state_path=Path(__file__).parent / "events.db")
+        self.ros_events = None
+        if real:
+            try:
+                from ros_events import RosEventAdapter
+                self.ros_events = RosEventAdapter(
+                    self.monitor, node=getattr(self.adapter, "node", None))
+            except Exception:
+                self.ros_events = None
+            try:
+                self.monitor.flush_notifications(force=True)
+            except Exception:
+                pass
         self.monitor.emit("system", "Panel operatora uruchomiony")
         self.data_path = Path(data_path) if data_path else DATA
         self.store = {"schedules": [], "settings":

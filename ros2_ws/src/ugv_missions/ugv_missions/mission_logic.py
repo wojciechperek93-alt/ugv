@@ -91,6 +91,14 @@ class Mission:
         self.goal_index = None
         self._act("stop", reason=reason)
 
+    def set_waypoints(self, waypoints):
+        if self.state == State.RUNNING:
+            raise ValueError("zmiana trasy przy running")
+        self.waypoints = [normalize_waypoint(w) for w in waypoints]
+        self.index = 0
+        self.state = State.IDLE
+        self.blocked_reason = None
+
     def start(self, operator=False):
         """Start (też restart po STOPPED/FAULT/COMPLETED) tylko operator."""
         if not operator:
