@@ -102,10 +102,10 @@ const num=(v,fallback="—")=>Number.isFinite(Number(v))&&v!==null&&v!==""?Strin
 function safeCamUrl(u){try{const url=new URL(u,location.origin);
  return["http:","https:"].includes(url.protocol)?url.href:""}catch(e){return""}}
 let ST={},CFG={schedules:[],settings:{}},MAP=null,CAMS={},PTZ={},DIAG=null,ALERTS=[];
-const TABS=["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zdarzenia","Diagnostyka","Ustawienia"];
+const TABS=["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Zdarzenia","Diagnostyka","Ustawienia"];
 // Zakładki z formularzami/deadmanem i pulpit (obraz kamer) NIE są
 // przebudowywane co 1 s — aktualizowane są tylko pola dynamiczne.
-const PRESERVE=new Set(["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Diagnostyka","Ustawienia"]);
+const PRESERVE=new Set(["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Diagnostyka","Ustawienia"]);
 let tab="Pulpit",renderedTab=null,lastMsg="";
 const STATE_PL={ARMED:"Uzbrojony",DISARMED:"Rozbrojony",ESTOP:"STOP awaryjny",
  FAULT:"Awaria (FAULT)",UNAVAILABLE:"Niedostępny"};
@@ -345,6 +345,21 @@ function telemetryHtml(){
   `prędkość: ${esc(num(ST.speed_ms,"brak danych"))}${ST.speed_ms!=null?" m/s":""}<br>`+
   `Pozycja: x=${esc(num(ST.x))} y=${esc(num(ST.y))} yaw=${esc(num(ST.yaw))}`+
   (ST.stop_reason?`<br><span class="warn">Blokada: ${esc(ST.stop_reason)}</span>`:"")}
+function powerHtml(){const p=ST.power||{};
+ const cmd=p.command?`<br>Ostatnia komenda ${esc(p.command.action)}: `+
+  (p.command.confirmed===true?"potwierdzona fizycznie (sygnał zwrotny)":
+   p.command.confirmed===false?"NIE potwierdzona (timeout — zasilanie nie odcięte)":
+   "przyjęta, oczekiwanie na potwierdzenie fizyczne"):"";
+ return `Stan POWER: <b>${esc(p.state_label_pl||p.state||"brak danych")}</b> · `+
+  `tryb: ${p.demo?"DEMO (mock kontrolera domowego)":"REAL"}<br>`+
+  (p.online?`online — dane sprzed ${esc(num(p.age_s))} s`
+   :`BRAK świeżego potwierdzenia — ostatni znany stan: ${esc(p.last_known_state||"UNKNOWN")}`)+
+  `<br>Uzbrojony: ${p.armed===null||p.armed===undefined?"nieznane":p.armed?"tak":"nie"}`+
+  (p.low_voltage?"<br><span class=\"warn\">Niskie napięcie pakietu — wake zablokowany.</span>":"")+
+  (p.fault?`<br><span class="warn">${esc(p.fault)}</span>`:"")+
+  (p.inactive_reason?`<br><span class="warn">${esc(p.inactive_reason)}</span>`:"")+
+  cmd+
+  `<br>Harmonogram wake: ${esc((p.schedule||[]).map(s=>s.time).join(", ")||"brak")}`}
 function updateDynamic(){
  const set=(id,html)=>{const el=$(id);if(el)el.innerHTML=html};
  if(tab==="Pulpit"){
@@ -358,6 +373,7 @@ function updateDynamic(){
  if(tab==="Status"){
   set("#status-body",telemetryHtml());
   set("#status-mission",missionText())}
+ if(tab==="Zasilanie")set("#power-body",powerHtml());
  if(tab==="Mapa"){set("#map-legend",mapInfoText());drawMap()}
  if(tab==="Kamery")updateCamBadges();
  if(tab==="Misje"){set("#mission-state",missionText());
@@ -453,6 +469,20 @@ function render(force=false){
    <div class="days">${["Pon","Wt","Śr","Czw","Pt","Sob","Niedz"].map((d,i)=>
     `<label><input type="checkbox" class="sday" value="${i}" checked>${d}</label>`).join("")}</div>
    <button class="btn" id="btn-add-sched">Dodaj harmonogram</button>`);
+ else if(tab=="Zasilanie")v.innerHTML=card("Zasilanie SBC (POWER)",
+  `<div id="power-body">${powerHtml()}</div>
+   <button class="btn" id="btn-power-wake">Wybudź SBC</button>
+   <button class="btn" id="btn-power-shutdown">Wyłącz SBC (kontrolowanie)</button>
+   <button class="btn" id="btn-power-restart">Restart SBC</button>
+   <label>Godzina codziennego wake<input id="power-sched-time" type="time"></label>
+   <button class="btn" id="btn-power-schedule">Zapisz harmonogram wake</button>
+   <p class="hint">Wake wyłącznie uruchamia elektronikę — nie uzbraja
+   napędu; po boot zawsze DISARMED, arm tylko odrębną sekwencją RC.
+   Shutdown/restart tylko po potwierdzonym bezpiecznym zatrzymaniu
+   i rozbrojeniu; wyłączenie nie jest E-stopem. W DEMO działa mock;
+   w REAL przy wyłączonym SBC autorytetem jest osobny kontroler domowy
+   (power/home_controller.py, tylko VPN, role wake/shutdown/view/admin)
+   — ten panel na SBC nie udaje zdalnego wake.</p>`);
  else if(tab=="Zdarzenia"){v.innerHTML=card("Historia zdarzeń",
    '<button class="btn" id="btn-ev-refresh">Odśwież</button><div id="ev">Ładowanie…</div>');
   loadEvents()}
@@ -651,6 +681,22 @@ async function clearAuth(){
  deadman.stop();
  if(session){try{await fetch("/api/session",{method:"DELETE",
    headers:{"X-UGV-Session":session},cache:"no-store"})}catch(e){}}}
+function powerCmdBody(){const id=()=>crypto.randomUUID?crypto.randomUUID():
+ Date.now()+"-"+Math.random().toString(36).slice(2);
+ return{nonce:id(),idempotency_key:id(),ts:Date.now()/1000}}
+async function powerAction(a){
+ try{const r=await api("/api/power/"+a,"POST",powerCmdBody());
+  showMsg(`POWER ${a}: komenda przyjęta (stan ${(r.power||{}).state||"—"}) — `+
+   "potwierdzenie fizyczne pokaże status POWER.","ok")}
+ catch(e){showError(e,`POWER ${a} odrzucone: `)}
+ refresh()}
+async function savePowerSchedule(){const t=$("#power-sched-time").value;
+ if(!t){showMsg("Harmonogram wake: podaj godzinę.","warn");return}
+ try{await api("/api/power/schedule","POST",{...powerCmdBody(),
+  schedule:[{id:"codzienny",time:t,days:[0,1,2,3,4,5,6],enabled:true}]});
+  showMsg("Harmonogram wake zapisany (wake nie uzbraja napędu).","ok")}
+ catch(e){showError(e,"Harmonogram wake NIE zapisany: ")}
+ refresh()}
 function bindView(){
  document.querySelectorAll("img.cam[data-cam-alt]").forEach(img=>
   img.addEventListener("error",()=>{img.alt=img.dataset.camAlt}));
@@ -685,6 +731,10 @@ function bindView(){
   const ta=$("#wp-text");ta.value+=(ta.value.trim()?"\n":"")+`${ST.x}, ${ST.y}`});
  on("#btn-clear-route",()=>{$("#wp-text").value=""});
  on("#btn-add-sched",addSched);
+ on("#btn-power-wake",()=>powerAction("wake"));
+ on("#btn-power-shutdown",()=>powerAction("shutdown"));
+ on("#btn-power-restart",()=>powerAction("restart"));
+ on("#btn-power-schedule",savePowerSchedule);
  on("#btn-save-settings",saveSettings);
  on("#btn-save-token",saveToken);
  on("#btn-clear-token",async()=>{await clearAuth();

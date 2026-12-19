@@ -28,3 +28,12 @@ Osłony kół i przewodów,1,zestaw TBD,TBD,50-150,-,prześwit TBD
 Płyta montażowa elektroniki + dystanse,1,TBD,TBD,30-80,-,dostęp serwisowy
 Pasy mocowania pakietu/kosza,1,zestaw,TBD,30-60,-,nośność TBD
 Złącza XT90/Anderson + JST,1,zestaw TBD,TBD,40-100,-,wg prądu szczytowego TBD
+POWER: DC/DC gałęzi czuwania,1,wejście > maks. pakietu 10S/12S + przejściowe; wyjście 9-30V dla routera,TBD,TBD,-,dobór po pomiarach P; nigdy router wprost do szyny 48V
+POWER: bezpiecznik gałęzi czuwania + oprawka,1,DC > maks. szyny prąd TBD,TBD,TBD,-,przy pakiecie; osobna chroniona gałąź
+POWER: wyłącznik lokalny OFF gałęzi czuwania,1,mechaniczny prąd/napięcie TBD,TBD,TBD,-,lokalne OFF zdalnie nieosiągalne
+POWER: układ wykonawczy wake SBC (przekaźnik/MOSFET),1,obciążalność wg poboru SBC TBD; stan domyślny OFF,TBD,TBD,-,tylko zasilanie SBC; NIE napęd/stycznik trakcyjny
+POWER: izolacja sygnału OC routera (transoptor/wejście izolowane),1,OC RUT901 maks. 30V/300mA; prąd ograniczony rezystorem,TBD,TBD,-,interfejs konkretnego routera TBD
+POWER: nadzór niskiego napięcia gałęzi czuwania,1,próg blokady wake + odcięcia czuwania z histerezą TBD,TBD,TBD,-,wg chemii pakietu i rezerwy energii; nie zastępuje BMS
+POWER: sygnał zwrotny SBC (pomiar szyny SBC/heartbeat),1,potwierdzenie fizyczne READY/STANDBY TBD,TBD,TBD,-,brak sygnału = UNKNOWN nie online
+POWER: kontroler domowy (mini-PC/RPi/NAS),1,Python 3 stdlib; tylko VPN/zaufana sieć,TBD,TBD,istniejący komputer domowy,działa przy wyłączonym SBC
+POWER: okablowanie/złącza gałęzi czuwania,1,zestaw TBD,TBD,TBD,-,wg POWER_SCHEMAT.md i pomiarów P
