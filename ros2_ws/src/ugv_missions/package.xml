@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>ugv_missions</name>
+  <version>0.3.0</version>
+  <description>UGV patrolowy: ugv_missions (M3, przed testami fizycznymi)</description>
+  <maintainer email="wojciech.perek93@wp.pl">Wojtek</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>
