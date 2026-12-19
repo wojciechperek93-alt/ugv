@@ -142,3 +142,13 @@ Firmware v3.5 skompilowany 2026-12-19 w PlatformIO dla obu celów
 - CH5 w środku (1400–1600 µs) rozbraja; sekwencja arm jest konsumowana.
 - Utrata SBC w AUTO albo kanału CH3 = FAULT do pełnego re-arm.
 - Neutral = martwa strefa 40 µs, spójnie z mapowaniem drążków.
+
+
+## Bramka sprzętowa: failsafe HOTRC (wymaganie, nie opcja)
+
+Jeżeli odbiornik F-06A po utracie RF nadal generuje świeże impulsy
+(neutralny gaz + aktywne CH5/CH4), oprogramowanie NIE odróżni tego od
+działającego nadajnika. Przed dopuszczeniem jazdy: udowodnić na
+stanowisku zachowanie WSZYSTKICH kanałów po wyłączeniu nadajnika
+(impulsy w telemetrii `rc:[...]`) oraz niezawodne rozbrojenie na utratę
+RF i niezależny tor sprzętowy E-stop. Bez tego: bez jazdy.

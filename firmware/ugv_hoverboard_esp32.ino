@@ -1,5 +1,5 @@
 /*
- * UGV patrolowy 4x4 — kontroler niskiego poziomu ESP32 (v3.7-dev, wg założeń 2026-12-16)
+ * UGV patrolowy 4x4 — kontroler niskiego poziomu ESP32 (v3.8-dev, wg założeń 2026-12-16)
  *
  * Sprzęt:
  *  - 2x płyta hoverboarda z firmware EFeru hoverboard-firmware-hack-FOC
@@ -179,7 +179,8 @@ bool rcNeutral() { return rcNeutralPulse(snapPulse[1], snapPulse[0]); }
 // ---------------- Stan ----------------
 float cmdThrottle = 0, cmdSteer = 0;      // po ALC/rampie, -1..1
 float sbcThrottle = 0, sbcSteer = 0;
-uint32_t sbcLastMs = 0;
+bool sbcStop = false;
+uint32_t sbcLastMs = 0, sbcSeq = 0;
 String sbcLine;
 
 void parseSbc() {
@@ -189,36 +190,15 @@ void parseSbc() {
     char c = Serial.read();
     if (discard) { if (c == '\n') { discard = false; sbcLine = ""; } continue; }
     if (c == '\n') {
-      float t, s;
-      // prosty parser: szuka liczb po "throttle" i "steer"
-      int ti = sbcLine.indexOf("\"throttle\"");
-      int si = sbcLine.indexOf("\"steer\"");
-      int tc = ti >= 0 ? sbcLine.indexOf(':', ti) : -1;
-      int sc = si >= 0 ? sbcLine.indexOf(':', si) : -1;
-      // Pełna walidacja: kompletna ramka {..}, obie liczby w całości
-      // (endptr na , lub }), zakres -1..1. Błędna ramka NIE odświeża timeoutu.
-      auto parseVal = [](const char *p, float &out) {
-        char *end = nullptr;
-        out = strtof(p, &end);
-        if (end == p || !isfinite(out) || out < -1.0f || out > 1.0f) return false;
-        while (*end == ' ') end++;
-        return *end == ',' || *end == '}';
-      };
-      // Klucze dokładnie raz, bez dodatkowego tekstu w ramce.
-      auto countKey = [](const String &str, const char *key) {
-        int n = 0, i = 0;
-        while ((i = str.indexOf(key, i)) >= 0) { n++; i++; }
-        return n;
-      };
-      if (tc >= 0 && sc >= 0 && sbcLine.startsWith("{") &&
-          sbcLine.endsWith("}") &&
-          countKey(sbcLine, "\"throttle\"") == 1 &&
-          countKey(sbcLine, "\"steer\"") == 1 &&
-          parseVal(sbcLine.c_str() + tc + 1, t) &&
-          parseVal(sbcLine.c_str() + sc + 1, s)) {
+      float t, st; bool stop;
+      // Ścisła gramatyka z control_logic.h (ta sama w testach hosta).
+      // Błędna ramka NIE odświeża timeoutu.
+      if (parseSbcFrame(sbcLine.c_str(), t, st, stop)) {
         sbcThrottle = t;
-        sbcSteer = s * INV_STEER;
+        sbcSteer = st * INV_STEER;
+        sbcStop = stop;
         sbcLastMs = millis();
+        sbcSeq++;
       }
       sbcLine = "";
     } else if (sbcLine.length() < 128) sbcLine += c;
@@ -268,61 +248,22 @@ void loop() {
   bool fsGuard = rcFresh(1, now) && snapPulse[1] <= RC_FS_GUARD_US;
   bool ch5Down = rcFresh(4, now) && snapPulse[4] < 1400;
 
-  // --- Maszyna stanów: DISARMED / ARMED / FAULT / ESTOP ---
-  // Każda awaria i każdy E-stop wymagają pełnej sekwencji re-arm:
-  // CH5 w dół, gaz+skręt neutralne, dopiero potem CH5 w górę.
-  static bool armReady = false;    // widziano CH5 w dół przy neutralnych drążkach
-  static bool armedLatch = false;
-  static bool faultLatch = false;  // utrata płyty / fs_guard w trakcie jazdy
-  static bool swEstop = false;     // przycisk CH3 (zatrzask)
-  static bool mushLatch = false;   // grzybek (zatrzask)
-  static bool fbSeenF = false, fbSeenR = false;
-  if (fbF) fbSeenF = true;
-  if (fbR) fbSeenR = true;
-
-  if (rcSwitch(2, now)) swEstop = true;
-  if (digitalRead(PIN_ESTOP) == HIGH) mushLatch = true;
-  // Awarie w trakcie uzbrojenia: jedna płyta nie może ciągnąć pojazdu sama,
-  // a fs_guard (możliwy failsafe odbiornika) zatrzymuje WSZYSTKO, też AUTO.
-  if (armedLatch && ((fbSeenF && !fbF) || (fbSeenR && !fbR))) faultLatch = true;
-  if (armedLatch && fsGuard) faultLatch = true;
-  if (armedLatch && !rcFresh(2, now)) faultLatch = true;  // CH3 martwy != zwolniony
-  // AUTO wymaga jawnej gotowości: świeżej ZEROWEJ komendy SBC przy CH4
-  // HIGH. Uzbrojenie z CH4 już HIGH albo pierwsza komenda niezerowa nie
-  // aktywują jazdy. Utrata SBC po aktywacji AUTO albo timeout CH4 w AUTO
-  // zatrzaskują FAULT (nie automatyczna zmiana trybu).
-  static bool autoReady = false;
+  // --- Maszyna stanów: czysta funkcja smStep() z control_logic.h,
+  // ta sama w firmware i testach hosta (sekwencje arm/fault/AUTO). ---
+  static SmState sm;
   bool sbcFresh = sbcLastMs != 0 && (now - sbcLastMs) < SBC_FAILSAFE_MS;
-  if (armedLatch && autoReady && rcSwitch(3, now) && !sbcFresh) faultLatch = true;
-  if (armedLatch && autoReady && !rcFresh(3, now)) faultLatch = true;
-  if (!rcSwitch(3, now) || !armedLatch) autoReady = false;
-  if (armedLatch && rcSwitch(3, now) && sbcFresh &&
-      fabsf(sbcThrottle) < 0.05f && fabsf(sbcSteer) < 0.05f) autoReady = true;
-
-  if (!rcOk || swEstop || mushLatch || faultLatch) armedLatch = false;
-  if (ch5Down) {
-    if (!rcSwitch(2, now)) swEstop = false;
-    if (digitalRead(PIN_ESTOP) == LOW) mushLatch = false;
-    faultLatch = false;
-    if (rcOk && rcNeutral()) armReady = true;  // gotowość z LOW+neutral
-  }
-  if (!rcOk || swEstop || mushLatch || faultLatch) armReady = false;
-  // Uzbrojenie TYLKO na zboczu CH5 ->HIGH i tylko, gdy w tej chwili są:
-  // obie świeże płyty, żywy CH3, neutralne drążki. Gotowość przeżywa
-  // normalne przejście pokrętła przez MID (LOW->MID->HIGH), ale MID
-  // natychmiast rozbraja uzbrojony pojazd, a nieudana próba na zboczu
-  // konsumuje gotowość — późniejsze pojawienie się płyt/neutral przy
-  // trzymanym HIGH nie uzbraja samo.
-  static bool prevCh5High = false;
-  bool ch5High = rcSwitch(4, now);
-  if (armEdge(prevCh5High, ch5High)) {
-    if (rcOk && armReady && rcNeutral() && fbF && fbR && rcFresh(2, now) &&
-        !swEstop && !mushLatch && !faultLatch)
-      armedLatch = true;
-    armReady = false;
-  }
-  prevCh5High = ch5High;
-  if (!ch5High) armedLatch = false;  // MID i LOW rozbrajają od razu
+  SmInputs in{};
+  in.rcOk = rcOk; in.neutral = rcNeutral(); in.fbF = fbF; in.fbR = fbR;
+  in.fsGuard = fsGuard; in.mushroom = digitalRead(PIN_ESTOP) == HIGH;
+  in.ch3High = rcSwitch(2, now); in.ch3Fresh = rcFresh(2, now);
+  in.ch4High = rcSwitch(3, now); in.ch4Fresh = rcFresh(3, now);
+  in.ch5High = rcSwitch(4, now); in.ch5Down = ch5Down;
+  in.sbcFresh = sbcFresh; in.sbcStop = sbcStop && sbcFresh;
+  in.sbcZero = fabsf(sbcThrottle) < 0.05f && fabsf(sbcSteer) < 0.05f;
+  in.sbcSeq = sbcSeq;
+  smStep(sm, in);
+  bool armedLatch = sm.armed, faultLatch = sm.fault;
+  bool swEstop = sm.swEstop, mushLatch = sm.mushLatch, autoReady = sm.autoReady;
 
   bool estop = mushLatch || swEstop;
   bool armed = armedLatch && rcOk;
@@ -340,9 +281,11 @@ void loop() {
   bool boardsOk = fbF && fbR;  // bez obu płyt napęd stoi (test RC: cmd = 0)
   if (armed && !estop && !faultLatch && boardsOk && !modeHold && !fsGuard) {
     if (autoMode) {
-      if (autoReady && now - sbcLastMs < SBC_FAILSAFE_MS) {
-        wantT = sbcThrottle * PATROL_LIMIT;
-        wantS = sbcSteer * PATROL_LIMIT;
+      if (autoReady && sbcFresh && !sbcStop) {
+        // Martwa strefa AUTO: komenda uznana za neutralną (<0,05)
+        // daje dokładnie zero, nie ułamek PATROL_LIMIT.
+        wantT = fabsf(sbcThrottle) < 0.05f ? 0 : sbcThrottle * PATROL_LIMIT;
+        wantS = fabsf(sbcSteer) < 0.05f ? 0 : sbcSteer * PATROL_LIMIT;
       }
     } else if (rcOk) {
       // Limit z pokrętła CH6; bez sygnału = limit minimalny,

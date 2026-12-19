@@ -38,11 +38,17 @@ except ImportError:
 def valid_telemetry(tel):
     if not isinstance(tel, dict):
         return False
-    for key in ("rpm_fl", "rpm_fr", "rpm_rl", "rpm_rr", "vbat_f", "vbat_r"):
+    for key in ("rpm_fl", "rpm_fr", "rpm_rl", "rpm_rr"):
         v = tel.get(key)
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return False
-        if not math.isfinite(v):
+        if not (-32768 <= v <= 32767):  # int16; też odrzuca 10**400
+            return False
+    for key in ("vbat_f", "vbat_r"):
+        v = tel.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False
+        if not (0 <= v <= 60):
             return False
     return tel.get("fb_f") in (0, 1) and tel.get("fb_r") in (0, 1)
 
@@ -118,15 +124,21 @@ class UgvBridge(Node):
     def send_cmd(self):
         # brak świeżego /cmd_vel przez 0,4 s -> wyślij stop
         throttle, steer = self.cmd
+        stop = 0
         if time.monotonic() - self.cmd_time > 0.4:
-            throttle, steer = 0.0, 0.0
-        line = json.dumps({"throttle": throttle, "steer": steer}) + "\n"
+            # Brak /cmd_vel = jawny STOP, nie ciche zero-heartbeat:
+            # ESP32 kasuje gotowość AUTO, wymaga nowej zerowej ramki.
+            throttle, steer, stop = 0.0, 0.0, 1
+        line = json.dumps({"throttle": throttle, "steer": steer,
+                           "stop": stop}, separators=(",", ":")) + "\n"
         try:
             with self.ser_lock:
                 self.ser.write(line.encode())
         except Exception as exc:  # port zniknął (restart ESP32)
+            # Jeden właściciel portu (wątek odczytu): zapis tylko zgłasza
+            # potrzebę reconnectu, nie zamyka portu równolegle z read.
             self.get_logger().warn(f"Serial write: {exc}", throttle_duration_sec=5.0)
-            self.reconnect()
+            self.need_reconnect = True
 
     def reconnect(self):
         # ESP32 po restarcie wraca jako ten sam /dev/ttyACMx — otwórz port
@@ -152,8 +164,11 @@ class UgvBridge(Node):
 
     def read_telemetry(self):
         while rclpy.ok():
+            if getattr(self, "need_reconnect", False):
+                self.need_reconnect = False
+                self.reconnect()
             try:
-                raw = self.ser.readline().decode(errors="ignore").strip()
+                raw = self.ser.readline(4096).decode(errors="ignore").strip()
                 if not raw.startswith("{"):
                     continue
                 tel = json.loads(raw)
@@ -185,7 +200,7 @@ class UgvBridge(Node):
         def rpm_to_ms(rpm):
             return rpm * 2 * math.pi * self.wheel_r / 60.0
 
-        s = {w: self.get_parameter(f"sign_{w}").value
+        s = {w: (1 if self.get_parameter(f"sign_{w}").value >= 0 else -1)
              for w in ("fl", "fr", "rl", "rr")}
         v_left = rpm_to_ms((s["fl"] * tel["rpm_fl"] + s["rl"] * tel["rpm_rl"]) / 2)
         v_right = rpm_to_ms((s["fr"] * tel["rpm_fr"] + s["rr"] * tel["rpm_rr"]) / 2)
