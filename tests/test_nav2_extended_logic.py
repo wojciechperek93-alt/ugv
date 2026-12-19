@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Testy hosta harnessu rozszerzonych scenariuszy Nav2.
+
+Nie zastepuja runnera ROS2/Jazzy: sprawdzaja geometrie raycastu,
+kryteria PASS/FAIL, generowanie dowodow i transport PTY mostu.
+"""
+import math
+import os
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT / "tests" / "nav2_e2e"))
+sys.path.insert(0, str(ROOT / "tests" / "nav2_e2e" / "testdeps"))
+
+from scenarios import (SCENARIOS, circle_rect_clearance,  # noqa: E402
+                       evaluate_scenario, geofence_clearance, make_svg,
+                       raycast_ranges)
+
+
+def base_facts(**overrides):
+    facts = {
+        "lifecycle_active": True,
+        "lifecycle_detail": {"bt_navigator": "active"},
+        "mission_started": True,
+        "mission_state": "completed",
+        "safety_gate_ok_seen": True,
+        "bridge_gate_ok_seen": True,
+        "battery_percentage": 0.85,
+        "min_keepout_clearance_m": 0.4,
+        "min_obstacle_clearance_m": 0.2,
+        "action_succeeded_count": 3,
+        "final_distance_m": 0.2,
+        "final_cmd_zero": True,
+        "max_abs_cmd_angular_z": 0.8,
+        "yaw_change_rad": math.pi / 2,
+        "final_yaw_error_rad": 0.1,
+        "max_abs_y_m": 1.1,
+        "scan_min_range_m": 0.7,
+        "scan_nonmax_fraction": 0.08,
+        "sudden_inserted": True,
+        "collision_stop_seen": True,
+        "zero_output_after_stop": True,
+        "nonzero_input_near_stop": True,
+        "mission_paused_after_obstacle": True,
+        "no_auto_resume": True,
+        "waypoint_order_ok": True,
+        "waypoint_reached_times_s": [10.0, 25.0, 40.0],
+        "mission_index_sequence": [0, 1, 2, 3],
+    }
+    facts.update(overrides)
+    return facts
+
+
+def test_raycast_matches_static_geometry():
+    rect = SCENARIOS["static_obstacle"]["static_obstacles"][0]
+    ranges = raycast_ranges(0.0, 0.0, 0.0, [rect])
+    assert len(ranges) == 720
+    # Promien dokladnie na wschod: indeks 360 przy kacie -pi..pi.
+    assert abs(ranges[360] - 1.8) < 1e-9
+    # Promien na polnoc nie trafia przeszkody.
+    assert ranges[540] == 5.0
+    assert min(ranges) <= 1.8
+    assert 0.0 < sum(v < 5.0 for v in ranges) / len(ranges) < 0.2
+
+
+def test_clearances():
+    rect = (1.8, -0.45, 2.2, 0.45)
+    assert circle_rect_clearance(2.0, 1.1, rect) > 0.3
+    assert circle_rect_clearance(2.0, 0.7, rect) < 0.0
+    assert geofence_clearance(0.0, 0.0) > 0.6
+    assert geofence_clearance(0.0, 1.9) < 0.0
+
+
+def test_evaluate_all_scenarios():
+    for scenario_id in SCENARIOS:
+        passed, reasons = evaluate_scenario(scenario_id, base_facts())
+        assert passed, (scenario_id, reasons)
+    passed, reasons = evaluate_scenario(
+        "turn90", base_facts(yaw_change_rad=0.2))
+    assert not passed and any("yaw" in r for r in reasons)
+    passed, reasons = evaluate_scenario(
+        "static_obstacle", base_facts(min_obstacle_clearance_m=-0.1))
+    assert not passed and any("przeszkode" in r for r in reasons)
+    passed, reasons = evaluate_scenario(
+        "sudden_obstacle", base_facts(no_auto_resume=False))
+    assert not passed and any("wznowienie" in r for r in reasons)
+    passed, reasons = evaluate_scenario(
+        "patrol", base_facts(action_succeeded_count=2))
+    assert not passed and any("SUCCEEDED" in r for r in reasons)
+
+
+def test_svg_uses_trace():
+    trace = [
+        {"t": 0.0, "x": 0.0, "y": 0.0, "yaw": 0.0,
+         "cmd_v": 0.2, "cmd_w": 0.0},
+        {"t": 5.0, "x": 1.0, "y": 0.0, "yaw": 0.0,
+         "cmd_v": 0.0, "cmd_w": 0.0},
+    ]
+    svg = make_svg("sudden_obstacle", trace, {
+        "sudden_inserted_t_s": 4.0,
+        "collision_stop_t_s": 4.5,
+        "stop_pose": trace[-1],
+    }, True)
+    assert "<svg" in svg and "polyline" in svg
+    assert "PASS" in svg and "cmd_vel" in svg
+
+
+def test_serial_pty_roundtrip():
+    import pty
+    import tty
+
+    import serial
+
+    master, slave = pty.openpty()
+    tty.setraw(slave)
+    link = f"/tmp/nav2_extended_serial_test_{os.getpid()}"
+    try:
+        os.unlink(link)
+    except FileNotFoundError:
+        pass
+    os.symlink(os.ttyname(slave), link)
+    port = serial.Serial(link, 115200, timeout=1.0, write_timeout=1.0)
+    try:
+        assert port.write(b'{"throttle":0,"steer":0,"stop":1}\n') > 0
+        assert os.read(master, 4096).startswith(b'{"throttle"')
+        os.write(master, b'{"state":"ARMED"}\n')
+        assert port.readline(4096) == b'{"state":"ARMED"}\n'
+    finally:
+        port.close()
+        os.unlink(link)
+        os.close(master)
+        os.close(slave)
+
+
+if __name__ == "__main__":
+    test_raycast_matches_static_geometry()
+    test_clearances()
+    test_evaluate_all_scenarios()
+    test_svg_uses_trace()
+    test_serial_pty_roundtrip()
+    print("test_nav2_extended_logic OK")
