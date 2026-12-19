@@ -135,10 +135,31 @@ def main():
     # otwarta bramka przepuszcza AUTO
     cmd,stop,src=gated(now,None,0,(0.5,0.0),now-0.1,auto_gate_ok=True)
     assert cmd==(0.5,0.0) and stop==0 and src=="nav"
-    # teleop niezależny od bramki AUTO
+    # bramka obejmuje WSZYSTKIE niezerowe komendy SBC w AUTO, także
+    # /cmd_vel_teleop (P1 audytu CYBER: brak wyjątku dla teleopa)
     cmd,stop,src=gated(now,(0.3,0.0),now-0.1,(0.5,0.0),now-0.1,
                        auto_gate_ok=False)
+    assert cmd==(0.0,0.0) and stop==1 and src=="stop_auto_gate"
+    cmd,stop,src=gated(now,(0.3,0.0),now-0.1,None,0,auto_gate_ok=False)
+    assert cmd==(0.0,0.0) and stop==1 and src=="stop_auto_gate"
+    # niezerowy skręt teleopa też blokowany; brak stanu bramki też
+    assert gated(now,(0.0,-0.2),now-0.1,None,0,auto_gate_ok=False)[1]==1
+    assert gated(now,(0.3,0.0),now-0.1,None,0)[1]==1
+    # otwarta bramka przepuszcza teleop
+    cmd,stop,src=gated(now,(0.3,0.0),now-0.1,(0.5,0.0),now-0.1,
+                       auto_gate_ok=True)
     assert cmd==(0.3,0.0) and stop==0 and src=="teleop"
+    # komenda zerowa zawsze przechodzi, z obu źródeł, także przy
+    # zamkniętej bramce (zero teleopa nie wpuszcza przy tym Nav2)
+    cmd,stop,src=gated(now,(0.0,0.0),now-0.1,(0.5,0.0),now-0.1,
+                       auto_gate_ok=False)
+    assert cmd==(0.0,0.0) and stop==0 and src=="teleop"
+    cmd,stop,src=gated(now,None,0,(0.0,0.0),now-0.1,auto_gate_ok=False)
+    assert cmd==(0.0,0.0) and stop==0 and src=="nav"
+    # jawny STOP teleopa nigdy nie jest blokowany bramką
+    cmd,stop,src=gated(now,(0.3,0.0),now-0.1,(0.5,0.0),now-0.1,
+                       teleop_stop=True,auto_gate_ok=False)
+    assert cmd==(0.0,0.0) and stop==1 and src=="stop_teleop_latch"
     # zatrzask STOP po teleopie nadal działa przy zamkniętej bramce
     cmd,stop,src=gated(now,(0.3,0.0),now-10,(0.5,0.0),now-0.1,
                        auto_gate_ok=False)

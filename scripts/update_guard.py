@@ -3,11 +3,17 @@
 
 Wymagany pełny stan z zaufanego źródła (source="esp32" albo "bridge"):
   {"source": "esp32"|"bridge",
-   "timestamp": <epoch s>  i/lub  "age_s": <wiek stanu w s>,
+   "timestamp": <epoch s absolutnego czasu odczytu telemetrii>,
    "armed": false, "stop_latch": true,
    "state": "DISARMED"|"ESTOP",
    "speed": <m/s, ~0>   (albo speed_mps/velocity_mps, albo wszystkie
                           rpm_fl/fr/rl/rr ~0)}
+Producent stanu MUSI zapisać absolutny "timestamp" w chwili rzeczywistego
+świeżego odczytu zaufanej telemetrii; decyzja weryfikuje jego wiek względem
+czasu oceny (now), więc odtworzony/opóźniony plik stanu jest odrzucany.
+Sam "age_s" z pliku JSON NIE jest dowodem świeżości (można go zapisać raz
+i odtwarzać w nieskończoność) i bez "timestamp" zawsze daje odmowę;
+"age_s" obecne obok "timestamp" jest tylko dodatkowo walidowane.
 Brak któregokolwiek pola, NaN/inf, nieświeży/przyszły stempel, nieznane
 źródło, ruch albo uzbrojenie = odmowa (fail-closed). Sam
 {"stop_latch": true} NIE wystarcza.
@@ -39,28 +45,26 @@ def _flag(value):
 
 
 def _fresh(state, now, max_age_s):
-    """Świeżość z timestamp (epoch) i/lub age_s; każde obecne pole musi
-    być poprawne, co najmniej jedno wymagane."""
-    seen = False
-    if "timestamp" in state:
-        seen = True
-        ts = state["timestamp"]
-        if not _finite(ts):
-            return False, "zly timestamp stanu"
-        age = now - float(ts)
-        if age < -CLOCK_SKEW_S:
-            return False, "timestamp stanu z przyszlosci"
-        if age > max_age_s:
-            return False, f"stan nieaktualny ({age:.1f} s)"
+    """Świeżość WYŁĄCZNIE z absolutnego timestamp (epoch) odczytu
+    telemetrii, oceniana względem now w chwili decyzji. Sam age_s
+    (deklarowany wiek z pliku) nie dowodzi świeżości i bez timestamp
+    jest odrzucany; age_s obecne obok timestamp musi też być poprawne."""
+    if "timestamp" not in state:
+        return False, "brak absolutnego timestamp stanu (sam age_s nie wystarcza)"
+    ts = state["timestamp"]
+    if not _finite(ts):
+        return False, "zly timestamp stanu"
+    age = now - float(ts)
+    if age < -CLOCK_SKEW_S:
+        return False, "timestamp stanu z przyszlosci"
+    if age > max_age_s:
+        return False, f"stan nieaktualny ({age:.1f} s)"
     if "age_s" in state:
-        seen = True
-        age = state["age_s"]
-        if not _finite(age) or age < 0:
+        declared = state["age_s"]
+        if not _finite(declared) or declared < 0:
             return False, "zly age_s stanu"
-        if age > max_age_s:
-            return False, f"stan nieaktualny ({float(age):.1f} s)"
-    if not seen:
-        return False, "brak timestamp/age_s stanu"
+        if declared > max_age_s:
+            return False, f"stan nieaktualny ({float(declared):.1f} s)"
     return True, ""
 
 
@@ -116,6 +120,9 @@ def allowed(state, now=None, max_age_s=MAX_STATE_AGE_S):
 
 
 if __name__ == "__main__":
+    # Plik stanu musi nieść absolutny timestamp świeżego odczytu
+    # telemetrii; allowed() ocenia go względem bieżącego czasu, więc
+    # stary/odtworzony plik (także z age_s=0) dostaje odmowę.
     try:
         state = json.loads(pathlib.Path(sys.argv[1]).read_text())
     except Exception as e:

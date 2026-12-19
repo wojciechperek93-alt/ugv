@@ -257,13 +257,15 @@ class StopLatches:
 
 
 # --- Niezależna bramka wyjściowa AUTO -----------------------------------
-# Każde źródło AUTO publikuje na /cmd_vel (Nav2, misja albo dowolny inny
-# węzeł omijający misję), więc bramka stoi w moście PRZED arbitrażem
-# /cmd_vel i obejmuje wszystkie źródła AUTO, nie tylko misję. Stan
-# bramek (geofence/lokalizacja/skan/energia) publikuje węzeł misji na
-# /ugv/safety_gate; brak stanu, stan nieświeży/nieprawidłowy albo awaria
-# oceny bramki = AUTO zablokowane (fail-closed). Teleop (/cmd_vel_teleop)
-# i RC są niezależne od tej bramki.
+# W trybie AUTO każda niezerowa komenda z SBC idzie przez ten most:
+# /cmd_vel (Nav2, misja albo dowolny inny węzeł omijający misję) ORAZ
+# /cmd_vel_teleop (panel/teleop SBC) — bramka obejmuje oba źródła, bez
+# wyjątku dla teleopa. Stan bramek (geofence/lokalizacja/skan/energia)
+# publikuje węzeł misji na /ugv/safety_gate; brak stanu, stan
+# nieświeży/nieprawidłowy albo awaria oceny bramki = niezerowe komendy
+# SBC zablokowane (fail-closed). Komenda zerowa i STOP nigdy nie są
+# blokowane. RC/manual (CH4) i E-stop działają w ESP32 poza mostem
+# i pozostają niezależne od tej bramki.
 AUTO_GATE_SOURCES = ("mission_gates", "safety_gates")
 AUTO_GATE_TIMEOUT_S = 2.0
 
@@ -347,24 +349,36 @@ class AutoGateState:
             return False
 
 
+def _is_zero_cmd(cmd):
+    """True tylko dla poprawnej komendy (throttle, steer) == (0, 0);
+    komenda niezerowa, NaN/inf albo o złym kształcie = niezerowa
+    (fail-closed przy zamkniętej bramce)."""
+    try:
+        values = tuple(cmd)
+    except TypeError:
+        return False
+    return len(values) == 2 and all(
+        not isinstance(v, bool) and isinstance(v, (int, float))
+        and math.isfinite(v) and float(v) == 0.0 for v in values)
+
+
 def gated_arbitrate(now, teleop, teleop_t, nav, nav_t,
                     teleop_timeout=0.5, cmd_timeout=0.4,
                     teleop_stop=False, auto_gate_ok=False):
-    """Arbitraż z bramką AUTO przed nim: przy zamkniętej bramce komenda
-    AUTO (/cmd_vel, każde źródło) jest odcinana przed arbitrażem, więc
-    świeży Nav2/inne źródło AUTO daje STOP ("stop_auto_gate"), a nie
-    ruch. Świeży teleop i zatrzask STOP po teleopie działają niezależnie."""
-    if auto_gate_ok is True:
-        return arbitrate(now, teleop, teleop_t, nav, nav_t,
-                         teleop_timeout, cmd_timeout,
-                         teleop_stop=teleop_stop)
-    cmd, stop, source = arbitrate(now, teleop, teleop_t, None, nav_t,
+    """Arbitraż z bramką AUTO na wyjściu mostu: przy zamkniętej bramce
+    KAŻDA niezerowa komenda SBC — z /cmd_vel (Nav2/misja/inne źródło)
+    i z /cmd_vel_teleop (panel/teleop), bez wyjątku — daje STOP
+    ("stop_auto_gate"), a nie ruch. Komenda zerowa z obu źródeł zawsze
+    przechodzi, a zatrzask STOP po teleopie / jawny STOP nigdy nie są
+    blokowane. RC/manual i E-stop są w ESP32, poza tym arbitrażem."""
+    cmd, stop, source = arbitrate(now, teleop, teleop_t, nav, nav_t,
                                   teleop_timeout, cmd_timeout,
                                   teleop_stop=teleop_stop)
-    if source == "stop" and nav is not None \
-            and _fresh(now, nav_t, cmd_timeout):
-        return (0.0, 0.0), 1, "stop_auto_gate"
-    return cmd, stop, source
+    if auto_gate_ok is True or source not in ("teleop", "nav"):
+        return cmd, stop, source
+    if _is_zero_cmd(cmd):
+        return (0.0, 0.0), 0, source
+    return (0.0, 0.0), 1, "stop_auto_gate"
 
 
 class UgvBridge(Node):
@@ -382,7 +396,8 @@ class UgvBridge(Node):
         # "unknown"; bridge.yaml ustawia profil zamontowanego pakietu.
         self.declare_parameter("battery_profile", "unknown")
         # Świeżość stanu bramki AUTO (/ugv/safety_gate z węzła misji);
-        # brak/nieświeży stan = AUTO zablokowane, teleop niezależny.
+        # brak/nieświeży stan = niezerowe komendy SBC (/cmd_vel
+        # i /cmd_vel_teleop) zablokowane; zero/STOP zawsze przechodzą.
         self.declare_parameter("auto_gate_timeout_s", AUTO_GATE_TIMEOUT_S)
         for w in ("fl", "fr", "rl", "rr"):
             self.declare_parameter(f"sign_{w}", 1)  # kalibracja znaku RPM koła
@@ -566,9 +581,10 @@ class UgvBridge(Node):
         if self.panel_stop:
             (throttle, steer), stop, self.source = (0.0, 0.0), 1, "stop_panel"
         else:
-            # Bramka wyjściowa AUTO przed arbitrażem: obejmuje każde
-            # źródło /cmd_vel; awaria/brak stanu bramki = AUTO stop,
-            # teleop nadal arbitrowany niezależnie.
+            # Bramka wyjściowa AUTO na arbitrażu: obejmuje każde źródło
+            # /cmd_vel i /cmd_vel_teleop; awaria/brak stanu bramki =
+            # stop dla niezerowych komend SBC (zero/STOP przechodzą,
+            # zatrzask STOP panelu powyżej ma pierwszeństwo).
             try:
                 gate_ok = self.auto_gate.is_ok(now)
             except Exception:

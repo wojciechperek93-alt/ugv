@@ -37,11 +37,27 @@ def test_update_guard(now):
         s=good_state(now); del s[key]; bad.append(s)
     for s in bad:
         assert update_guard.allowed(s,now=now)[0] is False, s
-    # age_s zamiast timestamp; stary age_s odrzucany
+    # sam age_s z pliku JSON NIE dowodzi świeżości (P1 audytu CYBER):
+    # zapisany raz age_s=0 odtwarzany po latach nadal daje odmowę
+    assert update_guard.allowed(
+        dict(source="bridge",age_s=0,armed=False,stop_latch=True,
+             state="DISARMED",speed=0),now=2000000000)[0] is False
     s=good_state(now); del s["timestamp"]; s["age_s"]=1.0
-    assert update_guard.allowed(s,now=now)[0] is True
-    s["age_s"]=60.0
     assert update_guard.allowed(s,now=now)[0] is False
+    s["age_s"]=0.0
+    assert update_guard.allowed(s,now=now)[0] is False
+    # opóźniony odczyt: poprawny stan z timestamp=now oceniany później
+    # (także z dopisanym age_s=0) jest nieaktualny względem czasu decyzji
+    s=good_state(now)
+    assert update_guard.allowed(s,now=now+60)[0] is False
+    assert update_guard.allowed({**s,"age_s":0.0},now=now+60)[0] is False
+    # świeży poprawny odczyt: absolutny timestamp tuż przed decyzją
+    assert update_guard.allowed(good_state(now-1),now=now)[0] is True
+    assert update_guard.allowed({**good_state(now-1),"age_s":1.0},
+                                now=now)[0] is True
+    # age_s obok timestamp nadal walidowane (stary deklarowany wiek)
+    assert update_guard.allowed({**good_state(now),"age_s":60.0},
+                                now=now)[0] is False
     # postój potwierdzony RPM wszystkich kół; jedno koło w ruchu = odmowa
     s=good_state(now); del s["speed"]
     s.update(rpm_fl=0,rpm_fr=0,rpm_rl=0,rpm_rr=0)
