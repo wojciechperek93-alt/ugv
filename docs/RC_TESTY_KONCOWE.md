@@ -54,6 +54,37 @@ NIEWYKONANE (z przyczynami):
   potem `colcon build` w ros2_ws i launch jak wyżej z
   `keepout_confirmed:=true` po przygotowaniu maski posesji.
 
+### Próba aktywnego NavigateToPose na danych syntetycznych (2026-12-19)
+
+Wynik: **NIEWYKONANE** — przyczyna środowiskowa, udokumentowana
+próbą, nie brakiem danych/bramek.
+
+Przygotowano i zweryfikowano: ROS 2 Jazzy/Nav2 w lokalnym prefiksie,
+colcon 6/6 pakietów, syntetyczna mapa occupancy x[-2,10] y[-3,3],
+maska keepout zgodna z geofence (-1,-2)-(7,2) potwierdzona
+(`keepout_confirmed:=true`, launch: „AUTO dozwolone”), węzeł
+syntetyczny TF map→odom→base_footprint→base_link, /scan 5 m,
+bateria 80%, /ugv/status, /odom_filtered, integracja /cmd_vel.
+Węzły Nav2 i keepout startują (po uzupełnieniu bibliotek prefiksu
+żaden proces nie umiera).
+
+Bloker: piaskownica blokuje wysyłkę UDP (`PermissionError: Operation
+not permitted` przy sendto unicast i multicast na 127.0.0.1), więc
+discovery DDS nie działa w żadnym wariancie: multicast, FastDDS
+Discovery Server 127.0.0.1:11811, unicast initialPeers ani sam
+transport SHM (metatraffic discovery wymaga UDP). Węzły nie widzą
+się nawzajem (`ros2 topic list` pusty poza /rosout), lifecycle
+manager nie aktywuje Nav2, cel NavigateToPose nie dociera.
+Bramki geofence/keepout/energii nie były wyłączane.
+
+Instrukcja na SBC/PC (normalna sieć/loopback UDP): instalacja jak
+wyżej, `colcon build`, syntetyka lub realne czujniki, launch
+`ugv_navigation navigation.launch.py mode:=none
+keepout_confirmed:=true keepout_mask_file:=<maska>` + mission_node
+z geofence_polygon posesji, cel przez /ugv/mission_cmd
+`{"action":"start","waypoints":[[x,y,yaw]]}` w geofence;
+oczekiwane: aktywacja lifecycle, /cmd_vel, mission_done.
+
 ## 3. CI GitHub Actions — NIEWYKONANE ❌ (brak uprawnienia)
 
 Próba pushu `.github/workflows/ci.yml` na rc-final przez integrację:
