@@ -21,12 +21,38 @@ haseł Wojtka.
 - [ ] Anteny zewnętrzne, zakres temperatur (TBD model)
 
 ## Vizanti
-- Instalacja na SBC wg projektu Vizanti (ROS 2, rosbridge);
-  panel: mapa, pozycja, /ugv/status, /diagnostics, podgląd kamer,
-  teleop na /cmd_vel_teleop (priorytet nad Nav2, timeout 0,5 s).
-- Teleop z panelu działa tylko przy bramce RC: ESP32 wymaga CH4 AUTO
+
+Pakiet: `vizanti_server` z gałęzi `ros2` repo
+https://github.com/MoffKalast/vizanti (Humble/22.04, Jazzy/24.04).
+Instalacja do tego samego workspace co UGV:
+
+    cd ~/ugv_ws/src
+    git clone -b ros2 https://github.com/MoffKalast/vizanti.git
+    cd ~/ugv_ws
+    rosdep install -i --from-path src/vizanti -y
+    colcon build --symlink-install
+    source install/setup.bash
+
+Uruchomienie ręczne:
+
+    ros2 launch vizanti_server vizanti_server.launch.py
+
+Panel: `http://<IP_SBC>:5000`, rosbridge zajmuje port 5001. Jako usługa
+systemd: `ugv-vizanti.service` (instalacja unitów i logi
+`journalctl -u ugv-vizanti -f`: `INSTALACJA_SBC.md` pkt 5).
+
+Konfiguracja panelu dla UGV:
+- mapa/pozycja: TF `odom -> base_footprint` (właściciel: EKF),
+  `/odom_filtered`; status: `/ugv/status` (m.in. `rc_ok`, `auto_ready`,
+  `stop_reason`), `/diagnostics`, `/battery_state`;
+- teleop wysyła na `/cmd_vel_teleop` (priorytet nad Nav2 `/cmd_vel`,
+  timeout 0,5 s). Po zaniku teleopa most zatrzaskuje STOP i NIE wraca
+  sam do Nav2 — powrót wymaga nowego polecenia teleop albo nowej sesji
+  Nav2 po przerwie w publikacji `/cmd_vel`. NaN z teleopa = jawny STOP;
+- teleop działa tylko przy bramce RC: ESP32 wymaga CH4 AUTO
   i uzbrojenia; utrata komend = stop=1 i kasowanie gotowości AUTO.
-- [ ] Hasło panelu ustawione na SBC (nie w repo), dostęp tylko VPN
+- [ ] Dostęp tylko przez VPN/LAN (porty 5000/5001 zamknięte na WAN);
+      hasło panelu, jeśli ustawiane, tylko na SBC (nie w repo)
 
 ## Kamery RTSP/PoE
 - [ ] Strumień RTSP do SBC (adres/poświadczenia poza repo)

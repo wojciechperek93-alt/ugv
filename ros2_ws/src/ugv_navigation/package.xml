@@ -2,10 +2,12 @@
 <package format="3">
   <name>ugv_navigation</name>
   <version>0.2.0</version>
-  <description>Konfiguracja Nav2/SLAM UGV (M3 doprecyzuje)</description>
+  <description>Konfiguracja Nav2/SLAM UGV (M3: sym/real, mapping/localization)</description>
   <maintainer email="wojtek@example.invalid">Wojtek</maintainer>
   <license>MIT</license>
   <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
   <exec_depend>nav2_bringup</exec_depend>
   <exec_depend>slam_toolbox</exec_depend>
   <export><build_type>ament_python</build_type></export>

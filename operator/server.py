@@ -2,19 +2,33 @@
 """Centrum operatorskie UGV (M4): serwer stdlib, UI + API JSON.
 
 Tryb demo (domyślny): mock protokołu ESP32 (sim/mock_esp32.py), działa
-od razu bez sprzętu i ROS 2. Tryb real (--real): status z ROS 2
-/ugv/status i teleop na /cmd_vel_teleop przez ros_adapter; bez ROS 2
-status = unavailable (nie udajemy danych).
+od razu bez sprzętu i ROS 2. Tryb real (--real): kontrakt przez
+ros_adapter — status /ugv/status + /odom + /battery_state +
+/ugv/mission_status + /ugv/events, teleop /cmd_vel_teleop, misje
+/ugv/mission_cmd (String JSON), jawny STOP /ugv/stop_cmd (String JSON).
+Bez ROS 2 status = unavailable (nie udajemy danych), komendy = 503.
 
-Bezpieczeństwo: teleop tylko przy aktywnym RC (rc_ok ze statusu),
-komenda teleop wygasa po 0,4 s bez odświeżenia (deadman), STOP zawsze
-dostępny i zatrzaskuje się do świadomego resetu, brak samowznowienia
-misji po stopie/awarii.
-Uruchomienie: python3 operator/server.py [--port 8080] [--real]
+Bezpieczeństwo:
+- Autoryzacja: UGV_OPERATOR_TOKEN (nagłówek X-UGV-Token albo
+  Authorization: Bearer ...). Z tokenem całe /api/* wymaga tokenu
+  (403 bez/zły). Bez tokenu serwer wolno bindować TYLKO na loopback —
+  dotyczy demo i real; bind poza loopback bez tokenu = odmowa startu.
+- Bind: --host/--port > UGV_OPERATOR_HOST/UGV_OPERATOR_PORT >
+  127.0.0.1:8080 (real i demo).
+- Teleop tylko przy aktywnym RC (rc_ok ze statusu mostu, brak pola =
+  False), komenda wygasa po 0,4 s bez odświeżenia (deadman).
+- STOP zawsze dostępny (z tokenem, jeśli ustawiony) i zatrzaskuje się;
+  w real reset dopiero po potwierdzeniu neutralnego stanu. Brak
+  samowznowienia misji po stopie/awarii; start przy zatrzasku = 403.
+- Monitoring/harmonogramy (M5) działają w demo i w real.
+
+Uruchomienie: python3 operator/server.py [--host H] [--port 8080] [--real]
 """
-import argparse, json, math, os, sys, threading, time
+import argparse, hmac, ipaddress, json, math, os, sys, threading, time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "sim"))
@@ -22,9 +36,56 @@ sys.path.insert(0, str(Path(__file__).parent))
 from mock_esp32 import MockEsp32  # noqa: E402
 from monitoring import (EventStore, Monitor, Notifier, Scheduler,  # noqa: E402
                         validate_schedule)
+from ros_adapter import validate_waypoints  # noqa: E402
 
 DEADMAN_S = 0.4
 DATA = Path(__file__).parent / "data.json"
+TOKEN_HEADER = "X-UGV-Token"
+
+
+class ApiError(Exception):
+    def __init__(self, code, message, extra=None):
+        super().__init__(message)
+        self.code, self.message, self.extra = code, message, extra or {}
+
+
+def is_loopback(host):
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def resolve_bind(host_cli=None, port_cli=None, real=False, token=None,
+                 env=None):
+    """Bind z CLI > env > domyślny 127.0.0.1:8080; poza loopback tylko
+    z tokenem. Zwraca (host, port) albo rzuca ValueError."""
+    env = os.environ if env is None else env
+    cfg_host = cfg_port = None
+    try:  # config/ugv.yaml = jedno źródło prawdy (CLI > env > config)
+        sys.path.insert(0, str(Path(__file__).parent.parent / "config"))
+        import ugv_config
+        cfg = ugv_config.load()
+        cfg_host = ugv_config.get(cfg, "operator.host")
+        cfg_port = ugv_config.get(cfg, "operator.port")
+    except Exception:
+        pass
+    host = host_cli or env.get("UGV_OPERATOR_HOST") or cfg_host or "127.0.0.1"
+    port_raw = port_cli if port_cli is not None else \
+        env.get("UGV_OPERATOR_PORT") or cfg_port or 8080
+    try:
+        port = int(port_raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"zły port panelu: {port_raw!r}") from None
+    if not 0 <= port <= 65535:
+        raise ValueError(f"port poza zakresem: {port}")
+    if not token and not is_loopback(host):
+        raise ValueError(
+            f"bind {host} poza loopback wymaga UGV_OPERATOR_TOKEN "
+            f"({'real' if real else 'demo'} bez tokenu tylko localhost)")
+    return host, port
 
 
 class DemoVehicle:
@@ -39,13 +100,17 @@ class DemoVehicle:
         self.stop_latch = False
         self.teleop = (0.0, 0.0)
         self.teleop_t = 0.0
-        self.mission = {"state": "idle", "waypoints": [[8, 0], [8, 8], [0, 8], [0, 0]], "idx": 0}
+        self.speed = 0.0
+        self.mission = {"state": "idle",
+                        "waypoints": [[8, 0, 0], [8, 8, 0], [0, 8, 0], [0, 0, 0]],
+                        "idx": 0}
         self.events = []
         self.lock = threading.Lock()
         self.event("system", "Tryb demo uruchomiony (mock ESP32)")
 
     def event(self, kind, msg):
-        self.events.append({"t": time.strftime("%H:%M:%S"), "kind": kind, "msg": msg})
+        self.events.append({"t": time.strftime("%H:%M:%S"),
+                            "kind": kind, "msg": msg})
         self.events = self.events[-100:]
 
     def tick(self, dt=0.1):
@@ -58,7 +123,8 @@ class DemoVehicle:
                 wp = self.mission["waypoints"][self.mission["idx"]]
                 dx, dy = wp[0] - self.mock.x, wp[1] - self.mock.y
                 if math.hypot(dx, dy) < 0.4:
-                    self.event("misja", f"Waypoint {self.mission['idx']+1} osiągnięty")
+                    self.event("misja",
+                               f"Waypoint {self.mission['idx']+1} osiągnięty")
                     self.mission["idx"] += 1
                     if self.mission["idx"] >= len(self.mission["waypoints"]):
                         self.mission["state"] = "idle"; self.mission["idx"] = 0
@@ -87,185 +153,453 @@ class DemoVehicle:
                 "armed": self.mock.armed, "mode": self.mode,
                 "state": "ESTOP" if self.stop_latch else
                          ("FAULT" if self.mock.fault else "ARMED"),
-                "stop_reason": reason, "battery_pct": round(self.battery, 1),
-                "speed_ms": round(getattr(self, "speed", 0.0), 2),
+                "stop_reason": reason, "stop_latch": self.stop_latch,
+                "stop_confirmed": self.stop_latch,
+                "battery_pct": round(self.battery, 1),
+                "speed_ms": round(self.speed, 2),
                 "x": round(self.mock.x, 2), "y": round(self.mock.y, 2),
                 "yaw": round(self.mock.yaw, 3),
-                "mission": self.mission, "events": self.events[-30:],
+                "mission": dict(self.mission), "events": self.events[-30:],
             }
 
 
 class App:
-    def __init__(self, real=False):
+    """Logika panelu niezależna od HTTP (testowalna z fake adapterem)."""
+
+    def __init__(self, real=False, adapter=None, token=None,
+                 data_path=None, events_path=None, monitor=None):
         self.real = real
+        # token=None -> z env; token="" -> świadomie bez tokenu (testy/demo)
+        self.token = os.environ.get("UGV_OPERATOR_TOKEN", "") \
+            if token is None else token
         self.vehicle = None if real else DemoVehicle()
-        self.adapter = None
-        if real:
+        self.adapter = adapter
+        if real and self.adapter is None:
             from ros_adapter import RosAdapter
             self.adapter = RosAdapter()
         # M5: historia zdarzeń + reguły/powiadomienia + harmonogramy
-        self.monitor = Monitor(
-            EventStore(Path(__file__).parent / "events.db"), Notifier())
-        self.scheduler = Scheduler()
+        self.monitor = monitor or Monitor(
+            EventStore(events_path or Path(__file__).parent / "events.db"),
+            Notifier())
+        self.scheduler = Scheduler(state_path=Path(__file__).parent / "events.db")
+        self.ros_events = None
+        if real:
+            try:
+                from ros_events import RosEventAdapter
+                self.ros_events = RosEventAdapter(
+                    self.monitor, node=getattr(self.adapter, "node", None))
+            except Exception:
+                self.ros_events = None
+            try:
+                self.monitor.flush_notifications(force=True)
+            except Exception:
+                pass
         self.monitor.emit("system", "Panel operatora uruchomiony")
+        self.data_path = Path(data_path) if data_path else DATA
         self.store = {"schedules": [], "settings":
                       {"camera1": "", "camera2": "", "name": "UGV patrolowy"}}
-        if DATA.exists():
-            try: self.store.update(json.loads(DATA.read_text()))
+        if self.data_path.exists():
+            try: self.store.update(json.loads(self.data_path.read_text()))
             except Exception: pass
+        self._stop_bg = threading.Event()
+        self._bg_thread = None
+        self._monitor_sig = None
+        self._monitor_sig_t = 0.0
 
     def save(self):
-        DATA.write_text(json.dumps(self.store, ensure_ascii=False, indent=1))
+        self.data_path.write_text(
+            json.dumps(self.store, ensure_ascii=False, indent=1))
+
+    def authorized(self, headers):
+        if not self.token:
+            return True  # bind poza loopback bez tokenu blokuje resolve_bind
+        given = headers.get(TOKEN_HEADER) or ""
+        if not given:
+            auth = headers.get("Authorization") or ""
+            given = auth[7:] if auth.lower().startswith("bearer ") else ""
+        return bool(given) and hmac.compare_digest(given, self.token)
 
     def status(self):
         if self.real:
             st = self.adapter.status()
-            st.setdefault("mission", {"state": "unavailable", "waypoints": [], "idx": 0})
+            st.setdefault("rc_ok", False)
+            st.setdefault("mission",
+                          {"state": "unavailable", "waypoints": [], "idx": 0})
             st.setdefault("events", [])
+            st.setdefault("stop_latch", False)
             return st
         return self.vehicle.status()
+
+    # -- komendy ---------------------------------------------------------
+    def stop(self):
+        """STOP: demo zatrzask lokalny; real publikacja + zatrzask adaptera.
+        Zwraca (kod HTTP, body): 200 potwierdzony, 202 opublikowany bez
+        potwierdzenia, 503 nieopublikowany (zatrzask i tak ustawiony)."""
+        if self.vehicle:
+            v = self.vehicle
+            with v.lock:
+                v.stop_latch = True; v.teleop = (0.0, 0.0)
+                if v.mission["state"] == "running":
+                    v.mission["state"] = "paused"
+                v.event("stop", "STOP operatora (zatrzask)")
+            self.monitor.emit("estop", "STOP operatora (zatrzask)")
+            return 200, {"ok": True, "stop_latch": True,
+                         "published": True, "confirmed": True}
+        result = self.adapter.stop()
+        self.monitor.emit("estop", "STOP operatora (zatrzask, real)")
+        if not result["published"]:
+            return 503, {"ok": False, **result,
+                         "error": "STOP nieopublikowany (ROS 2 niedostępne); "
+                                  "zatrzask panelu ustawiony, pojazd mógł "
+                                  "nie otrzymać STOP"}
+        if not result["confirmed"]:
+            return 202, {"ok": True, **result,
+                         "warning": "STOP opublikowany, brak jeszcze "
+                                    "potwierdzenia w /ugv/status"}
+        return 200, {"ok": True, **result}
+
+    def reset_stop(self):
+        if self.vehicle:
+            v = self.vehicle
+            with v.lock:
+                v.stop_latch = False
+                v.event("stop", "Reset STOP przez operatora")
+            return 200, {"ok": True, "stop_latch": False}
+        result = self.adapter.reset_stop()
+        if not result["ok"]:
+            code = 409 if "neutralnego" in result.get("error", "") else 503
+            return code, {"ok": False, **result}
+        return 200, {"ok": True, **result}
+
+    def teleop(self, throttle, steer):
+        try:
+            t, s = float(throttle), float(steer)
+        except (TypeError, ValueError):
+            raise ApiError(400, "teleop: throttle/steer muszą być liczbami") \
+                from None
+        if not (math.isfinite(t) and math.isfinite(s)):
+            raise ApiError(400, "teleop: throttle/steer muszą być skończone")
+        t, s = max(-1.0, min(1.0, t)), max(-1.0, min(1.0, s))
+        if t == 0.0 and s == 0.0:
+            # Komenda zero (deadman/puszczenie przycisku) nigdy nie jest
+            # blokowana bramką RC ani zatrzaskiem — to komenda zatrzymania.
+            if self.vehicle:
+                with self.vehicle.lock:
+                    self.vehicle.teleop = (0.0, 0.0)
+                    self.vehicle.teleop_t = time.monotonic()
+            else:
+                try:
+                    self.adapter.teleop(0.0, 0.0)
+                except (RuntimeError, ValueError) as exc:
+                    raise ApiError(503, str(exc)) from None
+            return {"ok": True, "deadman_s": DEADMAN_S}
+        st = self.status()
+        if st.get("stop_latch") and (t or s):
+            raise ApiError(403, "STOP aktywny (zatrzask operatora)")
+        if not st.get("available"):
+            raise ApiError(503, st.get("stop_reason") or "pojazd niedostępny")
+        if not st.get("rc_ok"):
+            raise ApiError(403, "teleop zablokowany: brak aktywnego RC")
+        if self.vehicle:
+            with self.vehicle.lock:
+                self.vehicle.teleop = (t, s)
+                self.vehicle.teleop_t = time.monotonic()
+        else:
+            try:
+                self.adapter.teleop(t, s)
+            except PermissionError as exc:
+                raise ApiError(403, str(exc)) from None
+            except (RuntimeError, ValueError) as exc:
+                raise ApiError(503, str(exc)) from None
+        return {"ok": True, "deadman_s": DEADMAN_S}
+
+    def mission(self, action, waypoints=None):
+        """Start/pauza/resume/stop/anulowanie/trasa — demo lokalnie, real
+        przez RosAdapter na /ugv/mission_cmd (nigdy 501)."""
+        if action not in ("start", "pause", "resume", "stop", "cancel",
+                          "waypoints"):
+            raise ApiError(400, f"niedozwolona akcja misji: {action!r}")
+        route = None
+        if waypoints is not None:
+            try:
+                route = validate_waypoints(waypoints)
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+        if action == "waypoints" and route is None:
+            raise ApiError(400, "akcja waypoints wymaga listy waypointów")
+        if self.vehicle:
+            v = self.vehicle
+            with v.lock:
+                if action in ("start", "resume") and v.stop_latch:
+                    raise ApiError(403, "STOP aktywny — reset STOP przed "
+                                        "startem misji")
+                if action == "waypoints" and \
+                        v.mission["state"] == "running":
+                    raise ApiError(409, "zatrzymaj misję przed zmianą trasy")
+                if route is not None:
+                    v.mission["waypoints"] = route
+                    if action == "waypoints":
+                        v.mission["idx"] = 0
+                if action == "start":
+                    v.mission["state"] = "running"; v.mission["idx"] = 0
+                    v.event("misja", "Patrol start")
+                elif action == "resume":
+                    if v.mission["state"] != "paused":
+                        raise ApiError(409, "resume tylko z pauzy")
+                    v.mission["state"] = "running"; v.event("misja", "Patrol wznowiony")
+                elif action == "pause":
+                    v.mission["state"] = "paused"; v.event("misja", "Patrol pauza")
+                elif action in ("stop", "cancel"):
+                    v.mission["state"] = "idle"; v.mission["idx"] = 0
+                    v.event("misja", f"Patrol {action}")
+                elif action == "waypoints":
+                    v.event("misja", f"Trasa zapisana: {len(route)} waypointów")
+                mission = dict(v.mission)
+            return {"ok": True, "mission": mission}
+        st = self.status()
+        if action == "waypoints" and \
+                (st.get("mission") or {}).get("state") == "running":
+            raise ApiError(409, "zatrzymaj misję przed zmianą trasy")
+        try:
+            result = self.adapter.mission(action, route)
+        except PermissionError as exc:
+            raise ApiError(403, str(exc)) from None
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        except RuntimeError as exc:
+            raise ApiError(503, str(exc)) from None
+        self.monitor.emit("system", f"Komenda misji real: {action}")
+        return {"ok": True, **result}
+
+    # -- monitoring / harmonogramy: demo i real ---------------------------
+    def monitoring_tick(self, now=None):
+        """Jeden cykl M5 (~1 s): reguły statusu + due harmonogramy.
+        Start z harmonogramu: demo lokalnie, real przez adapter; nigdy
+        przy zatrzasku STOP / niedostępnym pojeździe / braku RC."""
+        now = now or datetime.now()
+        st = self.status()
+        # check_status emituje przy każdym wywołaniu — wołaj przy zmianie
+        # sygnatury (stan/przyczyna/dostępność/próg baterii) lub co 60 s,
+        # inaczej historia zalałaby się tym samym zdarzeniem co sekundę.
+        batt = st.get("battery_pct")
+        sig = (st.get("available"), st.get("state"), st.get("stop_reason"),
+               None if batt is None else (batt < 15, batt < 30))
+        if sig != self._monitor_sig or \
+                time.monotonic() - self._monitor_sig_t >= 60:
+            self._monitor_sig, self._monitor_sig_t = sig, time.monotonic()
+            self.monitor.check_status(st)
+        started = []
+        if not st.get("available") or st.get("stop_latch"):
+            return started
+        for sch in self.scheduler.due(self.store["schedules"], now, st):
+            try:
+                if self.vehicle:
+                    with self.vehicle.lock:
+                        if self.vehicle.stop_latch:
+                            continue
+                        self.vehicle.mission["state"] = "running"
+                        self.vehicle.event(
+                            "misja", f"Patrol z harmonogramu: {sch['name']}")
+                else:
+                    self.adapter.mission("start")
+            except Exception as exc:  # nie deklaruj startu, którego nie było
+                self.monitor.emit(
+                    "system",
+                    f"Patrol z harmonogramu NIE wystartował: {sch['name']} ({exc})")
+                continue
+            self.monitor.emit("mission_started",
+                              f"Patrol z harmonogramu: {sch['name']}")
+            started.append(sch["name"])
+        return started
+
+    def start_background(self):
+        """Pętla tła: demo tick 0,1 s; monitoring/harmonogram ~1 s zawsze."""
+        if self._bg_thread and self._bg_thread.is_alive():
+            return self._bg_thread
+
+        def loop():
+            n = 0
+            while not self._stop_bg.is_set():
+                if self.vehicle:
+                    self.vehicle.tick()
+                n += 1
+                if n % 10 == 0:  # co ~1 s
+                    try:
+                        self.monitoring_tick()
+                    except Exception:
+                        pass  # monitoring nie może ubić panelu
+                self._stop_bg.wait(0.1)
+
+        self._bg_thread = threading.Thread(target=loop, daemon=True)
+        self._bg_thread.start()
+        return self._bg_thread
+
+    def close(self):
+        self._stop_bg.set()
 
 
 APP = None
 HTML = (Path(__file__).parent / "index.html").read_text(encoding="utf-8")
 
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
+def make_handler(app):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
 
-    def send_json(self, obj, code=200):
-        body = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers(); self.wfile.write(body)
-
-    def do_GET(self):
-        if self.path in ("/", "/index.html"):
-            body = HTML.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+        def send_json(self, obj, code=200):
+            body = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers(); self.wfile.write(body)
-        elif self.path == "/api/status":
-            self.send_json(APP.status())
-        elif self.path == "/api/config":
-            self.send_json(APP.store)
-        elif self.path.startswith("/api/events"):
-            from urllib.parse import parse_qs, urlparse
-            q = parse_qs(urlparse(self.path).query)
-            self.send_json({"events": APP.monitor.store.list(
-                limit=int(q.get("limit", [100])[0]),
-                kind=q.get("kind", [None])[0],
-                min_priority=q.get("min_priority", [None])[0])})
-        elif self.path == "/api/notifications":
-            self.send_json(APP.monitor.notifier.status())
-        else:
-            self.send_json({"error": "not found"}, 404)
 
-    def do_POST(self):
-        try:
-            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        except Exception:
-            return self.send_json({"error": "bad json"}, 400)
-        v = APP.vehicle
-        if self.path == "/api/stop":  # STOP zawsze, bez warunków
-            if v:
-                with v.lock:
-                    v.stop_latch = True; v.teleop = (0, 0)
-                    if v.mission["state"] == "running": v.mission["state"] = "paused"
-                    v.event("stop", "STOP operatora (zatrzask)")
-                APP.monitor.emit("estop", "STOP operatora (zatrzask)")
-            elif APP.adapter: APP.adapter.stop()
-            return self.send_json({"ok": True, "stop_latch": True})
-        if self.path == "/api/stop/reset":
-            if v:
-                with v.lock:
-                    v.stop_latch = False; v.event("stop", "Reset STOP przez operatora")
-            return self.send_json({"ok": True})
-        if self.path == "/api/teleop":
-            st = APP.status()
-            if not st.get("rc_ok"):
-                return self.send_json({"error": "teleop zablokowany: brak aktywnego RC"}, 403)
-            if st.get("stop_reason") == "STOP operatora":
-                return self.send_json({"error": "STOP aktywny"}, 403)
-            t = max(-1, min(1, float(data.get("throttle", 0))))
-            s = max(-1, min(1, float(data.get("steer", 0))))
-            if v:
-                with v.lock: v.teleop, v.teleop_t = (t, s), time.monotonic()
-            elif APP.adapter: APP.adapter.teleop(t, s)
-            return self.send_json({"ok": True, "deadman_s": DEADMAN_S})
-        if self.path == "/api/mission":
-            action = data.get("action")
-            if v:
-                with v.lock:
-                    if action == "start" and not v.stop_latch:
-                        v.mission["state"] = "running"; v.event("misja", "Patrol start")
-                    elif action == "pause":
-                        v.mission["state"] = "paused"; v.event("misja", "Patrol pauza")
-                    elif action == "stop":
-                        v.mission["state"] = "idle"; v.mission["idx"] = 0
-                        v.event("misja", "Patrol stop")
-                    elif action == "waypoints":
-                        v.mission["waypoints"] = [[float(a), float(b)]
-                                                   for a, b in data["waypoints"]]
-                    else:
-                        return self.send_json({"error": "niedozwolona akcja"}, 400)
-                return self.send_json({"ok": True, "mission": v.mission})
-            return self.send_json({"error": "misje real: przez ROS 2/Nav2 (M3)"}, 501)
-        if self.path == "/api/schedules":
+        def _authorized_or_403(self):
+            if app.authorized(self.headers):
+                return True
+            self.send_json(
+                {"ok": False,
+                 "error": f"brak lub zły token operatora "
+                          f"(nagłówek {TOKEN_HEADER})"}, 403)
+            return False
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path in ("/", "/index.html"):
+                body = HTML.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+                return
+            if not path.startswith("/api/"):
+                return self.send_json({"ok": False, "error": "not found"}, 404)
+            if not self._authorized_or_403():
+                return
+            if path == "/api/status":
+                self.send_json(app.status())
+            elif path == "/api/config":
+                self.send_json(app.store)
+            elif path == "/api/events":
+                q = parse_qs(urlparse(self.path).query)
+                try:
+                    limit = max(1, min(1000, int(q.get("limit", [100])[0])))
+                except ValueError:
+                    return self.send_json({"ok": False, "error": "zły limit"}, 400)
+                self.send_json({"events": app.monitor.store.list(
+                    limit=limit, kind=q.get("kind", [None])[0],
+                    min_priority=q.get("min_priority", [None])[0])})
+            elif path == "/api/notifications":
+                self.send_json(app.monitor.notifier.status())
+            else:
+                self.send_json({"ok": False, "error": "not found"}, 404)
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            if not path.startswith("/api/"):
+                return self.send_json({"ok": False, "error": "not found"}, 404)
+            if not self._authorized_or_403():
+                return
             try:
-                APP.store["schedules"] = [validate_schedule(x)
-                                          for x in data.get("schedules", [])]
-            except ValueError as exc:
-                return self.send_json({"error": str(exc)}, 400)
-            APP.save(); return self.send_json({"ok": True,
-                                               "schedules": APP.store["schedules"]})
-        if self.path == "/api/events":  # zdarzenie z percepcji/ROS (M3/M5)
-            kind = str(data.get("kind", "system"))
-            r = APP.monitor.emit(kind, str(data.get("msg", kind)))
-            return self.send_json({"ok": True, **r})
-        if self.path == "/api/settings":
-            APP.store["settings"].update(data); APP.save()
-            return self.send_json({"ok": True, "settings": APP.store["settings"]})
-        if self.path == "/api/demo/rc":  # tylko demo: symulacja utraty RC
-            if v: v.rc_ok = bool(data.get("rc_ok", True))
-            return self.send_json({"ok": True})
-        self.send_json({"error": "not found"}, 404)
+                length = int(self.headers.get("Content-Length", 0))
+                data = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(data, dict):
+                    raise ValueError("body musi być obiektem JSON")
+            except Exception:
+                return self.send_json({"ok": False, "error": "bad json"}, 400)
+            try:
+                if path == "/api/stop":  # STOP zawsze (po autoryzacji)
+                    code, body = app.stop()
+                    return self.send_json(body, code)
+                if path == "/api/stop/reset":
+                    code, body = app.reset_stop()
+                    return self.send_json(body, code)
+                if path == "/api/teleop":
+                    return self.send_json(app.teleop(data.get("throttle", 0),
+                                                     data.get("steer", 0)))
+                if path == "/api/mission":
+                    return self.send_json(app.mission(data.get("action"),
+                                                      data.get("waypoints")))
+                if path == "/api/schedules":
+                    try:
+                        schedules = [validate_schedule(x)
+                                     for x in data.get("schedules", [])]
+                    except (ValueError, AttributeError) as exc:
+                        return self.send_json({"ok": False, "error": str(exc)}, 400)
+                    app.store["schedules"] = schedules
+                    app.save()
+                    return self.send_json({"ok": True, "schedules": schedules})
+                if path == "/api/events":  # zdarzenie z percepcji/ROS (M3/M5)
+                    kind = str(data.get("kind", "system"))
+                    r = app.monitor.emit(kind, str(data.get("msg", kind)))
+                    return self.send_json({"ok": True, **r})
+                if path == "/api/settings":
+                    allowed = {k: str(v)[:500] for k, v in data.items()
+                               if k in ("name", "camera1", "camera2")}
+                    app.store["settings"].update(allowed); app.save()
+                    return self.send_json({"ok": True,
+                                           "settings": app.store["settings"]})
+                if path == "/api/demo/rc":  # tylko demo: symulacja utraty RC
+                    if not app.vehicle:
+                        return self.send_json(
+                            {"ok": False,
+                             "error": "demo/rc niedostępne w trybie real"}, 404)
+                    app.vehicle.rc_ok = bool(data.get("rc_ok", True))
+                    return self.send_json({"ok": True})
+            except ApiError as exc:
+                return self.send_json({"ok": False, "error": exc.message,
+                                       **exc.extra}, exc.code)
+            self.send_json({"ok": False, "error": "not found"}, 404)
+
+    return Handler
 
 
-def main():
+class _GlobalAppProxy:
+    """Kompatybilność wsteczna: Handler działający na globalnym APP
+    (test_e2e ustawia server.APP i używa server.Handler)."""
+    def __getattr__(self, name):
+        if APP is None:
+            raise RuntimeError("server.APP nie jest ustawione")
+        return getattr(APP, name)
+
+
+Handler = make_handler(_GlobalAppProxy())
+
+
+def make_server(host, port, app):
+    return ThreadingHTTPServer((host, port), make_handler(app))
+
+
+def main(argv=None):
     global APP
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8080)
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=None,
+                    help="domyślnie UGV_OPERATOR_PORT lub 8080")
+    ap.add_argument("--host", default=None,
+                    help="domyślnie UGV_OPERATOR_HOST lub 127.0.0.1; "
+                         "poza loopback wymaga UGV_OPERATOR_TOKEN")
     ap.add_argument("--real", action="store_true", help="ROS 2 zamiast demo")
-    args = ap.parse_args()
-    APP = App(real=args.real)
-    if APP.vehicle:
-        def loop():
-            from datetime import datetime
-            n = 0
-            while True:
-                APP.vehicle.tick(); n += 1
-                if n % 10:  # monitoring/harmonogram co ~1 s, tick co 0,1 s
-                    time.sleep(0.1); continue
-                st = APP.vehicle.status()
-                APP.monitor.check_status(st)
-                for sch in APP.scheduler.due(APP.store["schedules"],
-                                             datetime.now(), st):
-                    with APP.vehicle.lock:
-                        if not APP.vehicle.stop_latch:
-                            APP.vehicle.mission["state"] = "running"
-                            APP.vehicle.event("misja",
-                                              f"Patrol z harmonogramu: {sch['name']}")
-                    APP.monitor.emit("mission_started",
-                                     f"Patrol z harmonogramu: {sch['name']}")
-                time.sleep(0.1)
-        threading.Thread(target=loop, daemon=True).start()
-    print(f"Centrum operatorskie: http://{args.host}:{args.port} "
-          f"({'REAL/ROS2' if args.real else 'DEMO'})")
-    ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+    ap.add_argument("--data", default=os.environ.get("UGV_OPERATOR_DATA"),
+                    help="plik configu panelu (harmonogramy/ustawienia)")
+    ap.add_argument("--events-db",
+                    default=os.environ.get("UGV_OPERATOR_EVENTS_DB"),
+                    help="plik SQLite historii zdarzeń")
+    args = ap.parse_args(argv)
+    token = os.environ.get("UGV_OPERATOR_TOKEN", "")
+    try:
+        host, port = resolve_bind(args.host, args.port, real=args.real,
+                                  token=token)
+    except ValueError as exc:
+        ap.error(str(exc))
+    APP = App(real=args.real, token=token, data_path=args.data,
+              events_path=args.events_db)
+    APP.start_background()  # demo tick + monitoring także w real
+    print(f"Centrum operatorskie: http://{host}:{port} "
+          f"({'REAL/ROS2' if args.real else 'DEMO'}, "
+          f"autoryzacja tokenem: {'tak' if token else 'nie (loopback)'})")
+    try:
+        make_server(host, port, APP).serve_forever()
+    finally:
+        APP.close()
 
 
 if __name__ == "__main__":

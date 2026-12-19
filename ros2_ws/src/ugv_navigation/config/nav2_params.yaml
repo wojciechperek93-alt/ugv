@@ -1,5 +1,6 @@
 # Nav2 dla UGV skid-steer (M3). Patrol 5-8 km/h, ESP32 limituje AUTO.
-# Symulacja: use_sim_time=true w launchu; real: false + RC i operator.
+# Sym/real i SLAM mapping/localization przełącza navigation.launch.py
+# (use_sim_time, mode, map_file); use_sim_time wstrzykuje nav2_bringup.
 controller_server:
   ros__parameters:
     controller_frequency: 10.0

@@ -1,53 +1,291 @@
-"""Węzeł misji patrolowej: waypointy -> Nav2 NavigateToPose.
+"""Węzeł misji patrolowej: waypointy -> Nav2 NavigateToPose (ActionClient).
 
-Komendy operatora: /ugv/mission_cmd (std_msgs/String: start|pause|resume|stop).
-Status: /ugv/mission_status (JSON), zdarzenia: /ugv/events (JSON).
-Bez samoczynnego wznowienia po utracie łączności/przeszkodzie/awarii.
+Komendy operatora: /ugv/mission_cmd (std_msgs/String JSON
+{"action":"start|pause|resume|stop|cancel|waypoints|obstacle|
+obstacle_cleared","waypoints":[[x,y,yaw],...]}; plain-text też działa).
+Łączność: /ugv/link_status (lost|ok). Przeszkoda też z /ugv/events
+(JSON {"type": "obstacle"} — np. przyszły radar mmWave).
+Status: /ugv/mission_status (JSON), zdarzenia: /ugv/events (JSON
+{"type": kind, "msg": ...}: mission_started/mission_done/link_lost/
+obstacle/fault/mission_stop).
+
+Bezpieczeństwo (logika w mission_logic, testowana na hoście):
+- przeszkoda/utrata łączności => cancel celu Nav2 + STOP (zerowy Twist
+  na stop_topic) i PAUSED; brak samoczynnego wznowienia — resume tylko
+  komendą operatora i tylko gdy łączność wróciła / przeszkoda zniknęła;
+- ABORTED/REJECTED Nav2 => FAULT + STOP, bez automatycznych ponowień;
+- callbacki nieaktualnych celów (generacja celu) są ignorowane;
+- gdy serwer akcji Nav2 jeszcze nie działa po komendzie start, wysyłka
+  celu czeka do nav_server_wait_s (aktywacja lifecycle Nav2 może się
+  opóźnić), potem FAULT — pojazd nie rusza bez Nav2.
 Wymaga RC+operatora na etapie fizycznym (bramka ESP32 niezależna).
 """
 import json
+import time
+
 import rclpy
+from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped, Twist
+from nav2_msgs.action import NavigateToPose
+from rclpy.action import ActionClient
 from rclpy.node import Node
 from std_msgs.msg import String
-from .mission_logic import Mission, State
+
+from .mission_logic import Mission, NavResult, State, yaw_to_quaternion
+
+_GOAL_STATUS = {
+    GoalStatus.STATUS_SUCCEEDED: NavResult.SUCCEEDED,
+    GoalStatus.STATUS_CANCELED: NavResult.CANCELED,
+    GoalStatus.STATUS_ABORTED: NavResult.ABORTED,
+}
+
 
 class MissionNode(Node):
     def __init__(self):
         super().__init__("ugv_mission")
-        self.declare_parameter("waypoints", [0.0, 0.0, 0.0])  # płaska lista x,y,yaw
-        self.declare_parameter("use_sim_time", False)
-        flat = list(self.get_parameter("waypoints").value)
-        wps = [tuple(flat[i:i + 3]) for i in range(0, len(flat) - 2, 3)]
-        self.mission = Mission(wps)
+        self.declare_parameter("waypoints", [0.0, 0.0, 0.0])  # płaska x,y,yaw
+        self.declare_parameter("nav_action_name", "/navigate_to_pose")
+        self.declare_parameter("frame_id", "map")
+        self.declare_parameter("stop_topic", "/cmd_vel")
+        # ile czekać na serwer akcji Nav2 po starcie misji, zanim FAULT
+        self.declare_parameter("nav_server_wait_s", 60.0)
+        # timeout pojedynczego celu; 0 = wyłączony (TBD wg terenu)
+        self.declare_parameter("goal_timeout_s", 0.0)
+        try:
+            self.declare_parameter("use_sim_time", False)
+        except Exception:
+            pass  # rclpy deklaruje use_sim_time automatycznie
+        flat = [float(v) for v in self.get_parameter("waypoints").value]
+        if len(flat) % 3:
+            self.get_logger().error(
+                f"waypoints: długość {len(flat)} nie jest wielokrotnością 3")
+            flat = flat[:len(flat) - len(flat) % 3]
+        wps = [tuple(flat[i:i + 3]) for i in range(0, len(flat), 3)]
+        try:
+            self.mission = Mission(wps)
+        except ValueError as exc:
+            self.get_logger().error(f"waypoints: {exc}")
+            self.mission = Mission([])
+        self._nav = ActionClient(
+            self, NavigateToPose,
+            str(self.get_parameter("nav_action_name").value))
+        self._goal_handle = None
+        self._goal_seq = 0          # generacja celu: stare callbacki ignorowane
+        self._pending_goal = None   # (seq, index, waypoint) czeka na serwer
+        self._pending_since = None
+        self._goal_sent_at = None
         self.create_subscription(String, "/ugv/mission_cmd", self.on_cmd, 10)
         self.create_subscription(String, "/ugv/link_status", self.on_link, 10)
+        self.create_subscription(String, "/ugv/events", self.on_event, 10)
         self.pub_status = self.create_publisher(String, "/ugv/mission_status", 10)
         self.pub_events = self.create_publisher(String, "/ugv/events", 10)
-        self.create_timer(1.0, self.publish_status)
+        self.pub_stop = self.create_publisher(
+            Twist, str(self.get_parameter("stop_topic").value), 10)
+        self.create_timer(1.0, self._tick)
         self.get_logger().info(f"Misja: {len(wps)} waypointów, stan idle")
+        self.publish_status()
 
+    # --- wejścia ---------------------------------------------------------
     def on_cmd(self, msg):
-        cmd = msg.data.strip().lower()
+        raw = msg.data.strip()
+        cmd, waypoints = raw.lower(), None
+        if raw.startswith("{"):
+            try:
+                data = json.loads(raw)
+                cmd = str(data.get("action", "")).lower()
+                waypoints = data.get("waypoints")
+            except (ValueError, TypeError, AttributeError):
+                self.get_logger().warn(f"Zła komenda misji JSON: {raw!r}")
+                return
         m = self.mission
+        if cmd in ("waypoints", "route") or (cmd == "start" and waypoints):
+            try:
+                m.set_waypoints(waypoints or [])
+            except Exception as exc:
+                self.get_logger().warn(f"waypoints odrzucone: {exc}")
+                return
+            if cmd != "start":
+                self.publish_status(); return
         if cmd == "start":
             m.start(operator=True)
         elif cmd == "pause":
             m.pause()
         elif cmd == "resume":
             m.resume(operator=True)
-        elif cmd == "stop":
+        elif cmd in ("stop", "cancel"):
             m.stop()
         elif cmd == "obstacle":
             m.obstacle()
         elif cmd == "obstacle_cleared":
             m.obstacle_cleared()
+        else:
+            self.get_logger().warn(f"Nieznana komenda misji: {cmd!r}")
+            return
+        self._execute_actions()
         self.publish_status()
 
     def on_link(self, msg):
-        if msg.data.strip() == "lost":
-            self.mission.link_lost()
-        elif msg.data.strip() == "ok":
-            self.mission.link_restored()  # bez auto-resume
+        data = msg.data.strip().lower()
+        if data == "lost":
+            self.mission.link_lost()       # cancel + STOP, PAUSED
+        elif data == "ok":
+            self.mission.link_restored()   # bez auto-resume
+        else:
+            return
+        self._execute_actions()
+        self.publish_status()
+
+    def on_event(self, msg):
+        # Tylko przeszkoda z zewnątrz (np. radar); własne zdarzenia misji
+        # i detekcji osoba/pojazd/zwierze nie sterują misją.
+        try:
+            ev = json.loads(msg.data)
+        except (ValueError, TypeError):
+            return
+        if isinstance(ev, dict) and ev.get("type") == "obstacle" \
+                and ev.get("source") != "mission":
+            self.mission.obstacle()
+            self._execute_actions()
+            self.publish_status()
+
+    # --- wykonanie akcji logiki ------------------------------------------
+    def _execute_actions(self):
+        for act in self.mission.drain_actions():
+            kind = act["action"]
+            if kind == "send_goal":
+                self._queue_goal(act["index"], act["waypoint"])
+            elif kind == "cancel_goal":
+                self._cancel_goal(act.get("reason", ""))
+            elif kind == "stop":
+                self._publish_stop(act.get("reason", ""))
+            elif kind == "event":
+                self._publish_event(act["kind"], act.get("msg", ""))
+
+    def _queue_goal(self, index, waypoint):
+        self._goal_seq += 1
+        self._pending_goal = (self._goal_seq, index, waypoint)
+        self._pending_since = time.monotonic()
+        self._try_send_pending()
+
+    def _try_send_pending(self):
+        if self._pending_goal is None:
+            return
+        if self.mission.state is not State.RUNNING:
+            self._pending_goal = None  # pauza/stop przed wysyłką: nie wysyłaj
+            return
+        if not self._nav.server_is_ready():
+            wait_s = float(self.get_parameter("nav_server_wait_s").value)
+            if wait_s > 0 and time.monotonic() - self._pending_since > wait_s:
+                self._pending_goal = None
+                self.get_logger().error(
+                    "Serwer akcji Nav2 niedostępny — misja FAULT")
+                self.mission.nav_unavailable()
+                self._execute_actions()
+                self.publish_status()
+            return
+        seq, index, (x, y, yaw) = self._pending_goal
+        self._pending_goal = None
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = str(self.get_parameter("frame_id").value)
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(x)
+        goal.pose.pose.position.y = float(y)
+        qx, qy, qz, qw = yaw_to_quaternion(float(yaw))
+        goal.pose.pose.orientation.x = qx
+        goal.pose.pose.orientation.y = qy
+        goal.pose.pose.orientation.z = qz
+        goal.pose.pose.orientation.w = qw
+        self._goal_sent_at = time.monotonic()
+        future = self._nav.send_goal_async(
+            goal, feedback_callback=lambda fb, s=seq: self._on_feedback(s, fb))
+        future.add_done_callback(
+            lambda fut, s=seq, i=index: self._on_goal_response(s, i, fut))
+        self.get_logger().info(f"Nav2: cel {index} -> ({x:.2f}, {y:.2f}, {yaw:.2f})")
+
+    def _on_goal_response(self, seq, index, future):
+        if seq != self._goal_seq:
+            return  # nieaktualny cel (cancel/resume w międzyczasie)
+        try:
+            handle = future.result()
+        except Exception as exc:
+            self.get_logger().error(f"Nav2 send_goal błąd: {exc}")
+            self.mission.nav_result(NavResult.REJECTED, index=index,
+                                    detail=str(exc))
+            self._after_nav_result()
+            return
+        if handle is None or not handle.accepted:
+            self.get_logger().warn("Nav2 odrzucił cel")
+            self.mission.nav_result(NavResult.REJECTED, index=index,
+                                    detail="cel odrzucony przez Nav2")
+            self._after_nav_result()
+            return
+        self._goal_handle = handle
+        handle.get_result_async().add_done_callback(
+            lambda fut, s=seq, i=index: self._on_result(s, i, fut))
+
+    def _on_feedback(self, seq, feedback_msg):
+        if seq != self._goal_seq:
+            return
+        fb = getattr(feedback_msg, "feedback", None)
+        dist = getattr(fb, "distance_remaining", None)
+        self.mission.nav_feedback(dist)
+
+    def _on_result(self, seq, index, future):
+        if seq != self._goal_seq:
+            return  # wynik anulowanego/starego celu — logika też go odrzuca
+        self._goal_handle = None
+        self._goal_sent_at = None
+        try:
+            wrapped = future.result()
+            status = wrapped.status
+        except Exception as exc:
+            self.get_logger().error(f"Nav2 wynik błąd: {exc}")
+            self.mission.nav_result(NavResult.UNKNOWN, index=index,
+                                    detail=str(exc))
+            self._after_nav_result()
+            return
+        result = _GOAL_STATUS.get(status, NavResult.UNKNOWN)
+        self.get_logger().info(f"Nav2: wynik celu {index}: {result.value}")
+        self.mission.nav_result(result, index=index)
+        self._after_nav_result()
+
+    def _after_nav_result(self):
+        self._execute_actions()
+        self.publish_status()
+
+    def _cancel_goal(self, reason):
+        self._pending_goal = None
+        self._goal_seq += 1  # unieważnij callbacki bieżącego celu
+        handle, self._goal_handle = self._goal_handle, None
+        self._goal_sent_at = None
+        if handle is not None:
+            try:
+                handle.cancel_goal_async()
+                self.get_logger().info(f"Nav2: cancel celu ({reason})")
+            except Exception as exc:
+                self.get_logger().warn(f"Nav2 cancel błąd: {exc}")
+
+    def _publish_stop(self, reason):
+        # Jawny STOP: zerowy Twist (most ESP32 i tak stopuje bez cmd_vel,
+        # ale nie czekamy na jego timeout).
+        self.pub_stop.publish(Twist())
+        self._publish_event("mission_stop", f"STOP misji: {reason}")
+
+    def _publish_event(self, kind, msg):
+        self.pub_events.publish(String(data=json.dumps(
+            {"type": kind, "msg": msg, "source": "mission"},
+            ensure_ascii=False)))
+
+    # --- cykliczne ---------------------------------------------------------
+    def _tick(self):
+        self._try_send_pending()
+        timeout = float(self.get_parameter("goal_timeout_s").value)
+        if timeout > 0 and self._goal_sent_at is not None \
+                and time.monotonic() - self._goal_sent_at > timeout:
+            self.get_logger().error("Timeout celu Nav2 — FAULT")
+            self.mission.goal_timed_out()
+            self._execute_actions()
         self.publish_status()
 
     def publish_status(self):
@@ -55,7 +293,14 @@ class MissionNode(Node):
         self.pub_status.publish(String(data=json.dumps({
             "state": m.state.value, "waypoint_index": m.index,
             "waypoints_total": len(m.waypoints),
-            "current": m.current, "log_tail": m.log[-5:]})))
+            "current": m.current, "blocked_reason": m.blocked_reason,
+            "link_ok": m.link_ok, "obstacle_present": m.obstacle_present,
+            "goal_active": self._goal_handle is not None
+                           or self._pending_goal is not None,
+            "nav_server_ready": self._nav.server_is_ready(),
+            "distance_remaining": m.last_feedback,
+            "log_tail": m.log[-5:]}, ensure_ascii=False)))
+
 
 def main():
     rclpy.init()
@@ -65,3 +310,7 @@ def main():
     finally:
         node.destroy_node()
         rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

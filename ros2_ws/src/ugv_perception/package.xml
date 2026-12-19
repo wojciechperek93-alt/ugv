@@ -8,7 +8,10 @@
   <buildtool_depend>ament_python</buildtool_depend>
   <depend>rclpy</depend>
   <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <!-- ultralytics + numpy: opcjonalne zależności runtime na SBC (pip),
+       celowo nie rosdep; bez nich status unavailable, nie udawana detekcja -->
   <export><build_type>ament_python</build_type></export>
 </package>

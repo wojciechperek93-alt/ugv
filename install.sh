@@ -9,7 +9,9 @@ for a in "$@"; do case "$a" in
   *) echo "Nieznana opcja: $a"; exit 2;; esac; done
 command -v python3 >/dev/null || { echo "Brak python3"; exit 1; }
 mkdir -p config operator
-[ -f config/ugv.yaml ] || echo "Brak config/ugv.yaml — pobierz kompletne repo"; 
+[ -f config/ugv.yaml ] || { echo "Brak config/ugv.yaml — pobierz kompletne repo"; exit 1; }
+# Konfiguracja jest faktycznie wczytywana (jedno źródło prawdy):
+python3 -c "import sys; sys.path.insert(0,'config'); import ugv_config as c; cfg=c.load(); print('Konfiguracja:', c.get(cfg,'vehicle.name'), 'port panelu', c.get(cfg,'operator.port'))"
 echo "== Testy hosta =="
 for t in tests/test_*.py; do echo "-- $t"; python3 "$t"; done
 if command -v g++ >/dev/null; then

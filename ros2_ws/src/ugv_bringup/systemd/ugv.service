@@ -1,14 +1,26 @@
+# Instalacja: patrz ros2_ws/INSTALACJA_SBC.md (cp do /etc/systemd/system/,
+# daemon-reload, enable --now). Dostosuj User/ścieżki/ROS_DISTRO do SBC:
+# Ubuntu 22.04 -> humble, 24.04 -> jazzy.
 [Unit]
-Description=UGV ROS 2 bringup
+Description=UGV ROS 2 bringup (most ESP32 + EKF + opis)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=ugv
-ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv_ws/install/setup.bash && ros2 launch ugv_bringup ugv.launch.py'
+SupplementaryGroups=dialout
+WorkingDirectory=/home/ugv/ugv_ws
+Environment=ROS_DISTRO=humble
+Environment=ROS_DOMAIN_ID=0
+ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv_ws/install/setup.bash && exec ros2 launch ugv_bringup ugv.launch.py'
 Restart=on-failure
 RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ugv
 
 [Install]
 WantedBy=multi-user.target

@@ -1,41 +1,53 @@
 # Integracje czujników M3: parametryzowane, domyślnie WYŁĄCZONE.
-# Sterownik włączamy dopiero po potwierdzeniu modelu/interfejsu (TBD).
+# Włączamy (enabled: true) dopiero po potwierdzeniu modelu/interfejsu.
+# Launch (sensors.launch.py) tworzy warunkowy Node sterownika tylko dla
+# wspieranych modeli z rejestru w launchu; nieznany model = czujnik
+# wyłączony z jasnym statusem w logu launchu (bez udawanego sterownika).
+# Dowolny inny sterownik można wskazać jawnie (operator zweryfikował):
+#   driver: {package: ..., executable: ..., parameters: {...},
+#            remappings: [[z, na]]}
+# driver_params nadpisuje/dokłada parametry sterownika z rejestru.
+# Sekrety (np. URL RTSP z hasłem) TYLKO ze zmiennych środowiskowych.
 sensors:
   lidar:
     enabled: false
-    model: "STL-27L (kandydat, TBD)"
-    interface: "UART/USB (TBD)"
+    model: "STL-27L"          # kandydat TBD; wspierane też: LD19, RPLIDAR
+    port: /dev/ttyUSB0        # TBD po podłączeniu
+    baud: 921600              # STL-27L; LD19: 230400 (zweryfikować)
     topic: /scan
     frame_id: lidar_link
-    range_max_m: 12.0        # TBD wg datasheet wybranego modelu
+    range_max_m: 12.0         # TBD wg datasheet wybranego modelu
   imu:
     enabled: false
-    model: "MPU6050"
+    model: "MPU6050"          # brak sterownika w rejestrze: driver: TBD
     interface: "I2C (TBD adres/magistrala na SBC)"
     topic: /imu/data
     frame_id: imu_link
   gps:
     enabled: false
-    model: "NEO-M8N"
-    interface: "UART (TBD port)"
+    model: "NEO-M8N"          # wspierane: NEO-M8N (NMEA), UBLOX (ublox_gps)
+    port: /dev/ttyACM0        # TBD port UART/USB
+    baud: 9600
     topic: /gps/fix
     frame_id: gps_link
     note: "tylko przybliżona pozycja globalna, nie do nawigacji lokalnej"
   camera:
     enabled: false
-    model: "Tapo C530WS (kandydat, TBD)"
-    interface: "RTSP/PoE (TBD adres; sekrety poza repo)"
+    model: "Tapo C530WS"      # wspierane: Tapo C530WS/RTSP (gscam), USB
+    # URL RTSP z env UGV_CAMERA_RTSP_URL (sekret poza repo); bez env
+    # kamera zostaje wyłączona ze statusem missing_env.
+    device: /dev/video0       # tylko model USB
     topic: /camera/image_raw
     frame_id: camera_link
   mmwave:
     enabled: false
-    model: "posiadany, model TBD"
+    model: "TBD"              # posiadany, model do potwierdzenia; driver: TBD
     interface: "TBD (UART?)"
     topic: /radar/targets
     frame_id: radar_link
   thermal:
     enabled: false
-    model: "AMG8833 8x8"
+    model: "AMG8833"          # brak sterownika w rejestrze: driver: TBD
     interface: "I2C"
     topic: /thermal/image
     frame_id: thermal_link

@@ -26,15 +26,49 @@ Sprawdź VID/PID: `lsusb` (TBD — wpisać do
     sudo udevadm control --reload && sudo udevadm trigger
     ls -l /dev/ugv_esp32
 
-## 4. Start ręczny i systemd
+## 4. Start ręczny
 
+    source /opt/ros/$ROS_DISTRO/setup.bash
+    source ~/ugv_ws/install/setup.bash
     ros2 launch ugv_bringup ugv.launch.py
+    # opcjonalnie: battery_profile:=12S, geometria/czujniki, np. lidar_z:=0.42
     ros2 topic echo /ugv/status
 
-Usługa: dostosuj użytkownika/ścieżki w `ugv_bringup/systemd/ugv.service`
-(ROS_DISTRO w Environment), `sudo systemctl enable --now ugv`.
+## 5. systemd (start przy boocie)
 
-## 5. Status testów
+Jednorazowo utwórz użytkownika usługi i daj mu dostęp do portu szeregowego:
+
+    sudo useradd -m -s /bin/bash ugv   # jeśli nie istnieje; workspace w /home/ugv/ugv_ws
+    sudo usermod -aG dialout ugv
+
+W unitach (`src/ugv_bringup/systemd/ugv.service`,
+`ugv-vizanti.service`) ustaw `Environment=ROS_DISTRO=` zgodnie z systemem
+(Ubuntu 22.04 -> `humble`, 24.04 -> `jazzy`) oraz `User`/ścieżki, jeśli
+workspace nie jest w `/home/ugv/ugv_ws`. Potem zainstaluj unity:
+
+    sudo cp src/ugv_bringup/systemd/ugv.service \
+            src/ugv_bringup/systemd/ugv-vizanti.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now ugv.service
+    sudo systemctl enable --now ugv-vizanti.service   # po instalacji Vizanti, pkt 6
+    systemctl status ugv ugv-vizanti
+
+Logi (oba unity piszą do journala):
+
+    journalctl -u ugv -f
+    journalctl -u ugv-vizanti -f
+    journalctl -u ugv --since today -p warning
+
+Restart po zmianie configu/launch: `sudo systemctl restart ugv`.
+
+## 6. Vizanti (panel web)
+
+Konkretna instalacja i uruchomienie: `SIEC_I_VIZANTI.md` (gałąź `ros2`
+repo MoffKalast/vizanti, `ros2 launch vizanti_server
+vizanti_server.launch.py`, panel http://<IP_SBC>:5000, rosbridge 5001).
+Jako usługa: `ugv-vizanti.service` z pkt 5.
+
+## 7. Status testów
 W środowisku przygotowania M2 ROS 2/colcon NIE były zainstalowane:
 budowa colcon i uruchomienie launch = NIEWYKONANO. Polecenia powyżej
 są procedurą do wykonania na SBC; składnia Python/YAML/XML i logika

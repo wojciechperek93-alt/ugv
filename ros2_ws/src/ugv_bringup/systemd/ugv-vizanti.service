@@ -1,0 +1,26 @@
+# Vizanti (panel web, port 5000; rosbridge 5001) — instalacja pakietu
+# vizanti_server i tego unitu: ros2_ws/SIEC_I_VIZANTI.md oraz
+# ros2_ws/INSTALACJA_SBC.md. Dostęp tylko LAN/VPN, nigdy publicznie.
+# Dostosuj User/ścieżki/ROS_DISTRO do SBC (22.04 -> humble, 24.04 -> jazzy).
+[Unit]
+Description=UGV Vizanti web panel (rosbridge)
+After=network-online.target ugv.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ugv
+WorkingDirectory=/home/ugv/ugv_ws
+Environment=ROS_DISTRO=humble
+Environment=ROS_DOMAIN_ID=0
+ExecStart=/bin/bash -lc 'source /opt/ros/$ROS_DISTRO/setup.bash && source /home/ugv/ugv_ws/install/setup.bash && exec ros2 launch vizanti_server vizanti_server.launch.py'
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ugv-vizanti
+
+[Install]
+WantedBy=multi-user.target

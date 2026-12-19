@@ -1,5 +1,9 @@
 ugv_detection:
   ros__parameters:
     image_topic: /camera/image_raw   # TBD wg kamery (Tapo C530WS RTSP -> most)
+    detector_mode: auto              # auto|yolo|mock|off; mock tylko sym/testy
     model_path: ""                   # TBD: ścieżka wag YOLO na SBC
     min_confidence: 0.5
+    event_min_interval_s: 2.0        # throttling zdarzeń per typ
+    mock_label: person               # tylko detector_mode=mock
+    mock_confidence: 0.9

@@ -1,46 +1,123 @@
-"""Węzeł detekcji zdarzeń (interfejs YOLO).
+"""Węzeł detekcji zdarzeń: sensor_msgs/Image -> /ugv/events.
 
-Wejście: obraz z parametru image_topic. Wyjście: /ugv/events (JSON:
-osoba/pojazd/zwierze). Bez modelu/biblioteki węzeł raportuje
-status 'unavailable' i NIE udaje detekcji. Bez uzbrojenia/konfrontacji.
+Parametry: image_topic, detector_mode (auto|yolo|mock|off), model_path,
+min_confidence, event_min_interval_s, mock_label, mock_confidence.
+- yolo/auto z modelem: inferencja ultralytics YOLO na każdej klatce;
+- mock: deterministyczna detekcja mock_label na każdej klatce, zdarzenia
+  oznaczone source="mock" (symulacja/testy, nie udaje kamery/modelu);
+- brak modelu/biblioteki albo off: status 'unavailable' z powodem,
+  klatki są liczone, ale NIE ma udawanych detekcji.
+Wyjście: /ugv/events (JSON osoba/pojazd/zwierze + label/confidence/bbox/
+source), status: /ugv/detection_status (JSON). Bez uzbrojenia/konfrontacji.
 """
 import json
 import os
+import time
+
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image
 from std_msgs.msg import String
-from .detection_logic import to_event
+
+from .detection_logic import (EventThrottler, MockDetector, YoloDetector,
+                              decode_image_buffer, detections_to_events)
+
 
 class DetectionNode(Node):
     def __init__(self):
         super().__init__("ugv_detection")
         self.declare_parameter("image_topic", "/camera/image_raw")
+        self.declare_parameter("detector_mode", "auto")  # auto|yolo|mock|off
         self.declare_parameter("model_path", "")       # TBD: wagi YOLO na SBC
         self.declare_parameter("min_confidence", 0.5)
+        self.declare_parameter("event_min_interval_s", 2.0)
+        self.declare_parameter("mock_label", "person")
+        self.declare_parameter("mock_confidence", 0.9)
+        try:
+            self.declare_parameter("use_sim_time", False)
+        except Exception:
+            pass  # rclpy deklaruje use_sim_time automatycznie
+        self.image_topic = str(self.get_parameter("image_topic").value)
+        self.min_confidence = float(self.get_parameter("min_confidence").value)
+        self.throttler = EventThrottler(
+            float(self.get_parameter("event_min_interval_s").value))
+        self.frames_received = 0
+        self.events_published = 0
+        self.last_frame_at = None
+        self.last_error = None
+        self.detector, self.status, self.reason = self._make_detector()
         self.pub_events = self.create_publisher(String, "/ugv/events", 10)
-        self.pub_status = self.create_publisher(String, "/ugv/detection_status", 10)
-        self.model = None
-        model_path = self.get_parameter("model_path").value
-        if model_path and os.path.exists(model_path):
-            try:
-                from ultralytics import YOLO
-                self.model = YOLO(model_path)
-            except Exception as exc:
-                self.get_logger().warn(f"YOLO niedostępne: {exc}")
-        if self.model is None:
-            self.get_logger().warn(
-                "Detekcja niedostępna (brak modelu/biblioteki) — status unavailable")
-        self.create_timer(5.0, self.publish_status)
+        self.pub_status = self.create_publisher(
+            String, "/ugv/detection_status", 10)
+        self.create_subscription(Image, self.image_topic, self.on_image,
+                                 qos_profile_sensor_data)
+        self.create_timer(2.0, self.publish_status)
+        self.get_logger().info(
+            f"Detekcja: {self.status} ({self.reason}), topic {self.image_topic}")
+        self.publish_status()
+
+    def _make_detector(self):
+        mode = str(self.get_parameter("detector_mode").value).strip().lower()
+        if mode == "off":
+            return None, "unavailable", "detector_mode=off"
+        if mode == "mock":
+            label = str(self.get_parameter("mock_label").value)
+            conf = float(self.get_parameter("mock_confidence").value)
+            return MockDetector([(label, conf)]), "mock", \
+                f"mock-detektor ({label} {conf}), tylko symulacja/testy"
+        if mode not in ("auto", "yolo"):
+            return None, "unavailable", f"nieznany detector_mode={mode!r}"
+        model_path = str(self.get_parameter("model_path").value)
+        if not model_path:
+            return None, "unavailable", "brak model_path (wagi YOLO TBD na SBC)"
+        if not os.path.exists(model_path):
+            return None, "unavailable", f"model nie istnieje: {model_path}"
+        try:
+            from ultralytics import YOLO
+            return YoloDetector(YOLO(model_path)), "ready", \
+                f"YOLO: {os.path.basename(model_path)}"
+        except Exception as exc:
+            return None, "unavailable", f"YOLO niedostępne: {exc}"
+
+    def on_image(self, msg):
+        self.frames_received += 1
+        self.last_frame_at = time.monotonic()
+        if self.detector is None:
+            return  # unavailable: liczymy klatki, nie udajemy detekcji
+        try:
+            if isinstance(self.detector, MockDetector):
+                detections = self.detector.detect(None)
+            else:
+                frame = decode_image_buffer(
+                    msg.data, msg.width, msg.height, msg.encoding, msg.step)
+                detections = self.detector.detect(frame)
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.get_logger().warn(f"Detekcja klatki nieudana: {exc}")
+            return
+        now = time.monotonic()
+        for event in detections_to_events(
+                detections, self.min_confidence,
+                source=self.detector.source):
+            if not self.throttler.allow(event["type"], now):
+                continue
+            event["frame_id"] = getattr(msg.header, "frame_id", "")
+            self.pub_events.publish(String(
+                data=json.dumps(event, ensure_ascii=False)))
+            self.events_published += 1
 
     def publish_status(self):
-        self.pub_status.publish(String(data=json.dumps(
-            {"detection": "ready" if self.model else "unavailable"})))
+        age = None if self.last_frame_at is None else \
+            round(time.monotonic() - self.last_frame_at, 1)
+        self.pub_status.publish(String(data=json.dumps({
+            "detection": self.status, "reason": self.reason,
+            "image_topic": self.image_topic,
+            "frames_received": self.frames_received,
+            "last_frame_age_s": age,
+            "events_published": self.events_published,
+            "last_error": self.last_error}, ensure_ascii=False)))
 
-    def emit(self, label, confidence):
-        event = to_event(label, confidence,
-                         float(self.get_parameter("min_confidence").value))
-        if event:
-            self.pub_events.publish(String(data=json.dumps(event)))
 
 def main():
     rclpy.init()
@@ -50,3 +127,7 @@ def main():
     finally:
         node.destroy_node()
         rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
