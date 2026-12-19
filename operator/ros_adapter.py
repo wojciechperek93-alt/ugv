@@ -71,6 +71,8 @@ except Exception:  # host bez ROS 2: typy zastępcze, logika testowalna
 
 STATUS_FRESH_S = 2.0     # starszy /ugv/status = unavailable, rc_ok=False
 ODOM_FRESH_S = 2.0
+BATTERY_FRESH_S = 5.0    # starsza bateria = nieznana (None), nie stara wartość
+MISSION_FRESH_S = 2.0    # starszy mission_status = misja nieznana
 MISSION_ACTIONS = ("start", "pause", "resume", "stop", "cancel", "waypoints")
 
 
@@ -127,8 +129,11 @@ class RosAdapter:
         self.route = []                             # ostatnia trasa z panelu
         self.events = []
         self.stop_latch = False
-        self.stop_confirmed = False
+        self.stop_confirmed = False            # fizyczne zatrzymanie
+        self.stop_command_confirmed = False    # most przyjął zatrzask STOP
         self.stop_requested_t = 0.0
+        self._status_seq = 0
+        self._stop_request_seq = 0
         self.pubs = {}
         if self.node is None and HAS_ROS:
             if not rclpy.ok():
@@ -165,8 +170,12 @@ class RosAdapter:
             return
         with self.lock:
             self.last, self.last_t = data, self.clock()
-            if self.stop_latch and self._confirms_stop_locked():
-                self.stop_confirmed = True
+            self._status_seq += 1
+            if self.stop_latch:
+                if self._command_confirmed_locked():
+                    self.stop_command_confirmed = True
+                if self._confirms_stop_locked():
+                    self.stop_confirmed = True
 
     def _on_odom(self, msg):
         pos = _get(msg, "pose", "pose", "position")
@@ -185,6 +194,8 @@ class RosAdapter:
             self.odom = {"x": float(x), "y": float(y), "yaw": yaw,
                          "speed_ms": float(speed)}
             self.odom_t = self.clock()
+            if self.stop_latch and self._confirms_stop_locked():
+                self.stop_confirmed = True
 
     def _on_battery(self, msg):
         pct = _get(msg, "percentage")
@@ -240,27 +251,54 @@ class RosAdapter:
             return abs(self.odom["speed_ms"]) <= 0.05
         return None  # nieznana
 
+    # Źródła/przyczyny stopu uznawane za potwierdzenie polecenia STOP;
+    # dowolny inny stop_reason (np. brak RC) NIE potwierdza naszego STOP.
+    _STOP_SOURCES = ("stop", "stop_panel", "stop_teleop_latch")
+    _STOP_REASONS = ("STOP operatora", "E-STOP",
+                     "STOP po teleopie (zatrzask; wymagane nowe polecenie)")
+
     def _command_stopped_locked(self):
         st = self.last or {}
-        return (st.get("source") == "stop"
+        return (st.get("source") in self._STOP_SOURCES
                 or str(st.get("state", "")).upper() in ("ESTOP", "DISARMED")
-                or bool(st.get("stop_reason")))
+                or st.get("stop_reason") in self._STOP_REASONS)
+
+    def _status_after_request_locked(self):
+        """Świeży, ważny status odebrany PO żądaniu STOP."""
+        if not self._status_fresh_locked():
+            return False
+        if self._status_seq <= self._stop_request_seq:
+            return False  # status sprzed żądania niczego nie potwierdza
+        st = self.last or {}
+        if st.get("telemetry_valid") is not True:
+            return False
+        return str(st.get("state", "")).upper() in (
+            "ESTOP", "FAULT", "ARMED", "DISARMED")
+
+    def _command_confirmed_locked(self):
+        """Potwierdzenie POLECENIA: most po żądaniu raportuje zatrzask."""
+        return self._status_after_request_locked() and \
+            self._command_stopped_locked()
 
     def _confirms_stop_locked(self):
-        if not self._status_fresh_locked() or not self._command_stopped_locked():
+        """Potwierdzenie FIZYCZNEGO zatrzymania: polecenie potwierdzone
+        i ZNANA świeża prędkość ~0. Nieznana prędkość nie potwierdza."""
+        if not self._command_confirmed_locked():
             return False
-        speed_ok = self._speed_ok_locked()
-        return speed_ok is not False  # znana prędkość >0 = jeszcze jedzie
+        return self._speed_ok_locked() is True
 
     def _is_neutral_locked(self):
-        """Neutralny stan do resetu STOP: świeży status, napęd zatrzymany,
-        prędkość ~0 (gdy znana), misja nie jest running."""
+        """Neutralny stan do resetu STOP: fizycznie potwierdzone
+        zatrzymanie i ZNANA, świeża, nie-running misja. Brak aktualnych
+        danych = reset zablokowany."""
         if not self._confirms_stop_locked():
             return False
+        if self.mission_raw is None or \
+                self.clock() - self.mission_t > MISSION_FRESH_S:
+            return False  # nieznana misja nie jest neutralna
         mission = self._mission_locked()
-        if mission["state"] == "running":
-            return False
-        return True
+        return mission["state"] in (
+            "idle", "paused", "stopped", "done", "fault")
 
     def _mission_locked(self):
         raw = self.mission_raw or {}
@@ -296,10 +334,14 @@ class RosAdapter:
                 available, reason = True, raw.get("stop_reason")
             if self.stop_latch:
                 reason = "STOP operatora"
-            odom = self.odom or {}
-            battery = self.battery_pct
-            if battery is None and isinstance(raw.get("battery_pct"),
-                                              (int, float)):
+            odom = self.odom if (self.odom is not None and
+                                 now - self.odom_t <= ODOM_FRESH_S) else {}
+            battery = self.battery_pct if (
+                self.battery_pct is not None and
+                now - self.battery_t <= BATTERY_FRESH_S) else None
+            if battery is None and fresh and isinstance(
+                    raw.get("battery_pct"), (int, float)) and \
+                    math.isfinite(raw["battery_pct"]):
                 battery = float(raw["battery_pct"])
             return {
                 "available": available, "demo": False,
@@ -314,6 +356,10 @@ class RosAdapter:
                 "stop_reason": reason,
                 "stop_latch": self.stop_latch,
                 "stop_confirmed": bool(self.stop_latch and self.stop_confirmed),
+                "stop_command_confirmed": bool(
+                    self.stop_latch and self.stop_command_confirmed),
+                "stop_physically_confirmed": bool(
+                    self.stop_latch and self.stop_confirmed),
                 "battery_pct": (round(battery, 1)
                                 if battery is not None else None),
                 "speed_ms": (round(odom["speed_ms"], 2) if odom else
@@ -373,6 +419,10 @@ class RosAdapter:
         with self.lock:
             if self.stop_latch and action in ("start", "resume"):
                 raise PermissionError("STOP aktywny — reset STOP przed startem misji")
+            if action in ("start", "resume", "waypoints") and \
+                    not self._status_fresh_locked():
+                raise PermissionError(
+                    "brak świeżego /ugv/status — planowanie ruchu zablokowane")
             if route is None and action == "start" and self.route:
                 route = [list(wp) for wp in self.route]
         if self.node is None:
@@ -397,7 +447,9 @@ class RosAdapter:
         with self.lock:
             self.stop_latch = True
             self.stop_confirmed = False
+            self.stop_command_confirmed = False
             self.stop_requested_t = self.clock()
+            self._stop_request_seq = self._status_seq
         published = []
         zero = Twist()  # linear/angular = 0
         for name, msg in (
@@ -415,11 +467,15 @@ class RosAdapter:
         with self.lock:
             # Status sprzed żądania nie potwierdza; świeży po żądaniu tak,
             # jeśli już wtedy pokazywał zatrzymanie (callback mógł zdążyć).
-            if self.last_t >= self.stop_requested_t and \
-                    self._confirms_stop_locked():
+            if self._command_confirmed_locked():
+                self.stop_command_confirmed = True
+            if self._confirms_stop_locked():
                 self.stop_confirmed = True
             return {"published": bool(published) and all(published),
-                    "confirmed": self.stop_confirmed, "stop_latch": True}
+                    "confirmed": self.stop_confirmed,
+                    "command_confirmed": self.stop_command_confirmed,
+                    "physically_confirmed": self.stop_confirmed,
+                    "stop_latch": True}
 
     def reset_stop(self):
         """Reset zatrzasku tylko po potwierdzeniu neutralnego stanu.
@@ -447,4 +503,5 @@ class RosAdapter:
         with self.lock:
             self.stop_latch = False
             self.stop_confirmed = False
+            self.stop_command_confirmed = False
         return {"ok": True, "stop_latch": False, "published": True}

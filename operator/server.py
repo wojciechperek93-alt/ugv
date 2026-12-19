@@ -151,6 +151,7 @@ class DemoVehicle:
             return {
                 "available": True, "demo": True, "rc_ok": self.rc_ok,
                 "armed": self.mock.armed, "mode": self.mode,
+                "auto": self.mode == "AUTO",
                 "state": "ESTOP" if self.stop_latch else
                          ("FAULT" if self.mock.fault else "ARMED"),
                 "stop_reason": reason, "stop_latch": self.stop_latch,
@@ -181,7 +182,8 @@ class App:
         self.monitor = monitor or Monitor(
             EventStore(events_path or Path(__file__).parent / "events.db"),
             Notifier())
-        self.scheduler = Scheduler(state_path=Path(__file__).parent / "events.db")
+        self.scheduler = Scheduler(
+            state_path=events_path or Path(__file__).parent / "events.db")
         self.ros_events = None
         if real:
             try:

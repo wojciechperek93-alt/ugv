@@ -94,13 +94,14 @@ async function refresh(){
  $("#mode").textContent=ST.mode||"";
  $("#batt").textContent="🔋 "+(ST.battery_pct??"—")+"%";
  $("#reason").textContent=ST.stop_latch
-  ?("STOP operatora"+(ST.stop_confirmed?" (potwierdzony)":" (oczekiwanie na potwierdzenie)"))
+  ?("STOP operatora"+(ST.stop_physically_confirmed?" (fizycznie potwierdzony)":ST.stop_command_confirmed?" (polecenie potwierdzone, czekam na fizyczny stop)":" (oczekiwanie na potwierdzenie)"))
   :(ST.stop_reason||"");
  render()}
 function card(t,inner){return `<div class="card"><h3>${esc(t)}</h3>${inner}</div>`}
 function missionText(){const m=ST.mission||{};
+ const total=m.total??(m.waypoints||[]).length;
  return `Stan: <b>${esc(m.state||"—")}</b>, waypoint `+
-  `${m.waypoints&&m.waypoints.length?((m.idx||0)+1):0}/${m.total??(m.waypoints||[]).length||0}`}
+  `${m.waypoints&&m.waypoints.length?((m.idx||0)+1):0}/${total}`}
 function updateDynamic(){
  if(tab==="Misje"){const el=$("#mission-state");if(el)el.innerHTML=missionText();
   const cur=$("#mission-current");

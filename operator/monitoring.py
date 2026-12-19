@@ -473,9 +473,9 @@ def validate_schedule(s):
 class Scheduler:
     """Harmonogramy patroli cron-like; bez samowznowienia po fault.
 
-    Bramka telemetrii: due tylko gdy status ma available != False,
-    liczbową baterię >= min_battery, stan inny niż FAULT/ESTOP oraz
-    rc_ok=True. Brak telemetrii (np. {'available': False}) => [].
+    Bramka telemetrii: due tylko przy available is True, state=ARMED,
+    armed i AUTO (auto=True albo mode=AUTO), rc_ok=True, bez zatrzasku
+    STOP i baterii >= min_battery. DISARMED/brak danych => [].
     Zablokowany termin nie jest konsumowany. Wykonane terminy są trwałe
     przy state_path (plik SQLite; może być ten sam co events.db) albo
     env UGV_SCHEDULER_DB; zapis następuje przed zwróceniem due
@@ -504,18 +504,21 @@ class Scheduler:
     def _telemetry_ok(self, status):
         if not isinstance(status, dict) or not status:
             return False
-        if status.get("available") is False:
+        if status.get("available") is not True:
+            return False
+        if status.get("stop_latch"):
+            return False  # harmonogram nie odblokowuje zatrzasku STOP
+        if status.get("armed") is not True or status.get("rc_ok") is not True:
+            return False
+        if status.get("auto") is not True and \
+                str(status.get("mode", "")).upper() != "AUTO":
             return False
         batt = status.get("battery_pct")
         if not isinstance(batt, (int, float)) or isinstance(batt, bool) \
                 or not math.isfinite(batt) or batt < self.min_battery:
             return False  # brak telemetrii baterii = nie startujemy
-        state = status.get("state")
-        if not isinstance(state, str) or not state \
-                or state in ("FAULT", "ESTOP"):
-            return False  # po fault start tylko decyzją operatora
-        if status.get("rc_ok") is not True:
-            return False  # brak potwierdzenia RC = nie startujemy
+        if status.get("state") != "ARMED":
+            return False  # DISARMED/FAULT/ESTOP: start tylko operator
         return True
 
     def _mark_fired(self, key, now):

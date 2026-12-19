@@ -100,6 +100,14 @@ def test_real_fake_adapter(tmp):
         code, _ = call(base, "/api/mission", {"action": "start"})
         assert code == 403 and not node.pubs["/ugv/mission_cmd"].msgs
 
+        # planowanie ruchu bez świeżego statusu = zablokowane (403)
+        code, _ = call(base, "/api/mission",
+                       {"action": "waypoints", "waypoints": [[1, 2]]}, tok)
+        assert code == 403, code
+        node.send("/ugv/status", {"state": "ARMED", "source": "stop",
+                                  "stop_reason": "brak świeżego /cmd_vel",
+                                  "telemetry_valid": True,
+                                  "armed": True, "auto": True, "rc_ok": True})
         # misja real przez adapter (nie 501): trasa + start z trasą
         code, r = call(base, "/api/mission",
                        {"action": "waypoints",
@@ -122,8 +130,8 @@ def test_real_fake_adapter(tmp):
         # rc_ok ze statusu mostu; brak pola = False -> teleop 403,
         # ale komenda zero zawsze przechodzi
         node.send("/ugv/status", {"state": "ARMED", "source": "nav",
-                                  "stop_reason": None, "armed": True,
-                                  "auto": True})
+                                  "stop_reason": None, "telemetry_valid": True,
+                                  "armed": True, "auto": True})
         _, st = call(base, "/api/status", headers=tok)
         assert st["available"] and st["rc_ok"] is False, st
         code, _ = call(base, "/api/teleop", {"throttle": 0.5, "steer": 0}, tok)
@@ -131,8 +139,9 @@ def test_real_fake_adapter(tmp):
         code, _ = call(base, "/api/teleop", {"throttle": 0, "steer": 0}, tok)
         assert code == 200
         node.send("/ugv/status", {"state": "ARMED", "source": "nav",
-                                  "stop_reason": None, "armed": True,
-                                  "auto": True, "rc_ok": True})
+                                  "stop_reason": None, "telemetry_valid": True,
+                                  "armed": True, "auto": True,
+                                  "rc_ok": True})
         code, _ = call(base, "/api/teleop", {"throttle": 0.5, "steer": 0}, tok)
         assert code == 200
         assert node.pubs["/cmd_vel_teleop"].msgs[-1].linear.x == 1.0
@@ -178,6 +187,7 @@ def test_real_fake_adapter(tmp):
         # potwierdzenie neutralnego stanu -> reset kasuje zatrzask
         node.send("/ugv/status", {"state": "ESTOP", "source": "stop",
                                   "stop_reason": "STOP operatora",
+                                  "telemetry_valid": True,
                                   "armed": True, "auto": True, "rc_ok": True})
         _, st = call(base, "/api/status", headers=tok)
         assert st["stop_confirmed"], st
@@ -193,8 +203,9 @@ def test_real_fake_adapter(tmp):
 
         # monitoring/harmonogram także w real (nie tylko demo vehicle)
         node.send("/ugv/status", {"state": "ARMED", "source": "stop",
-                                  "stop_reason": None, "armed": True,
-                                  "auto": True, "rc_ok": True})
+                                  "stop_reason": None, "telemetry_valid": True,
+                                  "armed": True, "auto": True,
+                                  "rc_ok": True})
         node.subs["/battery_state"](SimpleNamespace(percentage=0.8))
         app.store["schedules"] = [{"time": "12:34", "name": "realny",
                                    "days": [5]}]  # 2026-12-19 = sobota
@@ -216,8 +227,8 @@ def test_real_fake_adapter(tmp):
         bare = RosAdapter()
         try:
             bare.mission("start"); assert False, "misja bez ROS przeszła"
-        except RuntimeError:
-            pass
+        except (RuntimeError, PermissionError):
+            pass  # brak ROS / brak świeżego statusu: odmowa publikacji
         r = bare.stop()
         assert r["stop_latch"] and not r["published"]
         assert not bare.reset_stop()["ok"]  # brak potwierdzenia neutralnego

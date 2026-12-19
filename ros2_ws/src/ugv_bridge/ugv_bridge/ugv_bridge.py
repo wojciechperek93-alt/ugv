@@ -201,6 +201,59 @@ def battery_percentage(voltage, profile):
     return max(0.0, min(1.0, (voltage - empty) / (full - empty)))
 
 
+STOP_SOURCES = ("panel", "mission")
+
+
+def parse_stop_cmd(raw):
+    """Ścisły kontrakt /ugv/stop_cmd -> (stop: bool, source) albo None.
+
+    Tylko jawna poprawna komenda zmienia zatrzask: JSON {"stop": true|false}
+    (bool, nie null/1/"true"; opcjonalnie "source": "panel"|"mission"|
+    "operator_panel") albo plain-text "stop"/"reset". Ramki {}, {"stop":null},
+    {"foo":1}, garbage zwracają None i NIE zwalniają zatrzasku.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.lower() == "stop":
+        return (True, "panel")
+    if text.lower() == "reset":
+        return (False, "panel")
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("stop"), bool):
+        return None
+    source = data.get("source", "panel")
+    if source == "operator_panel":
+        source = "panel"
+    if source not in STOP_SOURCES:
+        return None
+    return (data["stop"], source)
+
+
+class StopLatches:
+    """Zatrzaski STOP per źródło; reset zwalnia tylko własne źródło,
+    a każda zmiana kasuje zapamiętane komendy (stara misja nie wraca)."""
+
+    def __init__(self):
+        self.latched = {s: False for s in STOP_SOURCES}
+
+    @property
+    def active(self):
+        return any(self.latched.values())
+
+    def apply(self, raw):
+        """True gdy komenda poprawna i zastosowana; False = bez zmian."""
+        parsed = parse_stop_cmd(raw)
+        if parsed is None:
+            return False
+        stop, source = parsed
+        self.latched[source] = stop
+        return True
+
+
 class UgvBridge(Node):
     def __init__(self):
         super().__init__("ugv_bridge")
@@ -236,7 +289,7 @@ class UgvBridge(Node):
         self.cmd = None; self.cmd_time = 0.0
         self.teleop = None; self.teleop_time = 0.0
         self.teleop_stop = False  # jawny STOP z teleopa (np. NaN)
-        self.panel_stop = False   # zatrzask /ugv/stop_cmd z panelu
+        self.stop_latches = StopLatches()  # zatrzaski /ugv/stop_cmd per źródło
         self.last_tel = None; self.last_tel_time = 0.0
         self.source = "stop"
         self.x = self.y = self.yaw = 0.0
@@ -248,6 +301,8 @@ class UgvBridge(Node):
         self.create_subscription(String, "/ugv/stop_cmd",
                                  self.on_stop_cmd, 10)
         self.status_pub = self.create_publisher(String, "/ugv/status", 10)
+        self.link_pub = self.create_publisher(String, "/ugv/link_status", 10)
+        self._link_state = None
         self.diag_pub = self.create_publisher(
             DiagnosticArray, "/diagnostics", 10)
         self.create_timer(0.5, self.publish_status)
@@ -290,17 +345,23 @@ class UgvBridge(Node):
             self.teleop_stop = False
         self.teleop_time = time.monotonic()
 
+    @property
+    def panel_stop(self):
+        return self.stop_latches.active
+
     def on_stop_cmd(self, msg):
-        # Jawny STOP panelu: zatrzask stop=1 do ESP32, blokuje też Nav2;
-        # reset tylko jawną komendą {"stop": false} po neutralnym stanie.
-        try:
-            data = json.loads(msg.data)
-            self.panel_stop = bool(data.get("stop")) if isinstance(data, dict) \
-                else msg.data.strip().lower() in ("stop", "true", "1")
-        except (ValueError, TypeError):
-            self.panel_stop = msg.data.strip().lower() in ("stop", "true", "1")
-        if self.panel_stop:
-            self.cmd = None; self.teleop = None
+        # Tylko jawna poprawna komenda zmienia zatrzask (parse_stop_cmd);
+        # zła ramka ({}, {"stop":null}, garbage) NIE zwalnia STOP.
+        # STOP i reset kasują stare cmd/teleop: reset nie wznawia misji,
+        # napęd ruszy dopiero na świeżą komendę po resecie.
+        if not self.stop_latches.apply(msg.data):
+            self.get_logger().warn(
+                f"/ugv/stop_cmd: odrzucona ramka {msg.data!r}",
+                throttle_duration_sec=5.0)
+            return
+        self.cmd = None; self.cmd_time = 0.0
+        self.teleop = None; self.teleop_time = 0.0
+        self.teleop_stop = False
 
     def publish_status(self):
         age = time.monotonic() - self.last_tel_time if self.last_tel else 999
@@ -329,6 +390,13 @@ class UgvBridge(Node):
         }
         msg = String(); msg.data = json.dumps(status)
         self.status_pub.publish(msg)
+        # Watchdog łączności: świeża ważna telemetria ESP32 = ok, inaczej
+        # lost. Publikowany cyklicznie z publish_status (0,5 s), nie ręcznie;
+        # mission_node na "lost" anuluje cel i zatrzaskuje STOP.
+        link = "ok" if fresh_valid else "lost"
+        self._link_state = link
+        lmsg = String(); lmsg.data = link
+        self.link_pub.publish(lmsg)
         diag = DiagnosticArray()
         diag.header.stamp = self.get_clock().now().to_msg()
         st = DiagnosticStatus()

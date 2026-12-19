@@ -68,7 +68,8 @@ def main():
     sched = Scheduler()
     now = datetime(2026, 12, 19, 22, 0)  # sobota
     s = [{"name": "nocny", "time": "22:00", "days": [5], "mission": "patrol"}]
-    ok = {"battery_pct": 80, "state": "ARMED", "rc_ok": True}
+    ok = {"available": True, "battery_pct": 80, "state": "ARMED",
+          "armed": True, "auto": True, "rc_ok": True}
     assert len(sched.due(s, now, ok)) == 1
     assert sched.due(s, now, ok) == []  # nie dwa razy ten sam termin
     sched2 = Scheduler()
@@ -83,7 +84,7 @@ def test_scheduler_telemetry_gate():
     now = datetime(2026, 12, 19, 22, 0)
     s = [{"name": "nocny", "time": "22:00", "days": [5]}]
     ok = {"available": True, "battery_pct": 80, "state": "ARMED",
-          "rc_ok": True}
+          "armed": True, "auto": True, "rc_ok": True}
     for status in ({"available": False}, {}, None, "brak",
                    {"available": True},                       # brak telemetrii
                    {"battery_pct": 80, "state": "ARMED"},     # brak RC
@@ -105,7 +106,8 @@ def test_scheduler_persistent_fired():
     state = tmp / "events.db"  # ten sam plik co historia zdarzeń
     now = datetime(2026, 12, 19, 22, 0)
     s = [{"name": "nocny", "time": "22:00", "days": [5]}]
-    ok = {"battery_pct": 80, "state": "ARMED", "rc_ok": True}
+    ok = {"available": True, "battery_pct": 80, "state": "ARMED",
+          "armed": True, "auto": True, "rc_ok": True}
     assert len(Scheduler(state_path=state).due(s, now, ok)) == 1
     # restart w tej samej minucie: termin już wykonany, bez duplikatu
     assert Scheduler(state_path=state).due(s, now, ok) == []
