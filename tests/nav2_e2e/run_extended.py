@@ -55,7 +55,11 @@ def write_report(scenario_id, artifacts, facts, trace):
         fh.write("\n")
     fields = ["t", "x", "y", "yaw", "cmd_v", "cmd_w",
               "cmd_smoothed_v", "cmd_smoothed_w", "collision_action",
-              "mission_state", "waypoint_index", "drive_v", "drive_w"]
+              "mission_state", "waypoint_index", "drive_v", "drive_w",
+              # Telemetria decyzji bramki/ramek/stanu mocka (diagnoza
+              # recovery E2E #10: historia stop/auto_ready/bramki).
+              "bridge_source", "safety_gate_ok", "auto_ready",
+              "stop_latch", "last_bridge_frame"]
     with open(os.path.join(artifacts, "trace.csv"), "w", newline="",
               encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
@@ -280,6 +284,12 @@ class Recorder:
                     "waypoint_index"),
                 "drive_v": self.drive_state.get("v"),
                 "drive_w": self.drive_state.get("omega"),
+                "bridge_source": self.bridge_status.get("source"),
+                "safety_gate_ok": self.safety_gate.get("ok"),
+                "auto_ready": self.drive_state.get("auto_ready"),
+                "stop_latch": self.drive_state.get("stop_latch"),
+                "last_bridge_frame": self.drive_state.get(
+                    "last_bridge_frame"),
             })
 
     def _on_cmd(self, msg):
@@ -650,6 +660,21 @@ class Recorder:
                 + [0.0]), 4),
             "min_cmd_v_mps": round(min(
                 [v for _t, v, _w in self.cmd_samples] + [0.0]), 4),
+            # Diagnoza recovery: czy ujemna komenda docierała do
+            # napędu i czy zatrzask STOP blokował auto_ready.
+            "negative_cmd_samples": sum(
+                1 for s in trace
+                if isinstance(s.get("cmd_v"), (int, float))
+                and s["cmd_v"] < -0.01),
+            "negative_drive_samples": sum(
+                1 for s in trace
+                if isinstance(s.get("drive_v"), (int, float))
+                and s["drive_v"] < -0.01),
+            "stop_latch_samples": sum(
+                1 for s in trace if s.get("stop_latch") is True),
+            "zero_after_stop_samples": sum(
+                1 for s in trace
+                if s.get("bridge_source") == "zero_after_stop"),
             "action_statuses": sorted(self.action_statuses.values()),
             "sudden_inserted_t_s": (round(self.sudden_inserted_t, 3)
                                     if self.sudden_inserted_t is not None

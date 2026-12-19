@@ -405,6 +405,44 @@ def gated_arbitrate(now, teleop, teleop_t, nav, nav_t,
     return (0.0, 0.0), 1, "stop_auto_gate"
 
 
+class ZeroAfterStopGate:
+    """Świeża zerowa ramka po STOP, wymagana przez kontrakt ESP32.
+
+    Firmware/mock kasują autoReady na ramce stop=1 i odzyskują ją
+    wyłącznie świeżą zerową ramką stop=0 nowszą niż STOP. Arbitraż
+    mostu przechodził jednak wprost ze stop=1 (np. luka /cmd_vel
+    podczas Wait/clear-costmap w recovery Nav2, dłuższa niż
+    cmd_timeout) do niezerowej komendy BackUp/Spin: ESP32 odrzucał
+    ją w nieskończoność, bo zerowa ramka nigdy nie nadeszła
+    (recovery_reroute E2E #10: cmd_v<0, drive_v=0).
+
+    Bramka wstawia dokładnie jeden cykl prawdziwej zerowej komendy
+    stop=0 przed pierwszą niezerową komendą po stop=1. Nie zwalnia
+    żadnego zatrzasku: panel/mission STOP nadal daje stop=1 w każdym
+    cyklu (reset tylko operator/start misji, a komendy sprzed STOP
+    są kasowane w on_stop_cmd), zamknięta bramka AUTO nadal daje
+    stop_auto_gate, a niezerowa komenda musi być świeża po STOP.
+    To realizacja kontraktu gotowości AUTO, nie obejście STOP ani
+    auto-resume po alarmie: misja po alarmie nadal wymaga operatora.
+    """
+
+    def __init__(self):
+        # Start mostu: gotowość AUTO też wymaga zerowej ramki.
+        self.need_zero = True
+
+    def apply(self, cmd, stop, source):
+        if stop:
+            self.need_zero = True
+            return cmd, stop, source
+        if _is_zero_cmd(cmd):
+            self.need_zero = False
+            return (0.0, 0.0), 0, source
+        if self.need_zero:
+            self.need_zero = False
+            return (0.0, 0.0), 0, "zero_after_stop"
+        return cmd, stop, source
+
+
 class UgvBridge(Node):
     def __init__(self):
         super().__init__("ugv_bridge")
@@ -445,6 +483,7 @@ class UgvBridge(Node):
         self.teleop = None; self.teleop_time = 0.0
         self.teleop_stop = False  # jawny STOP z teleopa (np. NaN)
         self.stop_latches = StopLatches()  # zatrzaski /ugv/stop_cmd per źródło
+        self.zero_gate = ZeroAfterStopGate()  # zerowa ramka po stop=1
         gate_timeout = self.get_parameter("auto_gate_timeout_s").value
         self.auto_gate = AutoGateState(
             gate_timeout if isinstance(gate_timeout, (int, float))
@@ -619,6 +658,12 @@ class UgvBridge(Node):
             self.get_parameter("teleop_timeout").value,
             self.get_parameter("cmd_timeout").value,
             teleop_stop=self.teleop_stop, auto_gate_ok=gate_ok)
+        # Kontrakt ESP32: po stop=1 pierwsza niezerowa komenda musi
+        # być poprzedzona świeżą zerową ramką stop=0 (ZeroAfterStopGate).
+        # Przy aktywnym zatrzasku panel/mission stop=1 przechodzi bez
+        # zmian w każdym cyklu; bramka niczego nie zwalnia.
+        (throttle, steer), stop, self.source = self.zero_gate.apply(
+            (throttle, steer), stop, self.source)
         line = json.dumps({"throttle": throttle, "steer": steer,
                            "stop": stop}, separators=(",", ":")) + "\n"
         try:

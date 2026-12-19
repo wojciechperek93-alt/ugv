@@ -89,7 +89,10 @@ global_costmap:
       obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
         observation_sources: scan
-        scan: {topic: /scan, clearing: true, marking: true}
+        # Jawne zrodlo jak w produkcji: dynamiczna blokada recovery
+        # istnieje tylko w /scan, planner musi ja widziec w globalnej
+        # kosztmapie, zeby przeplanowac druga strona przed strefa STOP.
+        scan: {topic: /scan, max_obstacle_height: 1.0, clearing: true, marking: true}
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         # Margines planowania > zasieg naroznika PolygonStop
