@@ -233,7 +233,10 @@ function createDeadman(opts){
 // DEADMAN-END
 const deadman=createDeadman({intervalMs:150,
  send:(t,s)=>{const nz=t!==0||s!==0;
-  if(nz&&!motionAllowed()){t=0;s=0} // brak danych/STOP/reset w toku: tylko zero
+  if(nz&&!motionAllowed()){t=0;s=0;
+   // zamknięcie bramki kasuje sesję deadmana: powrót świeżości sam
+   // nie wznawia ruchu, wymagany nowy pointerdown; zero zachowane
+   queueMicrotask(()=>deadman.stop())}
   return api("/api/teleop","POST",{throttle:t,steer:s,ts:Date.now()/1000})},
  onError:e=>showError(e,"Teleop zatrzymany: ")});
 document.addEventListener("visibilitychange",()=>{
@@ -370,7 +373,8 @@ function stoppedKnown(){ // brak speed != zatrzymanie
  return ST.speed_ms!=null&&ST.speed_ms!==""&&
   Number.isFinite(Number(ST.speed_ms))&&Math.abs(Number(ST.speed_ms))<=0.05}
 function motionAllowed(){
- return freshStatus()&&!stopBusy&&!resetBusy&&!ST.stop_latch}
+ return freshStatus()&&ST.available===true&&ST.rc_ok===true&&
+  !stopBusy&&!resetBusy&&!ST.stop_latch}
 function updateResetBtn(){
  const ok=!!ST.stop_latch&&stoppedKnown()&&freshStatus()&&!stopBusy&&!resetBusy;
  const b=$("#reset-stop");if(b)b.disabled=!ok;
@@ -378,13 +382,14 @@ function updateResetBtn(){
 async function refresh(){
  const seq=++statusSeq;
  try{const data=await api("/api/status");
-  if(seq!==statusSeq)return; // starsza odpowiedź nie nadpisuje nowszej
-  ST=data;statusFreshAt=Date.now()}
- catch(e){if(seq!==statusSeq)return;statusFreshAt=0;deadman.stop();
+  if(seq!==statusSeq)return false; // starsza odpowiedź nie nadpisuje nowszej
+  ST=data;statusFreshAt=Date.now();
+  if(!motionAllowed())deadman.stop()} // utrata bramki = koniec sesji ruchu
+ catch(e){if(seq!==statusSeq)return false;statusFreshAt=0;deadman.stop();
   updateResetBtn();showError(e,"Utracono połączenie: ");
   $("#state").textContent="BRAK POŁĄCZENIA";
   const sb=$("#source-badge");sb.textContent="NIEZNANY";sb.className="badge unknown";
-  return}
+  return false}
  if($("#msg").className==="err"&&lastMsg.startsWith("Utracono"))
   showMsg("Połączenie przywrócone.","ok");
  const src=ST.source_label||(ST.demo?"DEMO":ST.available?"REAL":"NIEZNANY");
@@ -402,7 +407,7 @@ async function refresh(){
  if(!userNav&&innerWidth<=700&&(ST.demo||ST.source_label==="DEMO")
     &&tab==="Pulpit")tab="Sterowanie"; // mobilne DEMO: domyślnie Jazda
  updateResetBtn();
- render()}
+ render();return true}
 async function refreshMap(){
  try{MAP=await api("/api/map");
   if(["Pulpit","Mapa","Sterowanie"].includes(tab))drawMap()}
@@ -903,20 +908,25 @@ $("#reset-stop").onclick=resetStop;
 $("#stop").onclick=async()=>{if(stopBusy)return;stopBusy=true;stopEpoch++;
  deadman.stop(false);updateResetBtn();
  const pendingReset=resetPromise; // reset w locie: STOP i tak idzie od razu
- try{let r=await api("/api/stop","POST",{});
-  if(pendingReset){await pendingReset; // reset mógł skasować zatrzask po STOP
-   r=await api("/api/stop","POST",{}); // nadrzędność STOP: ponowna wysyłka
-   await refresh();
-   if(ST.stop_latch)showMsg("⛔ STOP nadrzędny wobec resetu — zatrzask "+
-    "aktywny, potwierdzony statusem.","warn");
-   else showMsg("⛔ STOP wysłany po resecie, ale BRAK potwierdzenia "+
-    "zatrzasku w statusie — sprawdź połączenie.","err")}
-  else if(r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
-  else showMsg("⛔ STOP opublikowany i zatrzasknięty w panelu — oczekiwanie "+
-   "na potwierdzenie /ugv/status.","warn")}
- catch(e){showError(e,"⛔ STOP NIE potwierdzony przez serwer: ")}
- finally{stopBusy=false;updateResetBtn()}
- refresh()};
+ let r=null,firstErr=null;
+ try{r=await api("/api/stop","POST",{})}catch(e){firstErr=e}
+ // błąd pierwszego STOP nie pomija wyścigu: po resecie STOP ponawiany
+ if(pendingReset){await pendingReset; // reset mógł skasować zatrzask po STOP
+  let retryErr=null;
+  try{r=await api("/api/stop","POST",{})} // nadrzędność STOP: ponowna wysyłka
+  catch(e){retryErr=e}
+  const freshOk=!retryErr&&await refresh();
+  if(freshOk&&freshStatus()&&ST.stop_latch)
+   showMsg("⛔ STOP nadrzędny wobec resetu — zatrzask "+
+    "aktywny, potwierdzony świeżym statusem.","warn");
+  else showMsg("⛔ STOP wysłany po resecie, ale BRAK potwierdzenia "+
+   "zatrzasku w świeżym statusie — sprawdź połączenie.","err")}
+ else if(firstErr)showError(firstErr,"⛔ STOP NIE potwierdzony przez serwer: ");
+ else if(r&&r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
+ else showMsg("⛔ STOP opublikowany i zatrzasknięty w panelu — oczekiwanie "+
+  "na potwierdzenie /ugv/status.","warn");
+ stopBusy=false;updateResetBtn();
+ if(!pendingReset)refresh()}; // po wyścigu status już odświeżony wyżej
 queueWrite(queueRead());
 (async()=>{const legacyToken=sessionStorage.getItem("ugv_token");
  if(legacyToken&&!sessionStorage.getItem("ugv_session")){

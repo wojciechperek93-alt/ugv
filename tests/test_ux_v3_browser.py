@@ -199,6 +199,82 @@ def main():
             phone.once("dialog", lambda d: d.accept())
             phone.click("#reset-stop"); phone.wait_for_timeout(1200)
             assert api("/api/status")["stop_latch"] is False
+            # P1a: trzymanie + przeterminowanie statusu (latch=false):
+            # powrót świeżości bez nowego pointerdown NIE wznawia ruchu
+            phone.wait_for_timeout(1200)
+            teleop.clear(); hold(phone, "Do przodu", 600)
+            assert nonzero_sent(), teleop  # ruch przy świeżym statusie
+            phone.route("**/api/status", status_stale)
+            phone.wait_for_timeout(1600)  # bramka zamknięta w trakcie trzymania
+            teleop.clear()
+            phone.unroute("**/api/status", status_stale)
+            phone.wait_for_timeout(2000)  # świeżość wróciła, przycisk "trzymany"
+            assert not nonzero_sent(), teleop  # brak wznowienia bez pointerdown
+            assert abs(api("/api/status")["speed_ms"]) < 0.05
+            teleop.clear(); hold(phone, "Do przodu", 600); release(phone)
+            assert nonzero_sent(), teleop  # nowy pointerdown = ruch
+            phone.wait_for_timeout(700)
+            # P1a: available/RC ze statusu też zamykają bramkę
+            for field in ("rc_ok", "available"):
+                def make_gate(fld):
+                    def status_gate(route):
+                        d = api("/api/status"); d[fld] = False
+                        route.fulfill(content_type="application/json",
+                                      body=json.dumps(d))
+                    return status_gate
+                status_gate = make_gate(field)
+                phone.route("**/api/status", status_gate)
+                phone.wait_for_timeout(1500)
+                teleop.clear(); hold(phone, "Do przodu", 500); release(phone)
+                phone.wait_for_timeout(400)
+                assert not nonzero_sent(), (field, teleop)
+                phone.unroute("**/api/status", status_gate)
+                phone.wait_for_timeout(1300)
+            # P1b negatywny wyścig: utrata odpowiedzi pierwszego STOP
+            # i statusu; ponowienie po resecie mimo błędu, jawny BRAK
+            # potwierdzenia zamiast starego stop_latch
+            phone.click("#stop"); phone.wait_for_timeout(900)
+            assert api("/api/status")["stop_latch"] is True
+            held2 = {}
+            def hold_reset2(route):
+                held2["route"] = route
+            phone.route("**/api/stop/reset", hold_reset2)
+            phone.once("dialog", lambda d: d.accept())
+            phone.click("#reset-stop")
+            for _ in range(25):
+                if "route" in held2: break
+                phone.wait_for_timeout(200)
+            assert "route" in held2
+            stop_calls = {"n": 0}
+            def flaky_stop(route):
+                if route.request.url.endswith("/api/stop"):
+                    stop_calls["n"] += 1
+                    if stop_calls["n"] == 1:
+                        route.abort()  # utrata odpowiedzi pierwszego STOP
+                        return
+                route.continue_()
+            def status_down(route):
+                route.abort()
+            phone.route("**/api/stop", flaky_stop)
+            phone.route("**/api/status", status_down)
+            phone.click("#stop"); phone.wait_for_timeout(900)
+            held2["route"].continue_()  # reset kasuje latch po błędzie STOP
+            phone.unroute("**/api/stop/reset", hold_reset2)
+            for _ in range(25):
+                if "BRAK potwierdzenia" in phone.inner_text("#msg"):
+                    break
+                phone.wait_for_timeout(200)
+            assert "BRAK potwierdzenia" in phone.inner_text("#msg"), \
+                phone.inner_text("#msg")
+            assert stop_calls["n"] >= 2, stop_calls  # STOP ponowiony po resecie
+            assert api("/api/status")["stop_latch"] is True  # nadrzędność STOP
+            assert abs(api("/api/status")["speed_ms"]) < 0.05
+            phone.unroute("**/api/stop", flaky_stop)
+            phone.unroute("**/api/status", status_down)
+            phone.wait_for_timeout(1800)
+            phone.once("dialog", lambda d: d.accept())
+            phone.click("#reset-stop"); phone.wait_for_timeout(1200)
+            assert api("/api/status")["stop_latch"] is False
 
             # alarm z dowodem + STOP dostępny przy alarmie
             for a in api("/api/alerts")["alerts"]:
