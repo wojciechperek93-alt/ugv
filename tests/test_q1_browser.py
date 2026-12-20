@@ -68,7 +68,7 @@ def main():
             page.screenshot(path=str(out / "q1-pulpit-desktop.png"))
 
             # misja + trasa
-            page.click("#tab-Misje"); page.wait_for_timeout(500)
+            page.click("#group-Misje"); page.wait_for_timeout(500)
             page.fill("#wp-text", "4, 0\n4, 4\n0, 4")
             page.click("#btn-save-route"); page.wait_for_timeout(800)
             page.click("[data-mission='start']"); page.wait_for_timeout(1200)
@@ -80,7 +80,7 @@ def main():
             api("/api/events", {"type": "osoba", "confidence": 0.82,
                                 "location": {"zone": "brama", "x": 2, "y": 3,
                                              "frame_id": "map"}})
-            page.click("#tab-Status"); page.wait_for_timeout(2600)
+            page.click("#group-System"); page.wait_for_timeout(2600)
             banner = page.inner_text("#alert-banner")
             assert "Wykryto osobę" in banner and "intruz" not in banner.lower()
             assert "niepewność: 18%" in banner and "brama" in banner
@@ -109,7 +109,7 @@ def main():
             assert "DEMO" in page.inner_text("#source-badge")
 
             # diagnostyka: brak danych, nie zielony
-            page.click("#tab-Diagnostyka"); page.wait_for_timeout(1800)
+            page.click("#group-System"); page.click("#tab-Diagnostyka"); page.wait_for_timeout(1800)
             diag = page.inner_text("#diag-body")
             assert "LiDAR" in diag and "brak danych" in diag
             assert "GNSS" in diag and "Router" in diag
@@ -125,7 +125,8 @@ def main():
             # STOP zawsze: zatrzask + reset
             page.click("#stop"); page.wait_for_timeout(900)
             assert api("/api/status")["stop_latch"] is True
-            page.click("#tab-Status"); page.wait_for_timeout(600)
+            page.click("#group-System"); page.wait_for_timeout(600)
+            page.once("dialog", lambda d: d.accept())
             page.click("#btn-reset-stop"); page.wait_for_timeout(900)
             assert api("/api/status")["stop_latch"] is False
 

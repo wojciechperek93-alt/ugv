@@ -30,7 +30,18 @@ border:3px solid var(--err);font-size:18px}
 #msg.err{display:block;background:var(--banner);color:var(--banner-text)}
 #msg.ok{display:block;background:var(--panel2);color:var(--text)}
 #msg.warn{display:block;background:var(--panel2);color:var(--warn)}
-nav{display:flex;gap:6px;padding:10px 14px;flex-wrap:wrap}
+nav{display:flex;flex-direction:column;gap:6px;padding:10px 14px}
+nav .row{display:flex;gap:6px;flex-wrap:wrap}
+#reset-stop{background:var(--panel2);color:var(--text);border:2px solid var(--warn);
+border-radius:12px;padding:14px 18px;font-size:18px;font-weight:700;cursor:pointer;min-height:60px}
+#reset-stop:disabled{opacity:.45;cursor:not-allowed}
+.drive{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:12px;align-items:start}
+.drive .side{display:flex;flex-direction:column;gap:12px;min-width:0}
+.drive img.cam{min-height:320px}
+.cam-switch{display:flex;gap:6px;margin:6px 0}
+.cam-switch button{background:var(--panel2);color:var(--text);border:1px solid var(--border);
+border-radius:10px;padding:10px 16px;cursor:pointer;min-height:48px;font-size:16px}
+.cam-switch button.on{background:var(--accent);color:#fff;font-weight:700}
 nav button{background:var(--panel2);color:var(--text);border:1px solid var(--border);
 border-radius:10px;padding:12px 18px;cursor:pointer;min-height:52px;font-size:17px}
 nav button.on{background:var(--accent);color:#fff;font-weight:700}
@@ -67,8 +78,16 @@ background:var(--panel2);color:var(--text);cursor:pointer}
  header{gap:6px;padding:8px}header b{font-size:17px}
  #stop{position:fixed;right:10px;bottom:12px;z-index:40;margin:0;min-width:140px;
   box-shadow:0 4px 18px rgba(0,0,0,.5)}
- nav{flex-wrap:nowrap;overflow-x:auto;padding:8px}
- nav button{flex:0 0 auto;min-height:56px}
+ nav{padding:8px}
+ nav button{flex:1 1 18%;min-height:56px;padding:10px 4px;font-size:15px}
+ #reset-stop{position:fixed;left:10px;bottom:12px;z-index:40;min-height:60px;
+  box-shadow:0 4px 18px rgba(0,0,0,.5)}
+ .drive{grid-template-columns:1fr}
+ .drive img.cam{min-height:200px}
+ .drive .side{flex-direction:row;align-items:start}
+ .drive .side .card{flex:1;min-width:0;padding:8px}
+ .drive .pad{grid-template-columns:repeat(3,56px)}
+ .drive .pad button{height:56px;font-size:22px}
  main{padding:8px 8px 110px}
  .grid,.wall,.diag{grid-template-columns:1fr}
  .big{font-size:28px}#alert-banner{top:118px;margin:8px 8px 0;font-size:17px}
@@ -86,6 +105,8 @@ background:var(--panel2);color:var(--text);cursor:pointer}
 <button class="hbtn" id="theme-btn" aria-label="Przełącz tryb dzień/noc">Tryb dzienny</button>
 <button class="hbtn" id="sound-btn" aria-pressed="false"
  aria-label="Dźwięk alertów">Dźwięk: wył.</button>
+<button id="reset-stop" disabled
+ aria-label="Reset zatrzasku STOP (nie uzbraja i nie rusza pojazdu)">Reset STOP</button>
 <button id="stop" aria-label="STOP awaryjny — zawsze dostępny">⛔ STOP</button>
 </header>
 <div id="alert-banner" role="alert" aria-live="assertive"></div>
@@ -103,10 +124,19 @@ function safeCamUrl(u){if(!u||!String(u).trim())return"";try{const url=new URL(u
  return["http:","https:"].includes(url.protocol)?url.href:""}catch(e){return""}}
 let ST={},CFG={schedules:[],settings:{}},MAP=null,CAMS={},PTZ={},DIAG=null,ALERTS=[];
 const TABS=["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Zdarzenia","Diagnostyka","Ustawienia"];
+// UX V3: 5 grup, wszystkie 11 widoków zachowane.
+const GROUPS=[["Pulpit",[["Pulpit","Przegląd"],["Mapa","Mapa"],["Kamery","Kamery"]]],
+ ["Jazda",[["Sterowanie","Sterowanie"]]],
+ ["Misje",[["Misje","Trasy"],["Harmonogramy","Harmonogramy"]]],
+ ["Alarmy",[["Zdarzenia","Zdarzenia"]]],
+ ["System",[["Status","Telemetria"],["Diagnostyka","Diagnostyka"],
+  ["Zasilanie","Zasilanie"],["Ustawienia","Ustawienia"]]]];
+const groupOf=t=>(GROUPS.find(g=>g[1].some(v=>v[0]===t))||GROUPS[0])[0];
 // Zakładki z formularzami/deadmanem i pulpit (obraz kamer) NIE są
 // przebudowywane co 1 s — aktualizowane są tylko pola dynamiczne.
 const PRESERVE=new Set(["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Diagnostyka","Ustawienia"]);
-let tab="Pulpit",renderedTab=null,lastMsg="";
+let tab="Pulpit",renderedTab=null,lastMsg="",userNav=false,driveCam=1;
+let statusFreshAt=0,statusSeq=0,stopBusy=false,resetBusy=false,stopEpoch=0,resetPromise=null;
 const STATE_PL={ARMED:"Uzbrojony",DISARMED:"Rozbrojony",ESTOP:"STOP awaryjny",
  FAULT:"Awaria (FAULT)",UNAVAILABLE:"Niedostępny"};
 const MODE_PL={MANUAL:"Tryb ręczny",AUTO:"Tryb automatyczny"};
@@ -202,7 +232,12 @@ function createDeadman(opts){
  return{start,stop,isActive:()=>active,hasTimer:()=>timer!==null}}
 // DEADMAN-END
 const deadman=createDeadman({intervalMs:150,
- send:(t,s)=>api("/api/teleop","POST",{throttle:t,steer:s,ts:Date.now()/1000}),
+ send:(t,s)=>{const nz=t!==0||s!==0;
+  if(nz&&!motionAllowed()){t=0;s=0;
+   // zamknięcie bramki kasuje sesję deadmana: powrót świeżości sam
+   // nie wznawia ruchu, wymagany nowy pointerdown; zero zachowane
+   queueMicrotask(()=>deadman.stop())}
+  return api("/api/teleop","POST",{throttle:t,steer:s,ts:Date.now()/1000})},
  onError:e=>showError(e,"Teleop zatrzymany: ")});
 document.addEventListener("visibilitychange",()=>{
  if(document.visibilityState==="hidden")deadman.stop()});
@@ -211,10 +246,29 @@ window.addEventListener("pagehide",()=>deadman.stop());
 window.addEventListener("blur",()=>deadman.stop());
 document.addEventListener("pointerup",()=>{if(deadman.isActive())deadman.stop()});
 document.addEventListener("pointercancel",()=>deadman.stop());
-TABS.forEach(t=>{let b=document.createElement("button");b.textContent=t;
- b.setAttribute("role","tab");b.setAttribute("aria-selected","false");
- b.onclick=()=>{deadman.stop();tab=t;render(true)};b.id="tab-"+t;
- $("#tabs").appendChild(b)});
+function buildNav(){
+ const nav=$("#tabs");nav.innerHTML="";
+ const grow=document.createElement("div");grow.className="row";
+ grow.setAttribute("role","tablist");grow.setAttribute("aria-label","Grupy widoków");
+ GROUPS.forEach(([g,views])=>{const b=document.createElement("button");
+  b.textContent=g;b.id="group-"+g;b.setAttribute("role","tab");
+  b.className=groupOf(tab)===g?"on":"";
+  b.setAttribute("aria-selected",String(groupOf(tab)===g));
+  b.onclick=()=>{deadman.stop();userNav=true;
+   tab=views[0][0];render(true)};
+  grow.appendChild(b)});
+ nav.appendChild(grow);
+ const views=(GROUPS.find(g=>g[0]===groupOf(tab))||GROUPS[0])[1];
+ if(views.length>1){const srow=document.createElement("div");srow.className="row";
+  srow.setAttribute("role","tablist");srow.setAttribute("aria-label","Widoki grupy");
+  views.forEach(([t,label])=>{const b=document.createElement("button");
+   b.textContent=label;b.id="tab-"+t;b.setAttribute("role","tab");
+   b.className=t===tab?"on":"";b.setAttribute("aria-selected",String(t===tab));
+   b.onclick=()=>{deadman.stop();userNav=true;tab=t;render(true)};
+   srow.appendChild(b)});
+  nav.appendChild(srow)}
+ else{const b=document.createElement("button");b.hidden=true;
+  b.id="tab-"+views[0][0];nav.appendChild(b)}}
 // --- globalny baner alertów (z każdej zakładki, nie zasłania STOP) ---
 function alertLocation(p){
  const loc=(p||{}).location;
@@ -271,7 +325,7 @@ async function loadDemoFrame(img){
      (sessionStorage.getItem("ugv_session")||"")!==session||
      !document.contains(img)){URL.revokeObjectURL(blob);return}
   if(demoCamBlobs[i])URL.revokeObjectURL(demoCamBlobs[i]);
-  demoCamBlobs[i]=blob;img.src=blob}
+  demoCamBlobs[i]=blob;img.src=blob;img.dataset.loadedAt=Date.now()}
  catch(e){img.alt=img.dataset.camAlt+" ("+e.message+")"}}
 function startDemoCams(){
  stopDemoCams();
@@ -310,12 +364,32 @@ async function ackAlert(id,action){
 async function refreshAlerts(){
  try{const d=await api("/api/alerts");ALERTS=d.alerts||[];renderAlerts()}
  catch(e){/* baner zostaje; status pokaże brak połączenia */}}
+function freshStatus(){
+ if(!statusFreshAt||Date.now()-statusFreshAt>2500)return false;
+ const age=ST.status_age_s??(ST.freshness||{}).status_age_s;
+ return age!=null&&age!==""&&Number.isFinite(Number(age))&&
+  Number(age)>=0&&Number(age)<=3} // brak age = nieświeży (fail-closed)
+function stoppedKnown(){ // brak speed != zatrzymanie
+ return ST.speed_ms!=null&&ST.speed_ms!==""&&
+  Number.isFinite(Number(ST.speed_ms))&&Math.abs(Number(ST.speed_ms))<=0.05}
+function motionAllowed(){
+ return freshStatus()&&ST.available===true&&ST.rc_ok===true&&
+  !stopBusy&&!resetBusy&&!ST.stop_latch}
+function updateResetBtn(){
+ const ok=!!ST.stop_latch&&stoppedKnown()&&freshStatus()&&!stopBusy&&!resetBusy;
+ const b=$("#reset-stop");if(b)b.disabled=!ok;
+ const b2=$("#btn-reset-stop");if(b2)b2.disabled=!ok}
 async function refresh(){
- try{ST=await api("/api/status")}
- catch(e){deadman.stop();showError(e,"Utracono połączenie: ");
+ const seq=++statusSeq;
+ try{const data=await api("/api/status");
+  if(seq!==statusSeq)return false; // starsza odpowiedź nie nadpisuje nowszej
+  ST=data;statusFreshAt=Date.now();
+  if(!motionAllowed())deadman.stop()} // utrata bramki = koniec sesji ruchu
+ catch(e){if(seq!==statusSeq)return false;statusFreshAt=0;deadman.stop();
+  updateResetBtn();showError(e,"Utracono połączenie: ");
   $("#state").textContent="BRAK POŁĄCZENIA";
   const sb=$("#source-badge");sb.textContent="NIEZNANY";sb.className="badge unknown";
-  return}
+  return false}
  if($("#msg").className==="err"&&lastMsg.startsWith("Utracono"))
   showMsg("Połączenie przywrócone.","ok");
  const src=ST.source_label||(ST.demo?"DEMO":ST.available?"REAL":"NIEZNANY");
@@ -330,9 +404,13 @@ async function refresh(){
   ?("STOP operatora"+(ST.stop_physically_confirmed?" (fizycznie potwierdzony)":ST.stop_command_confirmed?" (polecenie potwierdzone, czekam na fizyczny stop)":" (oczekiwanie na potwierdzenie)"))
   :(ST.stop_reason||"");
  flushQueue();
- render()}
+ if(!userNav&&innerWidth<=700&&(ST.demo||ST.source_label==="DEMO")
+    &&tab==="Pulpit")tab="Sterowanie"; // mobilne DEMO: domyślnie Jazda
+ updateResetBtn();
+ render();return true}
 async function refreshMap(){
- try{MAP=await api("/api/map");if(tab==="Pulpit"||tab==="Mapa")drawMap()}
+ try{MAP=await api("/api/map");
+  if(["Pulpit","Mapa","Sterowanie"].includes(tab))drawMap()}
  catch(e){}}
 async function refreshCams(){
  try{const d=await api("/api/cameras");CAMS=d.cameras||{};updateCamBadges()}
@@ -390,6 +468,10 @@ function powerHtml(){const p=ST.power||{};
   (p.inactive_reason?`<br><span class="warn">${esc(p.inactive_reason)}</span>`:"")+
   cmd+
   `<br>Harmonogram wake: ${esc((p.schedule||[]).map(s=>s.time).join(", ")||"brak")}`}
+function driveCamCard(){return camCard(driveCam)}
+function obstacleText(){
+ const d=ST.obstacle_distance_m??ST.obstacle_m;
+ return Number.isFinite(Number(d))&&d!=null?Number(d).toFixed(2)+" m":"brak danych"}
 function updateDynamic(){
  const set=(id,html)=>{const el=$(id);if(el)el.innerHTML=html};
  if(tab==="Pulpit"){
@@ -411,8 +493,20 @@ function updateDynamic(){
   if(cur)cur.textContent=((ST.mission||{}).waypoints||[])
    .map((w,i)=>`${i+1}. x=${w[0]}, y=${w[1]}`).join("\n")||"brak trasy"}
  if(tab==="Sterowanie"){const el=$("#teleop-state");
-  if(el)el.textContent=ST.stop_latch?"STOP aktywny — teleop zablokowany"
-   :ST.rc_ok?"RC aktywne — teleop dostępny":"BRAK RC — teleop zablokowany"}}
+  if(el)el.textContent=!freshStatus()?"Brak świeżego statusu — teleop niedostępny"
+   :ST.stop_latch?"STOP aktywny — teleop zablokowany"
+   :ST.rc_ok?"RC aktywne — teleop dostępny":"BRAK RC — teleop zablokowany";
+  const sp=$("#drive-speed");
+  if(sp)sp.textContent=ST.speed_ms!=null?num(ST.speed_ms)+" m/s":"brak danych";
+  const ob=$("#drive-obstacle");if(ob)ob.textContent=obstacleText();
+  const cs=$("#drive-cam-status");
+  if(cs){const img=document.querySelector(".drive img.cam");
+   cs.textContent=!img?"Obraz: brak (kamera nieskonfigurowana)"
+    :img.dataset.loadedAt&&Date.now()-Number(img.dataset.loadedAt)>5000
+     ?"Obraz: NIEAKTUALNY (brak świeżych klatek)"
+     :img.dataset.loadedAt?"Obraz: świeży":"Obraz: ładowanie / brak klatek"}
+  set("#map-legend",mapInfoText());drawMap();updateCamBadges()}
+ updateResetBtn()}
 function mapInfoText(){
  const g=MAP&&MAP.map;
  const layer=g?`warstwa occupancy: ${esc(g.source||"ROS")} (${esc(num(g.width))}×${esc(num(g.height))}, `+
@@ -431,8 +525,7 @@ function renderDiag(){
    (it.hint?`<br><span class="hint">${esc(it.hint)}</span>`:"")+
    `</div>`).join("")+"</div>"}
 function render(force=false){
- TABS.forEach(t=>{const b=$("#tab-"+t);b.className=t==tab?"on":"";
-  b.setAttribute("aria-selected",String(t==tab))});
+ buildNav();
  if(!force&&renderedTab===tab&&PRESERVE.has(tab)){updateDynamic();return}
  deadman.stop();stopDemoCams();
  renderedTab=tab;
@@ -465,14 +558,28 @@ function render(force=false){
    <p class="hint">PTZ pojawia się tylko, gdy skonfigurowano typ
    (HTTP/ONVIF) i URL w Ustawieniach; dostępność jest sprawdzana
    realnym żądaniem do kamery.</p>`}
- else if(tab=="Sterowanie")v.innerHTML=card("Teleop (przytrzymaj = deadman; puszczenie = stop)",
-  `<div class="pad"><span></span><button data-t="0.6,0" aria-label="Do przodu">▲</button><span></span>
-   <button data-t="0,0.6" aria-label="W lewo">◀</button><button data-t="0,0" aria-label="Stop teleopu">■</button><button data-t="0,-0.6" aria-label="W prawo">▶</button>
-   <span></span><button data-t="-0.4,0" aria-label="Do tyłu">▼</button><span></span></div>
-   <p id="teleop-state"></p>
-   <p class="hint">Teleop działa tylko przy aktywnym RC. Przełączenie zakładki,
-   ukrycie strony, utrata połączenia albo błąd wysyłki zatrzymują teleop.
-   STOP u góry zawsze dostępny.</p>`);
+ else if(tab=="Sterowanie")v.innerHTML=`<div class="drive">
+  <div>${driveCamCard()}
+   <div class="cam-switch" role="group" aria-label="Wybór kamery">
+    <button id="cam-sel-1" class="${driveCam===1?"on":""}">Kamera 1</button>
+    <button id="cam-sel-2" class="${driveCam===2?"on":""}">Kamera 2</button></div>
+   <p id="drive-cam-status" class="hint"></p></div>
+  <div class="side">
+   ${card("Mapa / pozycja",
+    `<canvas id="map" width="480" height="360" role="img"
+      aria-label="Mapa z pozycją i kierunkiem pojazdu"></canvas>
+     <p id="map-legend"></p>`)}
+   ${card("Teleop (przytrzymaj = deadman)",
+    `<div class="pad"><span></span><button data-t="0.6,0" aria-label="Do przodu">▲</button><span></span>
+     <button data-t="0,0.6" aria-label="W lewo">◀</button><button data-t="0,0" aria-label="Stop teleopu">■</button><button data-t="0,-0.6" aria-label="W prawo">▶</button>
+     <span></span><button data-t="-0.4,0" aria-label="Do tyłu">▼</button><span></span></div>
+     <p id="teleop-state"></p>
+     <p>Prędkość: <b id="drive-speed">brak danych</b></p>
+     <p>Dystans do przeszkody: <b id="drive-obstacle">brak danych</b></p>`)}
+  </div></div>
+  <p class="hint">Teleop działa tylko przy aktywnym RC. Przełączenie zakładki,
+  ukrycie strony, utrata połączenia albo błąd wysyłki zatrzymują teleop.
+  STOP i reset STOP zawsze widoczne.</p>`;
  else if(tab=="Misje"){const wps=(ST.mission||{}).waypoints||[];
   v.innerHTML=card("Misja patrolowa",
   `<p id="mission-state">${missionText()}</p>
@@ -554,8 +661,8 @@ function render(force=false){
    (X-UGV-Session) i usuwany z sessionStorage tej karty; sesja żyje
    tylko w sessionStorage i wygasa po stronie serwera.</p>`)}
  bindView();updateDynamic();
- if(tab==="Pulpit"||tab==="Mapa")refreshMap();
- if(tab==="Pulpit"||tab==="Kamery"||tab==="Diagnostyka")refreshCams()}
+ if(["Pulpit","Mapa","Sterowanie"].includes(tab))refreshMap();
+ if(["Pulpit","Kamery","Diagnostyka","Sterowanie"].includes(tab))refreshCams()}
 function ptzHtml(i){
  const s=CFG.settings||{};
  if(!s["ptz"+i+"_type"]||!s["ptz"+i+"_url"])
@@ -734,11 +841,18 @@ async function savePowerSchedule(){const t=$("#power-sched-time").value;
  refresh()}
 function bindView(){
  startDemoCams();
- document.querySelectorAll("img.cam[data-cam-alt]").forEach(img=>
-  img.addEventListener("error",()=>{img.alt=img.dataset.camAlt}));
+ document.querySelectorAll("img.cam[data-cam-alt]").forEach(img=>{
+  img.addEventListener("error",()=>{img.alt=img.dataset.camAlt;
+   delete img.dataset.loadedAt});
+  img.addEventListener("load",()=>{img.dataset.loadedAt=Date.now()})});
+ [1,2].forEach(i=>{const b=$("#cam-sel-"+i);
+  if(b)b.onclick=()=>{deadman.stop();driveCam=i;render(true)}});
  document.querySelectorAll("[data-t]").forEach(b=>{
   const[t,s]=b.dataset.t.split(",").map(Number);
-  b.addEventListener("pointerdown",e=>{e.preventDefault();deadman.start(t,s)});
+  b.addEventListener("pointerdown",e=>{e.preventDefault();
+   if(!motionAllowed()){showMsg("Ruch zablokowany: brak świeżego statusu "+
+    "albo STOP/reset w toku.","warn");return}
+   deadman.start(t,s)});
   ["pointerup","pointerleave","pointercancel"].forEach(ev=>
    b.addEventListener(ev,()=>deadman.stop()));
   b.addEventListener("contextmenu",e=>e.preventDefault())});
@@ -753,10 +867,7 @@ function bindView(){
    catch(e){showError(e,"PTZ NIE wykonane: ")}});
  const on=(id,fn)=>{const el=$(id);if(el)el.onclick=fn};
  on("#btn-ev-refresh",loadEvents);
- on("#btn-reset-stop",async()=>{
-  try{await api("/api/stop/reset","POST",{});
-   showMsg("Zatrzask STOP zresetowany.","ok")}
-  catch(e){showError(e,"Reset STOP odrzucony: ")}refresh()});
+ on("#btn-reset-stop",resetStop);
  on("#btn-demo-person",async()=>{
   try{await api("/api/demo/person","POST",{});
    showMsg("DEMO: symulowane wykrycie osoby z klatką dowodową.","warn")}
@@ -775,13 +886,47 @@ function bindView(){
  on("#btn-save-token",saveToken);
  on("#btn-clear-token",async()=>{await clearAuth();
   showMsg("Sesja odwołana i usunięta z karty.","ok")})}
-$("#stop").onclick=async()=>{deadman.stop(false);
- try{const r=await api("/api/stop","POST",{});
-  if(r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
-  else showMsg("⛔ STOP opublikowany i zatrzasknięty w panelu — oczekiwanie "+
-   "na potwierdzenie /ugv/status.","warn")}
- catch(e){showError(e,"⛔ STOP NIE potwierdzony przez serwer: ")}
- refresh()};
+async function resetStop(){
+ if(resetBusy||stopBusy)return;
+ if(!ST.stop_latch||!freshStatus()||!stoppedKnown()){
+  showMsg("Reset niedostępny: brak zatrzasku STOP, świeżego statusu "+
+   "albo potwierdzonego zatrzymania.","warn");
+  return}
+ if(!confirm("Zresetować zatrzask STOP? Reset NIE uzbraja napędu "+
+   "i NIE rozpoczyna jazdy — ruch wymaga nowej komendy operatora."))return;
+ resetBusy=true;updateResetBtn();const epoch=stopEpoch;
+ resetPromise=(async()=>{
+  try{await api("/api/stop/reset","POST",{});
+   if(epoch===stopEpoch)showMsg("Zatrzask STOP zresetowany. Pojazd nie "+
+    "rusza sam — wymagana nowa komenda.","ok")}
+  catch(e){if(epoch===stopEpoch)
+   showError(e,"Reset STOP odrzucony przez backend: ")}
+  finally{resetBusy=false;resetPromise=null;updateResetBtn()}})();
+ await resetPromise;
+ if(epoch===stopEpoch)refresh()}
+$("#reset-stop").onclick=resetStop;
+$("#stop").onclick=async()=>{if(stopBusy)return;stopBusy=true;stopEpoch++;
+ deadman.stop(false);updateResetBtn();
+ const pendingReset=resetPromise; // reset w locie: STOP i tak idzie od razu
+ let r=null,firstErr=null;
+ try{r=await api("/api/stop","POST",{})}catch(e){firstErr=e}
+ // błąd pierwszego STOP nie pomija wyścigu: po resecie STOP ponawiany
+ if(pendingReset){await pendingReset; // reset mógł skasować zatrzask po STOP
+  let retryErr=null;
+  try{r=await api("/api/stop","POST",{})} // nadrzędność STOP: ponowna wysyłka
+  catch(e){retryErr=e}
+  const freshOk=!retryErr&&await refresh();
+  if(freshOk&&freshStatus()&&ST.stop_latch)
+   showMsg("⛔ STOP nadrzędny wobec resetu — zatrzask "+
+    "aktywny, potwierdzony świeżym statusem.","warn");
+  else showMsg("⛔ STOP wysłany po resecie, ale BRAK potwierdzenia "+
+   "zatrzasku w świeżym statusie — sprawdź połączenie.","err")}
+ else if(firstErr)showError(firstErr,"⛔ STOP NIE potwierdzony przez serwer: ");
+ else if(r&&r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
+ else showMsg("⛔ STOP opublikowany i zatrzasknięty w panelu — oczekiwanie "+
+  "na potwierdzenie /ugv/status.","warn");
+ stopBusy=false;updateResetBtn();
+ if(!pendingReset)refresh()}; // po wyścigu status już odświeżony wyżej
 queueWrite(queueRead());
 (async()=>{const legacyToken=sessionStorage.getItem("ugv_token");
  if(legacyToken&&!sessionStorage.getItem("ugv_session")){
@@ -792,7 +937,7 @@ queueWrite(queueRead());
  refresh();refreshAlerts();refreshMap();refreshCams();flushQueue();
  setInterval(refresh,1000);
  setInterval(refreshAlerts,2000);
- setInterval(()=>{if(tab==="Pulpit"||tab==="Mapa")refreshMap()},5000);
+ setInterval(()=>{if(["Pulpit","Mapa","Sterowanie"].includes(tab))refreshMap()},5000);
  setInterval(()=>{if(tab==="Diagnostyka")refreshDiag();
-  if(tab==="Pulpit"||tab==="Kamery")refreshCams()},15000)})();
+  if(["Pulpit","Kamery","Sterowanie"].includes(tab))refreshCams()},15000)})();
 </script></body></html>

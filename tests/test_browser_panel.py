@@ -44,7 +44,7 @@ def main():
             page.wait_for_timeout(2500)
             assert "DEMO" in page.inner_text("body").upper()
             page.screenshot(path=str(out / "panel-desktop.png"))
-            page.click("#tab-Sterowanie")
+            page.click("#group-Jazda")
             page.wait_for_timeout(600)
             page.screenshot(path=str(out / "panel-sterowanie.png"))
             btn = page.locator("button", has_text="▲").first
@@ -60,11 +60,11 @@ def main():
             assert abs(stopped) < 0.05, (moving, stopped)
             # przełączenie zakładki podczas trzymania
             page.mouse.down(); page.wait_for_timeout(500)
-            page.click("#tab-Status")
+            page.click("#group-System")
             page.mouse.up(); page.wait_for_timeout(900)
             assert abs(status()["speed_ms"]) < 0.05
             # utrata połączenia: offline -> deadman stop, brak nadawania
-            page.click("#tab-Sterowanie"); page.wait_for_timeout(400)
+            page.click("#group-Jazda"); page.wait_for_timeout(400)
             btn = page.locator("button", has_text="▲").first
             box = btn.bounding_box()
             page.mouse.move(box["x"] + box["width"] / 2,
