@@ -45,6 +45,21 @@ border-radius:10px;padding:10px 16px;cursor:pointer;min-height:48px;font-size:16
 nav button{background:var(--panel2);color:var(--text);border:1px solid var(--border);
 border-radius:10px;padding:12px 18px;cursor:pointer;min-height:52px;font-size:17px}
 nav button.on{background:var(--accent);color:#fff;font-weight:700}
+/* Mini komputer pokładowy „Przejazd DEMO” (#17): tylko informacyjny,
+   stan w pamięci karty; kolory z motywu jasnego/ciemnego panelu. */
+#trip-demo{margin:2px 14px 0;padding:8px 14px 10px;border:1px solid var(--border);
+border-radius:12px;background:linear-gradient(180deg,var(--panel2),var(--panel))}
+#trip-demo[hidden]{display:none}
+.trip-head{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
+.trip-title{font-weight:800;letter-spacing:.04em}
+#trip-state{color:var(--muted);font-size:13px;text-align:right}
+.trip-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:2px}
+.trip-cell{text-align:center;padding:0 6px;min-width:0}
+.trip-cell+.trip-cell{border-left:1px solid var(--border)}
+.trip-label{display:block;color:var(--muted);font-size:13px;line-height:1.25}
+.trip-value{font-size:34px;font-weight:800;font-variant-numeric:tabular-nums;
+line-height:1.15}
+.trip-unit{color:var(--muted);font-size:14px;margin-left:4px}
 main{padding:12px 14px 40px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
 .wall{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
@@ -90,6 +105,9 @@ background:var(--panel2);color:var(--text);cursor:pointer}
  .drive .pad button{height:56px;font-size:22px}
  main{padding:8px 8px 110px}
  .grid,.wall,.diag{grid-template-columns:1fr}
+ #trip-demo{margin:0 8px;padding:6px 6px 8px}
+ .trip-value{font-size:25px}.trip-label{font-size:11px}
+ .trip-title{font-size:14px}#trip-state{font-size:11px}
  .big{font-size:28px}#alert-banner{top:118px;margin:8px 8px 0;font-size:17px}
  .btn{min-height:56px;width:auto}
 }
@@ -112,6 +130,22 @@ background:var(--panel2);color:var(--text);cursor:pointer}
 <div id="alert-banner" role="alert" aria-live="assertive"></div>
 <div id="msg" role="status" aria-live="polite"></div>
 <nav id="tabs" role="tablist" aria-label="Widoki panelu"></nav>
+<section id="trip-demo" hidden
+ aria-label="Przejazd DEMO — mini komputer pokładowy, wartości informacyjne">
+ <div class="trip-head"><span class="trip-title">Przejazd DEMO</span>
+ <span id="trip-state">sesja tej karty</span></div>
+ <div class="trip-grid">
+  <div class="trip-cell"><span class="trip-label">Prędkość</span>
+   <span class="trip-value" id="trip-speed">—</span><span
+   class="trip-unit">km/h</span></div>
+  <div class="trip-cell"><span class="trip-label">Max sesji</span>
+   <span class="trip-value" id="trip-max">—</span><span
+   class="trip-unit">km/h</span></div>
+  <div class="trip-cell"><span class="trip-label">Szac. dystans sesji DEMO</span>
+   <span class="trip-value" id="trip-dist">—</span><span
+   class="trip-unit">m</span></div>
+ </div>
+</section>
 <main id="view" aria-label="Treść widoku"></main>
 <script>
 "use strict";
@@ -379,13 +413,63 @@ function updateResetBtn(){
  const ok=!!ST.stop_latch&&stoppedKnown()&&freshStatus()&&!stopBusy&&!resetBusy;
  const b=$("#reset-stop");if(b)b.disabled=!ok;
  const b2=$("#btn-reset-stop");if(b2)b2.disabled=!ok}
+// --- Przejazd DEMO (#17): lokalne podsumowanie sesji karty ---
+// Źródło: wyłącznie speed_ms z już pobieranego /api/status (bez nowych
+// żądań). Stan tylko w pamięci: reload = nowa sesja, brak zapisu
+// trwałego. Dystans to szacunek (całka trapezowa |prędkości|), nigdy
+// przebieg rzeczywisty; luka >2,5 s i próbki nieważne nie dopisują
+// dystansu za przerwę.
+const tripDemo={active:false,stale:false,currentKmh:null,maxKmh:0,
+ distanceM:0,lastAbsMs:null,lastAt:null};
+const tripFmt=v=>v.toLocaleString("pl-PL",
+ {minimumFractionDigits:1,maximumFractionDigits:1});
+function renderTripDemo(){
+ const box=$("#trip-demo");if(!box)return;
+ box.hidden=!tripDemo.active;if(!tripDemo.active)return;
+ const speed=$("#trip-speed"),max=$("#trip-max"),dist=$("#trip-dist");
+ speed.textContent=tripDemo.stale||tripDemo.currentKmh===null
+  ?"—":tripFmt(tripDemo.currentKmh);
+ max.textContent=tripFmt(tripDemo.maxKmh);
+ dist.textContent=tripFmt(tripDemo.distanceM);
+ speed.dataset.value=tripDemo.stale||tripDemo.currentKmh===null
+  ?"":String(tripDemo.currentKmh);
+ max.dataset.value=String(tripDemo.maxKmh);
+ dist.dataset.value=String(tripDemo.distanceM);
+ $("#trip-state").textContent=tripDemo.stale
+  ?"brak danych — ostatnie wyniki sesji":"sesja tej karty"}
+function clearTripDemo(){
+ tripDemo.active=false;tripDemo.stale=false;tripDemo.currentKmh=null;
+ tripDemo.maxKmh=0;tripDemo.distanceM=0;
+ tripDemo.lastAbsMs=null;tripDemo.lastAt=null;renderTripDemo()}
+function staleTripDemo(){ // przerwa: stop integracji, max/dystans zostają
+ if(!tripDemo.active)return;
+ tripDemo.stale=true;tripDemo.currentKmh=null;
+ tripDemo.lastAbsMs=null;tripDemo.lastAt=null;renderTripDemo()}
+function updateTripDemo(data){
+ const src=data.source_label||
+  (data.demo?"DEMO":data.available?"REAL":"NIEZNANY");
+ if(src!=="DEMO"){clearTripDemo();return} // REAL/NIEZNANY: bez widżetu
+ const raw=data.speed_ms; // null/puste/nie-liczba != zero
+ const valid=(typeof raw==="number"||typeof raw==="string")&&
+  String(raw).trim()!==""&&Number.isFinite(Number(raw));
+ if(!valid){staleTripDemo();return}
+ const absMs=Math.abs(Number(raw)),now=performance.now();
+ if(tripDemo.active&&tripDemo.lastAbsMs!==null&&tripDemo.lastAt!==null){
+  const dt=(now-tripDemo.lastAt)/1000;
+  if(dt>0&&dt<=2.5)
+   tripDemo.distanceM+=(tripDemo.lastAbsMs+absMs)/2*dt}
+ tripDemo.active=true;tripDemo.stale=false;
+ tripDemo.currentKmh=absMs*3.6;
+ tripDemo.maxKmh=Math.max(tripDemo.maxKmh,tripDemo.currentKmh);
+ tripDemo.lastAbsMs=absMs;tripDemo.lastAt=now;renderTripDemo()}
 async function refresh(){
  const seq=++statusSeq;
  try{const data=await api("/api/status");
   if(seq!==statusSeq)return false; // starsza odpowiedź nie nadpisuje nowszej
-  ST=data;statusFreshAt=Date.now();
+  ST=data;statusFreshAt=Date.now();updateTripDemo(data);
   if(!motionAllowed())deadman.stop()} // utrata bramki = koniec sesji ruchu
  catch(e){if(seq!==statusSeq)return false;statusFreshAt=0;deadman.stop();
+  staleTripDemo(); // brak połączenia: nie pokazuj starej prędkości
   updateResetBtn();showError(e,"Utracono połączenie: ");
   $("#state").textContent="BRAK POŁĄCZENIA";
   const sb=$("#source-badge");sb.textContent="NIEZNANY";sb.className="badge unknown";
