@@ -70,7 +70,7 @@ def scenario(page, label):
         """() => { const i = document.querySelector(
              '#alert-banner img.evidence');
            return i && i.naturalWidth > 0; }""", timeout=15000)
-    page.click("#tab-Zdarzenia")
+    page.click("#group-Alarmy")
     page.wait_for_function(
         """() => { const i = document.querySelector(
              '#ev img.evidence');
@@ -94,7 +94,7 @@ def main():
             scenario(page, "DEMO bez tokena")
             out = ROOT / "docs/ui"
             out.mkdir(parents=True, exist_ok=True)
-            page.click("#tab-Pulpit")
+            page.click("#group-Pulpit")
             cam_widths(page)
             page.screenshot(path=str(out / "demo-kamery-poprawka.png"))
             browser.close()
