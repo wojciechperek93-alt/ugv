@@ -136,7 +136,7 @@ const groupOf=t=>(GROUPS.find(g=>g[1].some(v=>v[0]===t))||GROUPS[0])[0];
 // przebudowywane co 1 s — aktualizowane są tylko pola dynamiczne.
 const PRESERVE=new Set(["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Diagnostyka","Ustawienia"]);
 let tab="Pulpit",renderedTab=null,lastMsg="",userNav=false,driveCam=1;
-let statusFreshAt=0,statusSeq=0,stopBusy=false,resetBusy=false,stopEpoch=0;
+let statusFreshAt=0,statusSeq=0,stopBusy=false,resetBusy=false,stopEpoch=0,resetPromise=null;
 const STATE_PL={ARMED:"Uzbrojony",DISARMED:"Rozbrojony",ESTOP:"STOP awaryjny",
  FAULT:"Awaria (FAULT)",UNAVAILABLE:"Niedostępny"};
 const MODE_PL={MANUAL:"Tryb ręczny",AUTO:"Tryb automatyczny"};
@@ -232,7 +232,9 @@ function createDeadman(opts){
  return{start,stop,isActive:()=>active,hasTimer:()=>timer!==null}}
 // DEADMAN-END
 const deadman=createDeadman({intervalMs:150,
- send:(t,s)=>api("/api/teleop","POST",{throttle:t,steer:s,ts:Date.now()/1000}),
+ send:(t,s)=>{const nz=t!==0||s!==0;
+  if(nz&&!motionAllowed()){t=0;s=0} // brak danych/STOP/reset w toku: tylko zero
+  return api("/api/teleop","POST",{throttle:t,steer:s,ts:Date.now()/1000})},
  onError:e=>showError(e,"Teleop zatrzymany: ")});
 document.addEventListener("visibilitychange",()=>{
  if(document.visibilityState==="hidden")deadman.stop()});
@@ -362,10 +364,15 @@ async function refreshAlerts(){
 function freshStatus(){
  if(!statusFreshAt||Date.now()-statusFreshAt>2500)return false;
  const age=ST.status_age_s??(ST.freshness||{}).status_age_s;
- return age==null||Number(age)<=3}
+ return age!=null&&age!==""&&Number.isFinite(Number(age))&&
+  Number(age)>=0&&Number(age)<=3} // brak age = nieświeży (fail-closed)
+function stoppedKnown(){ // brak speed != zatrzymanie
+ return ST.speed_ms!=null&&ST.speed_ms!==""&&
+  Number.isFinite(Number(ST.speed_ms))&&Math.abs(Number(ST.speed_ms))<=0.05}
+function motionAllowed(){
+ return freshStatus()&&!stopBusy&&!resetBusy&&!ST.stop_latch}
 function updateResetBtn(){
- const stopped=ST.speed_ms==null||Math.abs(Number(ST.speed_ms))<=0.05;
- const ok=!!ST.stop_latch&&stopped&&freshStatus()&&!stopBusy&&!resetBusy;
+ const ok=!!ST.stop_latch&&stoppedKnown()&&freshStatus()&&!stopBusy&&!resetBusy;
  const b=$("#reset-stop");if(b)b.disabled=!ok;
  const b2=$("#btn-reset-stop");if(b2)b2.disabled=!ok}
 async function refresh(){
@@ -837,7 +844,10 @@ function bindView(){
   if(b)b.onclick=()=>{deadman.stop();driveCam=i;render(true)}});
  document.querySelectorAll("[data-t]").forEach(b=>{
   const[t,s]=b.dataset.t.split(",").map(Number);
-  b.addEventListener("pointerdown",e=>{e.preventDefault();deadman.start(t,s)});
+  b.addEventListener("pointerdown",e=>{e.preventDefault();
+   if(!motionAllowed()){showMsg("Ruch zablokowany: brak świeżego statusu "+
+    "albo STOP/reset w toku.","warn");return}
+   deadman.start(t,s)});
   ["pointerup","pointerleave","pointercancel"].forEach(ev=>
    b.addEventListener(ev,()=>deadman.stop()));
   b.addEventListener("contextmenu",e=>e.preventDefault())});
@@ -873,28 +883,39 @@ function bindView(){
   showMsg("Sesja odwołana i usunięta z karty.","ok")})}
 async function resetStop(){
  if(resetBusy||stopBusy)return;
- if(!ST.stop_latch||!freshStatus()){
-  showMsg("Reset niedostępny: brak zatrzasku STOP albo świeżego statusu.","warn");
+ if(!ST.stop_latch||!freshStatus()||!stoppedKnown()){
+  showMsg("Reset niedostępny: brak zatrzasku STOP, świeżego statusu "+
+   "albo potwierdzonego zatrzymania.","warn");
   return}
  if(!confirm("Zresetować zatrzask STOP? Reset NIE uzbraja napędu "+
    "i NIE rozpoczyna jazdy — ruch wymaga nowej komendy operatora."))return;
  resetBusy=true;updateResetBtn();const epoch=stopEpoch;
- try{await api("/api/stop/reset","POST",{});
-  if(epoch!==stopEpoch){showMsg("STOP wydany w trakcie resetu — "+
-   "zatrzask pozostaje aktywny.","warn")}
-  else showMsg("Zatrzask STOP zresetowany. Pojazd nie rusza sam — "+
-   "wymagana nowa komenda.","ok")}
- catch(e){showError(e,"Reset STOP odrzucony przez backend: ")}
- finally{resetBusy=false;refresh()}}
+ resetPromise=(async()=>{
+  try{await api("/api/stop/reset","POST",{});
+   if(epoch===stopEpoch)showMsg("Zatrzask STOP zresetowany. Pojazd nie "+
+    "rusza sam — wymagana nowa komenda.","ok")}
+  catch(e){if(epoch===stopEpoch)
+   showError(e,"Reset STOP odrzucony przez backend: ")}
+  finally{resetBusy=false;resetPromise=null;updateResetBtn()}})();
+ await resetPromise;
+ if(epoch===stopEpoch)refresh()}
 $("#reset-stop").onclick=resetStop;
 $("#stop").onclick=async()=>{if(stopBusy)return;stopBusy=true;stopEpoch++;
  deadman.stop(false);updateResetBtn();
- try{const r=await api("/api/stop","POST",{});
-  if(r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
+ const pendingReset=resetPromise; // reset w locie: STOP i tak idzie od razu
+ try{let r=await api("/api/stop","POST",{});
+  if(pendingReset){await pendingReset; // reset mógł skasować zatrzask po STOP
+   r=await api("/api/stop","POST",{}); // nadrzędność STOP: ponowna wysyłka
+   await refresh();
+   if(ST.stop_latch)showMsg("⛔ STOP nadrzędny wobec resetu — zatrzask "+
+    "aktywny, potwierdzony statusem.","warn");
+   else showMsg("⛔ STOP wysłany po resecie, ale BRAK potwierdzenia "+
+    "zatrzasku w statusie — sprawdź połączenie.","err")}
+  else if(r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
   else showMsg("⛔ STOP opublikowany i zatrzasknięty w panelu — oczekiwanie "+
    "na potwierdzenie /ugv/status.","warn")}
  catch(e){showError(e,"⛔ STOP NIE potwierdzony przez serwer: ")}
- finally{stopBusy=false}
+ finally{stopBusy=false;updateResetBtn()}
  refresh()};
 queueWrite(queueRead());
 (async()=>{const legacyToken=sessionStorage.getItem("ugv_token");

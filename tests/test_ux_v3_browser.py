@@ -128,6 +128,78 @@ def main():
             st = api("/api/status")
             assert st["stop_latch"] is False and abs(st["speed_ms"]) < 0.05
             assert (st["x"], st["y"]) == (pos["x"], pos["y"])
+            # --- P1: bramka ruch/reset + wyścig STOP/reset ---
+            teleop = []
+            phone.on("request", lambda r: teleop.append(r.post_data or "")
+                     if "/api/teleop" in r.url else None)
+            def nonzero_sent():
+                return any(json.loads(x).get("throttle") or
+                           json.loads(x).get("steer")
+                           for x in teleop if x)
+            # status bez age i bez speed: reset i ruch zablokowane
+            phone.click("#stop"); phone.wait_for_timeout(900)
+            assert api("/api/status")["stop_latch"] is True
+            def status_no_age(route):
+                d = api("/api/status")
+                d.pop("status_age_s", None); d.pop("freshness", None)
+                d.pop("speed_ms", None)
+                route.fulfill(content_type="application/json",
+                              body=json.dumps(d))
+            phone.route("**/api/status", status_no_age)
+            phone.wait_for_timeout(1500)
+            assert phone.locator("#reset-stop").is_disabled()
+            teleop.clear(); hold(phone, "Do przodu", 500); release(phone)
+            phone.wait_for_timeout(500)
+            assert not nonzero_sent(), teleop
+            phone.unroute("**/api/status", status_no_age)
+            # status stale (age=99): ruch zablokowany mimo speed=0
+            def status_stale(route):
+                d = api("/api/status"); d["status_age_s"] = 99
+                d["freshness"] = {"status_age_s": 99}
+                route.fulfill(content_type="application/json",
+                              body=json.dumps(d))
+            phone.route("**/api/status", status_stale)
+            phone.wait_for_timeout(1500)
+            assert phone.locator("#reset-stop").is_disabled()
+            teleop.clear(); hold(phone, "Do przodu", 500); release(phone)
+            phone.wait_for_timeout(500)
+            assert not nonzero_sent(), teleop
+            phone.unroute("**/api/status", status_stale)
+            phone.wait_for_timeout(1500)
+            assert not phone.locator("#reset-stop").is_disabled()
+            # wyścig: reset w locie (opóźniony), STOP w trakcie
+            held = {}
+            def hold_reset(route):
+                held["route"] = route  # żądanie czeka, nie dociera do serwera
+            phone.route("**/api/stop/reset", hold_reset)
+            phone.once("dialog", lambda d: d.accept())
+            phone.click("#reset-stop")
+            for _ in range(25):
+                if "route" in held: break
+                phone.wait_for_timeout(200)
+            assert "route" in held
+            phone.click("#stop"); phone.wait_for_timeout(900)
+            held["route"].continue_()  # reset dociera PO STOP i kasuje latch
+            phone.unroute("**/api/stop/reset", hold_reset)
+            for _ in range(25):  # UI ma ponowić STOP po zakończeniu resetu
+                if api("/api/status")["stop_latch"] is True:
+                    phone.wait_for_timeout(600)
+                    if api("/api/status")["stop_latch"] is True: break
+                phone.wait_for_timeout(200)
+            st = api("/api/status")
+            assert st["stop_latch"] is True, st
+            assert abs(st["speed_ms"]) < 0.05
+            assert "potwierdzony" in phone.inner_text("#msg"), \
+                phone.inner_text("#msg")
+            teleop.clear(); hold(phone, "Do przodu", 500); release(phone)
+            phone.wait_for_timeout(500)
+            assert not nonzero_sent(), teleop  # latch aktywny: brak ruchu
+            # posprzątaj: zwykły reset działa
+            phone.wait_for_timeout(1200)
+            phone.once("dialog", lambda d: d.accept())
+            phone.click("#reset-stop"); phone.wait_for_timeout(1200)
+            assert api("/api/status")["stop_latch"] is False
+
             # alarm z dowodem + STOP dostępny przy alarmie
             for a in api("/api/alerts")["alerts"]:
                 api("/api/alerts/ack", {"id": a["id"], "action": "ack"})
