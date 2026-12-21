@@ -77,8 +77,20 @@ def logic_test(browser, template):
         body["available"] = True
         return body
 
+    hang = {"on": False}
+
     def handler(route):
-        item = queue.pop(0) if queue else payload(0.0)
+        item = queue.pop(0) if queue else None
+        if item == "HANG":  # fetch zawieszony: brak odpowiedzi i błędu
+            hang["on"] = True
+            return
+        if hang["on"] and item != "RELEASE":
+            return  # kolejne odświeżenia też wiszą
+        if item == "RELEASE":
+            hang["on"] = False
+            item = payload(5.0)
+        if item is None:
+            item = payload(0.0)
         if item == "ABORT":
             route.abort()
         else:
@@ -125,6 +137,25 @@ def logic_test(browser, template):
     # po połączeniu przerwa nadal niedoliczona
     step(payload(5.0))
     wait_values(page, speed=18.0, max=18.0, dist=3.75)
+    # tylko prawdziwa liczba JSON: tekst/hex/pusty/bool to nie zero
+    # i nie podlega niejawnej konwersji (np. "0x10" != 57,6 km/h)
+    for bad in ("0x10", "2.5", "", True):
+        step(payload(bad))
+        got = wait_values(page, speed="", max=18.0, dist=3.75)
+        assert got["speedText"] == "—", (bad, got)
+    step(payload(5.0))
+    wait_values(page, speed=18.0, max=18.0, dist=3.75)
+    # zawieszony fetch (bez odpowiedzi i bez błędu): lokalny watchdog
+    # po >2,5 s od ostatniej próbki oznacza brak danych, max/dystans
+    # zostają jako ostatnie wyniki, integracja zatrzymana
+    step("HANG")
+    page.clock.run_for(2000)
+    got = wait_values(page, speed="", max=18.0, dist=3.75)
+    assert got["speedText"] == "—", got
+    assert "brak danych" in got["state"], got
+    # powrót po zawieszeniu nie dolicza przerwy
+    step("RELEASE")
+    wait_values(page, speed=18.0, max=18.0, dist=3.75)
     # DEMO -> REAL: widżet usunięty, dane sesji wyczyszczone
     step(payload(5.0, source="REAL"))
     wait_values(page, hidden=True)
@@ -156,14 +187,20 @@ def layout_and_shots(browser):
         page.wait_for_selector("#trip-demo:not([hidden])", timeout=8000)
         assert page.evaluate(
             "() => document.documentElement.dataset.theme") == theme
-        if not mobile:
-            page.click("#group-Jazda")
-            page.wait_for_timeout(500)
-        # widżet widoczny od razu, bez przewijania (przed jazdą)
+        # widżet widoczny od razu po starcie (desktop: Pulpit,
+        # telefon: Sterowanie), bez kliknięcia i bez przewijania
         assert page.evaluate("scrollY") == 0
         top = page.locator("#trip-demo").bounding_box()
         assert top and top["y"] >= 0
         assert top["y"] + top["height"] <= viewport["height"], top
+        assert top["x"] >= 0
+        assert top["x"] + top["width"] <= viewport["width"], top
+        assert page.evaluate(
+            "() => document.documentElement.scrollWidth") \
+            <= viewport["width"] + 1
+        if not mobile:
+            page.click("#group-Jazda")
+            page.wait_for_timeout(500)
         # prawdziwa jazda DEMO deadmanem: widżet ma pokazać ruch
         btn = page.locator("button[aria-label='Do przodu']").first
         btn.scroll_into_view_if_needed()

@@ -420,7 +420,7 @@ function updateResetBtn(){
 // przebieg rzeczywisty; luka >2,5 s i próbki nieważne nie dopisują
 // dystansu za przerwę.
 const tripDemo={active:false,stale:false,currentKmh:null,maxKmh:0,
- distanceM:0,lastAbsMs:null,lastAt:null};
+ distanceM:0,lastAbsMs:null,lastAt:null,watchdog:null};
 const tripFmt=v=>v.toLocaleString("pl-PL",
  {minimumFractionDigits:1,maximumFractionDigits:1});
 function renderTripDemo(){
@@ -438,30 +438,41 @@ function renderTripDemo(){
  $("#trip-state").textContent=tripDemo.stale
   ?"brak danych — ostatnie wyniki sesji":"sesja tej karty"}
 function clearTripDemo(){
+ clearTimeout(tripDemo.watchdog);tripDemo.watchdog=null;
  tripDemo.active=false;tripDemo.stale=false;tripDemo.currentKmh=null;
  tripDemo.maxKmh=0;tripDemo.distanceM=0;
  tripDemo.lastAbsMs=null;tripDemo.lastAt=null;renderTripDemo()}
 function staleTripDemo(){ // przerwa: stop integracji, max/dystans zostają
+ clearTimeout(tripDemo.watchdog);tripDemo.watchdog=null;
  if(!tripDemo.active)return;
  tripDemo.stale=true;tripDemo.currentKmh=null;
  tripDemo.lastAbsMs=null;tripDemo.lastAt=null;renderTripDemo()}
+function armTripWatchdog(){ // lokalny: zawieszony fetch też = brak danych
+ clearTimeout(tripDemo.watchdog);
+ tripDemo.watchdog=setTimeout(()=>{tripDemo.watchdog=null;
+  if(tripDemo.active&&tripDemo.lastAt!==null&&
+   performance.now()-tripDemo.lastAt>2500)staleTripDemo()},2550)}
 function updateTripDemo(data){
  const src=data.source_label||
   (data.demo?"DEMO":data.available?"REAL":"NIEZNANY");
  if(src!=="DEMO"){clearTripDemo();return} // REAL/NIEZNANY: bez widżetu
- const raw=data.speed_ms; // null/puste/nie-liczba != zero
- const valid=(typeof raw==="number"||typeof raw==="string")&&
-  String(raw).trim()!==""&&Number.isFinite(Number(raw));
+ const raw=data.speed_ms; // tylko prawdziwa skończona liczba JSON;
+ // tekst ("0x10", "2.5", "")/null/bool != zero i nie jest konwertowany
+ const valid=typeof raw==="number"&&Number.isFinite(raw)&&
+  Number.isFinite(Math.abs(raw)*3.6);
  if(!valid){staleTripDemo();return}
- const absMs=Math.abs(Number(raw)),now=performance.now();
+ const absMs=Math.abs(raw),now=performance.now();
+ let dist=tripDemo.distanceM;
  if(tripDemo.active&&tripDemo.lastAbsMs!==null&&tripDemo.lastAt!==null){
   const dt=(now-tripDemo.lastAt)/1000;
-  if(dt>0&&dt<=2.5)
-   tripDemo.distanceM+=(tripDemo.lastAbsMs+absMs)/2*dt}
+  if(dt>0&&dt<=2.5)dist+=(tripDemo.lastAbsMs+absMs)/2*dt}
+ if(!Number.isFinite(dist)){staleTripDemo();return}
+ tripDemo.distanceM=dist;
  tripDemo.active=true;tripDemo.stale=false;
  tripDemo.currentKmh=absMs*3.6;
  tripDemo.maxKmh=Math.max(tripDemo.maxKmh,tripDemo.currentKmh);
- tripDemo.lastAbsMs=absMs;tripDemo.lastAt=now;renderTripDemo()}
+ tripDemo.lastAbsMs=absMs;tripDemo.lastAt=now;armTripWatchdog();
+ renderTripDemo()}
 async function refresh(){
  const seq=++statusSeq;
  try{const data=await api("/api/status");
