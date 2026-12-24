@@ -20,6 +20,8 @@ import json
 import math
 import threading
 import time
+import uuid
+import uuid
 
 import rclpy
 from geometry_msgs.msg import Twist
@@ -451,7 +453,7 @@ class ZeroAfterStopGate:
     zatrzaskuje także podczas postoju (komenda zerowa) i luki
     /cmd_vel, nie tylko podczas ruchu. Przed pierwszym uzyskaniem
     zezwolenia (start systemu) zamknięta bramka nie zatrzaskuje:
-    pierwsze otwarcie bramki nie wymaga resetu. Nakładające się
+    pierwsze otwarcie bramki wymaga resetu operatora (D3: zatrzask restartu). Nakładające się
     przyczyny STOP zachowują silniejszy zatrzask: zatrzask teleopa
     (zwalniany świeżym teleopem) nigdy nie nadpisuje utraty bramki
     ani jawnego STOP. Reset operatora przy nadal zamkniętej bramce
@@ -469,10 +471,16 @@ class ZeroAfterStopGate:
     _LATCH_RANK = {"stop_teleop_latch": 1}
 
     def __init__(self):
-        # Start mostu: gotowość AUTO też wymaga zerowej ramki.
+        # D3: świeży proces mostu startuje z zatrzaskiem zezwolenia.
+        # Restart mostu kasuje zatrzaski STOP/zezwolenia poprzedniego
+        # procesu, więc bez tego aktywny strumień /cmd_vel starej misji
+        # ruszyłby po samej zerowej ramce. Pierwszy ruch SBC dopiero po
+        # jawnej decyzji operatora (reset /ugv/stop_cmd: start/resume
+        # misji albo reset panelu) i zerowej ramce. RC MANUAL w ESP32
+        # działa niezależnie od mostu i nie jest tu blokowane.
         self.need_zero = True
-        self.permission_latch = False
-        self.latch_source = None
+        self.permission_latch = True
+        self.latch_source = "stop_bridge_restart"
         # Czy zezwolenie bramki AUTO kiedykolwiek obowiązywało.
         # Utrata przed pierwszym uzyskaniem (start) nie zatrzaskuje.
         self.permission_granted = False
@@ -589,6 +597,7 @@ class UgvBridge(Node):
         self.cmd = None; self.cmd_time = 0.0
         self.teleop = None; self.teleop_time = 0.0
         self.teleop_stop = False  # jawny STOP z teleopa (np. NaN)
+        self.boot_id = uuid.uuid4().hex  # D3: sesja procesu mostu
         self.stop_latches = StopLatches()  # zatrzaski /ugv/stop_cmd per źródło
         self.zero_gate = ZeroAfterStopGate()  # zerowa ramka po stop=1
         gate_timeout = self.get_parameter("auto_gate_timeout_s").value
@@ -704,6 +713,7 @@ class UgvBridge(Node):
         # Przy nieświeżej/niepełnej telemetrii nie pokazujemy starych
         # flag jako bieżących: wszystko False, stan jawnie nieznany.
         status = {
+            "bridge_boot_id": self.boot_id,
             "state": tel["state"] if fresh_valid else
                      ("STALE_TELEMETRY" if tel else "NO_TELEMETRY"),
             "source": self.source, "stop_reason": reason,

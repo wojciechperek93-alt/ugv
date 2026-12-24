@@ -8,7 +8,15 @@ Zasady bezpieczeństwa:
 - resume odrzucone, dopóki trwa utrata łączności albo przeszkoda;
 - wynik Nav2 ABORTED/REJECTED => FAULT + stop, bez automatycznych ponowień;
   nieoczekiwany CANCELED w trakcie jazdy => PAUSED + stop;
-- wyniki nieaktualnych celów (stary indeks po cancel/resume) są ignorowane.
+- wyniki nieaktualnych celów (stary indeks po cancel/resume) są ignorowane;
+- D1: przejęcie manualne (CH4 AUTO->MANUAL) w trakcie misji = PAUSED +
+  cancel_goal + stop; powrót CH4 do AUTO NIE wznawia misji — resume tylko
+  jawną komendą operatora i tylko w trybie AUTO;
+- D3: zmiana sesji mostu (boot_id) w trakcie misji = PAUSED + cancel +
+  stop, także gdy restart był szybszy niż watchdog łączności;
+- D4: timeout celu i brak postępu (distance_remaining) to osobne,
+  parametryzowane kryteria FAULT; wartości terenowe ustala się przed
+  odbiorem (0 = wyłączone, nie jest to walidacja terenowa).
 Etap fizyczny wymaga RC i operatora (bramka ESP32 działa niezależnie).
 
 Węzeł ROS wykonuje akcje z drain_actions():
@@ -70,6 +78,11 @@ class Mission:
         self.goal_active = False    # cel Nav2 wysłany i bez wyniku
         self.goal_index = None      # indeks waypointu aktywnego celu
         self.last_feedback = None   # np. distance_remaining z Nav2
+        self.auto_mode = None       # None=nieznany, True=AUTO, False=MANUAL
+        self.bridge_boot_id = None  # sesja mostu (D3)
+        self.goal_started_t = None  # monotonic startu aktywnego celu (D4)
+        self._best_distance = None  # najlepszy distance_remaining celu
+        self._last_progress_t = None
         self._actions = []
 
     def _log(self, event, detail=""):
@@ -87,9 +100,13 @@ class Mission:
     def current(self):
         return self.waypoints[self.index] if self.index < len(self.waypoints) else None
 
-    def _send_current_goal(self):
+    def _send_current_goal(self, now=None):
         self.goal_active = True
         self.goal_index = self.index
+        self.goal_started_t = time.monotonic() if now is None else now
+        self._best_distance = None
+        self._last_progress_t = self.goal_started_t
+        self.last_feedback = None
         self._act("send_goal", index=self.index, waypoint=self.current)
 
     def _cancel_and_stop(self, reason):
@@ -131,7 +148,7 @@ class Mission:
         self.state = State.IDLE
         self.blocked_reason = None
 
-    def start(self, operator=False):
+    def start(self, operator=False, now=None):
         """Start (też restart po STOPPED/FAULT/COMPLETED) tylko operator."""
         if not operator:
             self._log("start_rejected", "wymagany operator"); return False
@@ -147,7 +164,7 @@ class Mission:
         self._log("started", f"waypoints={len(self.waypoints)}")
         self._act("event", kind="mission_started",
                   msg=f"Patrol start: {len(self.waypoints)} waypointów")
-        self._send_current_goal()
+        self._send_current_goal(now=now)
         return True
 
     def pause(self):
@@ -156,7 +173,7 @@ class Mission:
             self._log("paused"); self._cancel_and_stop("pause"); return True
         return False
 
-    def resume(self, operator=False):
+    def resume(self, operator=False, now=None):
         # Tylko jawna komenda operatora i tylko gdy nic nie blokuje;
         # po FAULT wymagany restart misji (start), nie resume.
         if not operator or self.state is not State.PAUSED:
@@ -165,11 +182,15 @@ class Mission:
             self._log("resume_rejected", "brak łączności"); return False
         if self.obstacle_present:
             self._log("resume_rejected", "przeszkoda"); return False
+        if self.auto_mode is False:
+            # D1: resume w MANUAL nie ma sensu — najpierw CH4=AUTO,
+            # potem jawna decyzja operatora (samo CH4 nie wznawia).
+            self._log("resume_rejected", "tryb MANUAL (CH4)"); return False
         ok, reason = self._gates_ok()
         if not ok:
             self._log("resume_rejected", f"bramka:{reason}"); return False
         self.state = State.RUNNING; self.blocked_reason = None
-        self._log("resumed"); self._send_current_goal(); return True
+        self._log("resumed"); self._send_current_goal(now=now); return True
 
     def stop(self):
         if self.state in (State.RUNNING, State.PAUSED):
@@ -217,7 +238,7 @@ class Mission:
         self._act("event", kind="fault", msg=f"Misja FAULT: {reason}")
         return self.state
 
-    def waypoint_reached(self):
+    def waypoint_reached(self, now=None):
         """Waypoint osiągnięty (też ścieżka NavResult.SUCCEEDED)."""
         if self.state is not State.RUNNING:
             return self.state
@@ -230,13 +251,88 @@ class Mission:
             self._act("stop", reason="completed")
             self._act("event", kind="mission_done", msg="Patrol zakończony")
         else:
-            self._send_current_goal()
+            self._send_current_goal(now=now)
         return self.state
 
-    def nav_feedback(self, distance_remaining=None):
+    def set_auto_mode(self, auto):
+        """D1: tryb z telemetrii ESP32 (CH4). Zejście AUTO->MANUAL przy
+        aktywnej misji pauzuje ją i anuluje cel; powrót do AUTO niczego
+        nie wznawia (resume tylko operator). Jazda MANUAL poza misją
+        nie jest tu blokowana."""
+        auto = bool(auto)
+        was = self.auto_mode
+        self.auto_mode = auto
+        if was is True and not auto and self.state is State.RUNNING:
+            self.state = State.PAUSED
+            self.blocked_reason = "manual_takeover"
+            self._log("manual_takeover_pause")
+            self._cancel_and_stop("manual_takeover")
+            self._act("event", kind="manual_takeover",
+                      msg="Przejęcie manualne (CH4): misja wstrzymana, "
+                          "cel anulowany; wznowienie tylko komendą "
+                          "operatora w trybie AUTO")
+        elif auto and was is False:
+            self._log("auto_restored_no_auto_resume")
+        return self.state
+
+    def bridge_session(self, boot_id):
+        """D3: boot_id mostu z /ugv/status. Pierwsza sesja = baza;
+        zmiana w trakcie misji (restart mostu, też szybszy niż
+        watchdog) pauzuje misję i anuluje cel — zatrzaski mostu
+        zniknęły wraz z procesem, więc stary cel nie może jechać
+        dalej na świeżym moście bez decyzji operatora."""
+        if not boot_id or not isinstance(boot_id, str):
+            return self.state
+        if self.bridge_boot_id is None:
+            self.bridge_boot_id = boot_id
+            return self.state
+        if boot_id == self.bridge_boot_id:
+            return self.state
+        self.bridge_boot_id = boot_id
+        if self.state in (State.RUNNING, State.PAUSED):
+            self.state = State.PAUSED
+            self.blocked_reason = "bridge_restart"
+            self._log("bridge_restart_pause")
+            self._cancel_and_stop("bridge_restart")
+            self._act("event", kind="bridge_restart",
+                      msg="Restart mostu: misja wstrzymana, cel "
+                          "anulowany; wznowienie tylko komendą operatora")
+        return self.state
+
+    def nav_feedback(self, distance_remaining=None, now=None,
+                     min_progress_m=0.05):
         if distance_remaining is not None and math.isfinite(distance_remaining):
-            self.last_feedback = float(distance_remaining)
+            dist = float(distance_remaining)
+            self.last_feedback = dist
+            if self.state is State.RUNNING and self.goal_active:
+                if self._best_distance is None or \
+                        dist <= self._best_distance - abs(min_progress_m):
+                    self._best_distance = dist
+                    self._last_progress_t = \
+                        time.monotonic() if now is None else now
         return self.last_feedback
+
+    def tick_deadlines(self, now, goal_timeout_s=0.0,
+                       progress_window_s=0.0):
+        """D4: osobno timeout celu i brak postępu. 0 = kryterium
+        wyłączone (wartość terenowa TBD przed odbiorem). Zwraca True,
+        gdy misja nadal może jechać."""
+        if self.state is not State.RUNNING or not self.goal_active \
+                or self.goal_started_t is None:
+            return True
+        if goal_timeout_s and goal_timeout_s > 0 and \
+                now - self.goal_started_t > goal_timeout_s:
+            self.fault(f"timeout celu Nav2 ({goal_timeout_s:g} s)")
+            return False
+        if progress_window_s and progress_window_s > 0:
+            ref = self._last_progress_t
+            if ref is None:
+                ref = self.goal_started_t
+            if now - ref > progress_window_s:
+                self.fault("brak postępu celu Nav2 "
+                           f"({progress_window_s:g} s bez zbliżenia)")
+                return False
+        return True
 
     def nav_result(self, result, index=None, detail=""):
         """Wynik akcji Nav2. index = indeks celu, którego dotyczy wynik;

@@ -53,8 +53,13 @@ class MissionNode(Node):
         self.declare_parameter("stop_topic", "/cmd_vel")
         # ile czekać na serwer akcji Nav2 po starcie misji, zanim FAULT
         self.declare_parameter("nav_server_wait_s", 60.0)
-        # timeout pojedynczego celu; 0 = wyłączony (TBD wg terenu)
+        # D4: timeout pojedynczego celu; 0 = wyłączony. Wartość
+        # terenowa do ustalenia przed odbiorem — 0 NIE jest walidacją
+        # i misja produkcyjna nie jest wtedy gotowa do odbioru.
         self.declare_parameter("goal_timeout_s", 0.0)
+        # D4: okno braku postępu (distance_remaining); 0 = wyłączone.
+        self.declare_parameter("progress_window_s", 0.0)
+        self.declare_parameter("progress_min_m", 0.05)
         # Bramki M3/Q3: w REAL niewyłączalne (require_gates=false jest
         # ignorowane poza symulacją use_sim_time=true), AUTO fail-closed.
         self.declare_parameter("require_gates", True)
@@ -141,6 +146,12 @@ class MissionNode(Node):
         self.pub_safety_gate = self.create_publisher(
             String, "/ugv/safety_gate", 10)
         self.create_timer(1.0, self._tick)
+        if float(self.get_parameter("goal_timeout_s").value) <= 0 or \
+                float(self.get_parameter("progress_window_s").value) <= 0:
+            self.get_logger().warn(
+                "D4: goal_timeout_s/progress_window_s wyłączone (0) — "
+                "wartości terenowe TBD przed odbiorem, misja "
+                "produkcyjna niegotowa do odbioru")
         self.get_logger().info(f"Misja: {len(wps)} waypointów, stan idle")
         self._publish_safety_gate()  # start: bramka zamknięta do pomiarów
         self.publish_status()
@@ -255,8 +266,29 @@ class MissionNode(Node):
             data = json.loads(msg.data)
         except (ValueError, TypeError):
             return
-        if isinstance(data, dict) and data.get("telemetry_valid") is True:
+        if not isinstance(data, dict):
+            return
+        # D3: zmiana sesji mostu wykrywana niezależnie od telemetrii
+        # (restart szybszy niż watchdog też pauzuje misję).
+        before = self.mission.state
+        self.mission.bridge_session(data.get("bridge_boot_id"))
+        if self.mission.state is not before:
+            self.get_logger().warn(
+                "Restart mostu wykryty: misja wstrzymana, cel anulowany")
+            self._execute_actions()
+            self.publish_status()
+        if data.get("telemetry_valid") is True:
             self._watchdog.feed(time.monotonic())
+            # D1: tryb CH4 z telemetrii; przejęcie manualne pauzuje
+            # misję i anuluje cel, powrót AUTO nie wznawia.
+            before = self.mission.state
+            self.mission.set_auto_mode(data.get("auto") is True)
+            if self.mission.state is not before:
+                self.get_logger().warn(
+                    "Przejęcie manualne (CH4): misja wstrzymana, "
+                    "cel anulowany")
+                self._execute_actions()
+                self.publish_status()
 
     def on_link(self, msg):
         data = msg.data.strip().lower()
@@ -383,7 +415,10 @@ class MissionNode(Node):
             return
         fb = getattr(feedback_msg, "feedback", None)
         dist = getattr(fb, "distance_remaining", None)
-        self.mission.nav_feedback(dist)
+        self.mission.nav_feedback(
+            dist, now=time.monotonic(),
+            min_progress_m=float(
+                self.get_parameter("progress_min_m").value))
 
     def _on_result(self, seq, index, future):
         if seq != self._goal_seq:
@@ -479,11 +514,16 @@ class MissionNode(Node):
                 f"Bramka AUTO: {self.mission.blocked_reason}")
             self._execute_actions()
         self._try_send_pending()
-        timeout = float(self.get_parameter("goal_timeout_s").value)
-        if timeout > 0 and self._goal_sent_at is not None \
-                and time.monotonic() - self._goal_sent_at > timeout:
-            self.get_logger().error("Timeout celu Nav2 — FAULT")
-            self.mission.goal_timed_out()
+        # D4: timeout celu i brak postępu jako osobne kryteria FAULT
+        # (logika czysta, wartości jawne z parametrów; 0 = wyłączone).
+        if not self.mission.tick_deadlines(
+                time.monotonic(),
+                goal_timeout_s=float(
+                    self.get_parameter("goal_timeout_s").value),
+                progress_window_s=float(
+                    self.get_parameter("progress_window_s").value)):
+            self.get_logger().error(
+                "D4: timeout/brak postępu celu Nav2 — FAULT")
             self._execute_actions()
         self.publish_status()
 
@@ -500,6 +540,12 @@ class MissionNode(Node):
             "cancel_confirmed": self._cancel_confirmed,
             "nav_server_ready": self._nav.server_is_ready(),
             "distance_remaining": m.last_feedback,
+            "auto_mode": m.auto_mode,
+            "bridge_boot_id": m.bridge_boot_id,
+            "goal_timeout_s": float(
+                self.get_parameter("goal_timeout_s").value),
+            "progress_window_s": float(
+                self.get_parameter("progress_window_s").value),
             "log_tail": m.log[-5:]}, ensure_ascii=False)))
 
 
