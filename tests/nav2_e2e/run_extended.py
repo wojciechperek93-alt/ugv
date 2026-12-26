@@ -21,7 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from scenarios import (SCENARIO_ORDER, SCENARIOS, angle_diff,  # noqa: E402
+from scenarios import (G1_SCENARIO_ORDER, NAV2_SCENARIO_ORDER,  # noqa: E402
+                       SCENARIO_ORDER, SCENARIOS, angle_diff,
                        circle_rect_clearance, diagnose_fault_resume,
                        evaluate_scenario,
                        make_svg, min_geofence_clearance,
@@ -60,7 +61,12 @@ def write_report(scenario_id, artifacts, facts, trace):
               # Telemetria decyzji bramki/ramek/stanu mocka (diagnoza
               # recovery E2E #10: historia stop/auto_ready/bramki).
               "bridge_source", "safety_gate_ok", "auto_ready",
-              "stop_latch", "last_bridge_frame"]
+              "stop_latch", "last_bridge_frame",
+              # G1.5: lacze operatora, pokrycie detekcji i tryby
+              # syntetycznych zrodel w kazdej probce sladu.
+              "operator_link_ok", "detection_coverage",
+              "safety_gate_reason", "heartbeat_mode",
+              "detection_mode"]
     with open(os.path.join(artifacts, "trace.csv"), "w", newline="",
               encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields)
@@ -105,9 +111,10 @@ def write_report(scenario_id, artifacts, facts, trace):
     return 0 if passed else 1
 
 
-def summarize(root):
+def summarize(root, scenario_ids=None):
+    scenario_ids = tuple(scenario_ids or SCENARIO_ORDER)
     reports = []
-    for scenario_id in SCENARIO_ORDER:
+    for scenario_id in scenario_ids:
         path = os.path.join(root, scenario_id, "report.json")
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as fh:
@@ -124,8 +131,18 @@ def summarize(root):
                 "facts": {},
             })
     passed = all(r["status"] == "PASS" for r in reports)
+    by_id = {r["scenario"]: r for r in reports}
+    nav2_ids = [s for s in NAV2_SCENARIO_ORDER if s in by_id]
+    g1_ids = [s for s in G1_SCENARIO_ORDER if s in by_id]
+    nav2_passed = sum(by_id[s]["status"] == "PASS" for s in nav2_ids)
+    g1_passed = sum(by_id[s]["status"] == "PASS" for s in g1_ids)
     summary = {
         "status": "PASS" if passed else "FAIL",
+        # G1.5: szesc scenariuszy Nav2 i dwa zaniku/powrotu danych
+        # raportowane osobno; PASS calosci wymaga wszystkich
+        # uruchomionych (pelny przebieg: 6/6 + 2/2).
+        "nav2_scenarios": f"{nav2_passed}/{len(nav2_ids)}",
+        "g1_fault_scenarios": f"{g1_passed}/{len(g1_ids)}",
         "synthetic_only": True,
         "driving_readiness_claim": False,
         "scenarios": reports,
@@ -150,12 +167,21 @@ def summarize(root):
             f"| {report['scenario']} | {report['status']} | "
             f"{duration if duration is not None else '-'} | "
             f"{'; '.join(report.get('reasons', [])) or '-'} |")
-    lines.extend(["", f"**Wynik zbiorczy: {summary['status']}**", ""])
+    lines.extend([
+        "",
+        f"Nav2 SIL: **{summary['nav2_scenarios']}**, "
+        f"zanik/powrot danych G1: **{summary['g1_fault_scenarios']}**",
+        "",
+        f"**Wynik zbiorczy: {summary['status']}**",
+        "",
+    ])
     with open(os.path.join(root, "summary.md"), "w",
               encoding="utf-8") as fh:
         fh.write("\n".join(lines))
     for report in reports:
         print(f"NAV2 EXTENDED {report['scenario']}: {report['status']}")
+    print(f"NAV2 SIL {summary['nav2_scenarios']}, "
+          f"G1 ZANIK/POWROT {summary['g1_fault_scenarios']}")
     print(f"NAV2 EXTENDED SUMMARY: {summary['status']}")
     return 0 if passed else 1
 
@@ -216,6 +242,17 @@ class Recorder:
         self.scan_nonmax = 0
         self.scan_total = 0
         self.action_statuses = {}
+        # G1.5: obserwacja heartbeat/detekcji i stanu zrodel SIL.
+        self.heartbeat_count = 0
+        self.heartbeat_last = {}
+        self.detection_count = 0
+        self.detection_last = {}
+        self.detection_contract_ok = False
+        self.detection_sessions = []
+        self.link_status = {}
+        self.telemetry_state = {}
+        self.operator_link_ok_seen = False
+        self.operator_link_lost_seen = False
 
         node = self.node
         node.create_subscription(Odometry, "/odom_filtered",
@@ -244,11 +281,21 @@ class Recorder:
         node.create_subscription(GoalStatusArray,
                                  "/navigate_to_pose/_action/status",
                                  self._on_action_status, 10)
+        node.create_subscription(String, "/ugv/operator_heartbeat",
+                                 self._on_heartbeat, 10)
+        node.create_subscription(String, "/ugv/detection_status",
+                                 self._on_detection_status, 10)
+        node.create_subscription(String, "/ugv/link_status",
+                                 self._on_link_status, 10)
+        node.create_subscription(String, "/synthetic/telemetry_state",
+                                 self._on_telemetry_state, 10)
         self.mission_cmd_pub = node.create_publisher(
             String, "/ugv/mission_cmd", 10)
         self.events_pub = node.create_publisher(String, "/ugv/events", 10)
         self.obstacle_cmd_pub = node.create_publisher(
             String, "/synthetic/obstacle_cmd", 10)
+        self.telemetry_cmd_pub = node.create_publisher(
+            String, "/synthetic/telemetry_cmd", 10)
         self.String = String
 
     def now(self):
@@ -294,6 +341,15 @@ class Recorder:
                 "stop_latch": self.drive_state.get("stop_latch"),
                 "last_bridge_frame": self.drive_state.get(
                     "last_bridge_frame"),
+                "operator_link_ok": self.mission_status.get(
+                    "operator_link_ok"),
+                "detection_coverage": self.mission_status.get(
+                    "detection_coverage"),
+                "safety_gate_reason": self.safety_gate.get("reason"),
+                "heartbeat_mode": self.telemetry_state.get(
+                    "heartbeat_mode"),
+                "detection_mode": self.telemetry_state.get(
+                    "detection_mode"),
             })
 
     def _on_cmd(self, msg):
@@ -334,6 +390,8 @@ class Recorder:
     def _on_mission_status(self, msg):
         previous_state = self.mission_status.get("state")
         self.mission_status = self._json(msg)
+        if self.mission_status.get("operator_link_ok") is True:
+            self.operator_link_ok_seen = True
         if (self.mission_status.get("state") == "fault"
                 and previous_state != "fault"):
             # Czas/pozycja poczatku biezacego epizodu FAULT, nie
@@ -416,24 +474,74 @@ class Recorder:
             goal_id = bytes(status.goal_info.goal_id.uuid)
             self.action_statuses[goal_id] = int(status.status)
 
+    def _on_heartbeat(self, msg):
+        data = self._json(msg)
+        if (data.get("source") == "operator_panel"
+                and isinstance(data.get("session_id"), str)
+                and type(data.get("seq")) is int):
+            self.heartbeat_count += 1
+            self.heartbeat_last = data
+
+    def _on_detection_status(self, msg):
+        data = self._json(msg)
+        if not data:
+            return
+        self.detection_count += 1
+        self.detection_last = data
+        session = data.get("session_id")
+        if isinstance(session, str) and session \
+                and session not in self.detection_sessions:
+            self.detection_sessions.append(session)
+        # Kontrakt PR #44: format ramki, nie jej swiezosc (swiezosc
+        # egzekwuje bramka misji; replay ma poprawny format, a mimo
+        # to nie wolno mu otworzyc bramki).
+        ages_ok = all(
+            isinstance(data.get(field), (int, float))
+            and not isinstance(data.get(field), bool)
+            and math.isfinite(data[field]) and data[field] >= 0
+            for field in ("last_frame_age_s", "capture_age_s",
+                          "inference_age_s"))
+        if (type(data.get("status_stamp_ns")) is int
+                and data["status_stamp_ns"] > 0
+                and isinstance(session, str) and session
+                and type(data.get("status_seq")) is int
+                and data["status_seq"] >= 1
+                and ages_ok
+                and type(data.get("consecutive_errors")) is int
+                and data["consecutive_errors"] >= 0):
+            self.detection_contract_ok = True
+
+    def _on_link_status(self, msg):
+        self.link_status = self._json(msg)
+        if self.link_status.get("operator_ok") is True:
+            self.operator_link_ok_seen = True
+        elif self.link_status.get("operator_ok") is False \
+                and self.mission_start_t is not None:
+            self.operator_link_lost_seen = True
+
+    def _on_telemetry_state(self, msg):
+        self.telemetry_state = self._json(msg)
+
     # --- sterowanie scenariuszem -------------------------------------------
     def lifecycle_states(self):
+        # Klienci tworzeni raz: odtwarzanie ich co iteracje obciaza
+        # DDS/CPU wolnego runnera i spowalnia aktywacje lifecycle.
+        if not hasattr(self, "_lifecycle_clients"):
+            self._lifecycle_clients = {
+                name: self.node.create_client(
+                    self.GetState, f"/{name}/get_state")
+                for name in ("bt_navigator", "controller_server",
+                             "planner_server", "collision_monitor",
+                             "velocity_smoother")}
         states = {}
-        for name in ("bt_navigator", "controller_server",
-                     "planner_server", "collision_monitor",
-                     "velocity_smoother"):
-            client = self.node.create_client(
-                self.GetState, f"/{name}/get_state")
-            try:
-                if client.wait_for_service(timeout_sec=2.0):
-                    future = client.call_async(self.GetState.Request())
-                    self.rclpy.spin_until_future_complete(
-                        self.node, future, timeout_sec=5.0)
-                    if future.result() is not None:
-                        states[name] = \
-                            future.result().current_state.label
-            finally:
-                self.node.destroy_client(client)
+        for name, client in self._lifecycle_clients.items():
+            if client.wait_for_service(timeout_sec=1.0):
+                future = client.call_async(self.GetState.Request())
+                self.rclpy.spin_until_future_complete(
+                    self.node, future, timeout_sec=5.0)
+                if future.result() is not None:
+                    states[name] = \
+                        future.result().current_state.label
         return states
 
     def gates_ready(self):
@@ -446,16 +554,56 @@ class Recorder:
             all(self.bridge_status.get(k) is True for k in (
                 "telemetry_valid", "armed", "rc_ok", "auto")) and
             self.drive_state.get("armed") is True and
-            self.drive_state.get("auto_req") is True)
+            self.drive_state.get("auto_req") is True and
+            # G1.5: start tylko ze swiezym heartbeat i pokryciem
+            # detekcji; brak telemetrii = bramki niegotowe.
+            self.heartbeat_count > 0 and
+            self.mission_status.get("operator_link_ok") is True and
+            self.bridge_status.get("operator_link_ok") is True and
+            self.detection_count > 0 and self.detection_contract_ok and
+            self.mission_status.get("detection_coverage") == "ready")
 
     def publish_mission(self, payload):
         self.mission_cmd_pub.publish(
             self.String(data=json.dumps(payload)))
 
+    def publish_telemetry(self, **modes):
+        print(f"[E2E] telemetria SIL: {modes}", flush=True)
+        self.telemetry_cmd_pub.publish(
+            self.String(data=json.dumps(modes)))
+
+    def _moving(self):
+        return (self.pose is not None and self.pose["x"] >= 0.5 and
+                abs(float(self.drive_state.get("v") or 0.0)) > 0.03)
+
+    def _drive_zero(self):
+        return (abs(float(self.drive_state.get("v") or 0.0)) <= 0.01
+                and abs(float(self.drive_state.get("omega") or 0.0))
+                <= 0.01)
+
+    def _observe_no_resume(self, seconds, expected_state):
+        """Okno obserwacji: stan bez zmian, brak ruchu i napedu."""
+        pose = dict(self.pose or {})
+        start_t = self.now()
+        self.wait_until(lambda: False, seconds,
+                        "brak samoczynnego wznowienia")
+        after = [s for s in self.trace if s["t"] >= start_t]
+        displacement = max(
+            [math.hypot(s["x"] - pose.get("x", s["x"]),
+                        s["y"] - pose.get("y", s["y"]))
+             for s in after] + [0.0])
+        return bool(
+            self.mission_status.get("state") == expected_state
+            and displacement <= 0.03 and self._drive_zero()), \
+            round(displacement, 4)
+
     def run(self):
         facts = {}
         states = {}
-        deadline = time.monotonic() + 60.0
+        # Aktywacja lifecycle Nav2 na wolnym runnerze (SHM, malo CPU)
+        # potrafi przekroczyc 60 s; kryterium PASS bez zmian, tylko
+        # dluższe oczekiwanie na gotowosc przed startem misji.
+        deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
             states = self.lifecycle_states()
             if len(states) == 5 and all(
@@ -500,6 +648,10 @@ class Recorder:
             self._run_sudden(facts)
         elif self.scenario_id == "recovery_blocked":
             self._run_recovery_blocked(facts)
+        elif self.scenario_id == "g1_heartbeat_loss":
+            self._run_g1_heartbeat_loss(facts)
+        elif self.scenario_id == "g1_detection_loss":
+            self._run_g1_detection_loss(facts)
         else:
             self.wait_until(
                 lambda: self.mission_status.get("state") in
@@ -512,6 +664,132 @@ class Recorder:
             self.publish_mission({"action": "stop"})
             self.wait_until(lambda: False, 1.0, "stop koncowy")
         return self._facts(facts)
+
+    def _run_g1_heartbeat_loss(self, facts):
+        """Zanik heartbeat w ruchu -> pauza; powrot bez auto-resume;
+        dopiero jawny resume operatora konczy misje (Codex 10/D2)."""
+        moving = self.wait_until(self._moving, 60.0,
+                                 "ruch przed zanikiem heartbeat")
+        facts["fault_injected_while_moving"] = bool(moving)
+        if not moving:
+            return
+        print(f"[E2E] zanik heartbeat w ruchu pose={self.pose} "
+              f"drive={self.drive_state}", flush=True)
+        self.publish_telemetry(heartbeat_mode="off")
+        facts["operator_link_lost_seen"] = self.wait_until(
+            lambda: self.operator_link_lost_seen
+            or self.mission_status.get("operator_link_ok") is False,
+            20.0, "operator_link_ok=false po zaniku heartbeat")
+        facts["paused_after_heartbeat_loss"] = self.wait_until(
+            lambda: self.mission_status.get("state") == "paused"
+            and self.mission_status.get("blocked_reason")
+            == "operator_link_lost",
+            20.0, "paused/operator_link_lost po zaniku heartbeat")
+        self.wait_until(self._drive_zero, 10.0,
+                        "zerowy naped po pauzie heartbeat")
+        facts["pose_after_heartbeat_loss"] = dict(self.pose or {})
+        # Powrot danych: lacze wraca, misja NIE wznawia sie sama.
+        self.publish_telemetry(heartbeat_mode="on")
+        facts["operator_link_restored"] = self.wait_until(
+            lambda: self.mission_status.get("operator_link_ok") is True
+            and self.bridge_status.get("operator_link_ok") is True,
+            15.0, "powrot heartbeat")
+        no_resume, displacement = self._observe_no_resume(5.0, "paused")
+        facts["displacement_after_heartbeat_return_m"] = displacement
+        facts["no_auto_resume_after_heartbeat_return"] = bool(
+            facts["operator_link_restored"] and no_resume)
+        # Jawna komenda operatora wznawia i konczy misje.
+        self.publish_mission({"action": "resume"})
+        facts["resumed_after_explicit_resume"] = self.wait_until(
+            lambda: self.mission_status.get("state") in
+            ("running", "completed"),
+            15.0, "resume po jawnej komendzie")
+        self.wait_until(
+            lambda: self.mission_status.get("state") in
+            ("completed", "fault", "stopped"),
+            float(self.scenario["timeout_s"]),
+            "zakonczenie misji po resume")
+        self.wait_until(lambda: False, 2.0, "obserwacja stopu")
+
+    def _run_g1_detection_loss(self, facts):
+        """Brak poprawnej inferencji w ruchu -> STOPPED i zamknieta
+        bramka; zanik i replay zaleglej ramki nie otwieraja bramki;
+        restart detektora (nowa sesja) otwiera bramke bez auto-resume;
+        dopiero jawny start operatora konczy misje (PR #44)."""
+        moving = self.wait_until(self._moving, 60.0,
+                                 "ruch przed utrata detekcji")
+        facts["fault_injected_while_moving"] = bool(moving)
+        if not moving:
+            return
+        print(f"[E2E] utrata inferencji w ruchu pose={self.pose} "
+              f"drive={self.drive_state}", flush=True)
+        self.publish_telemetry(detection_mode="no_inference")
+        facts["detection_gate_closed_seen"] = self.wait_until(
+            lambda: self.safety_gate.get("ok") is False
+            and self.safety_gate.get("reason")
+            == "brak_pokrycia_detekcji_osoba_zwierze",
+            20.0, "zamknieta bramka detekcji")
+        facts["stopped_after_detection_loss"] = self.wait_until(
+            lambda: self.mission_status.get("state") == "stopped",
+            20.0, "stopped po utracie detekcji")
+        self.wait_until(self._drive_zero, 10.0,
+                        "zerowy naped po utracie detekcji")
+        facts["pose_after_detection_loss"] = dict(self.pose or {})
+        # Zanik statusu, potem zalegla wiadomosc (replay zamrozonej
+        # zdrowej ramki): bramka ma zostac zamknieta, misja stopped.
+        # Na bazie bez PR #44 replay odswieza wieki i bramka sie
+        # otwiera — scenariusz celowo to wykrywa jako FAIL.
+        self.publish_telemetry(detection_mode="silent")
+        self.wait_until(lambda: False, 2.0, "zanik statusu detekcji")
+        gate_open_during_replay = []
+        self.publish_telemetry(detection_mode="replay")
+        replay_start = self.now()
+        while self.now() - replay_start < 3.5:
+            self.spin(0.05)
+            if self.safety_gate.get("ok") is True:
+                gate_open_during_replay.append(round(self.now(), 3))
+        facts["gate_open_during_replay_count"] = \
+            len(gate_open_during_replay)
+        facts["gate_open_during_replay_first_s"] = (
+            gate_open_during_replay[0]
+            if gate_open_during_replay else None)
+        facts["replay_did_not_reopen_gate"] = bool(
+            not gate_open_during_replay
+            and self.mission_status.get("state") == "stopped"
+            and self._drive_zero())
+        # Restart procesu detekcji: nowa sesja otwiera bramke, ale
+        # misja nadal nie wznawia sie samoczynnie.
+        sessions_before = list(self.detection_sessions)
+        self.publish_telemetry(detection_mode="restart")
+        facts["gate_reopened_after_detection_restart"] = \
+            self.wait_until(
+                lambda: self.safety_gate.get("ok") is True
+                and len(self.detection_sessions)
+                > len(sessions_before),
+                15.0, "bramka otwarta po restarcie detektora")
+        no_resume, displacement = self._observe_no_resume(5.0, "stopped")
+        facts["displacement_after_detection_return_m"] = displacement
+        facts["no_auto_resume_after_detection_return"] = bool(
+            facts["gate_reopened_after_detection_restart"]
+            and no_resume)
+        # Jawny start operatora (po STOPPED resume nie wystarcza).
+        waypoints = [list(wp) for wp in self.scenario["waypoints"]]
+        self.publish_mission({"action": "start",
+                              "waypoints": waypoints})
+        # Najpierw running: samo "stopped" to jeszcze stan sprzed
+        # komendy start, nie wynik nowej misji.
+        self.wait_until(
+            lambda: self.mission_status.get("state") in
+            ("running", "completed"),
+            15.0, "start misji po jawnej komendzie")
+        self.wait_until(
+            lambda: self.mission_status.get("state") in
+            ("completed", "fault", "stopped"),
+            float(self.scenario["timeout_s"]),
+            "zakonczenie misji po jawnym starcie")
+        facts["completed_after_explicit_start"] = bool(
+            self.mission_status.get("state") == "completed")
+        self.wait_until(lambda: False, 2.0, "obserwacja stopu")
 
     def _run_recovery_blocked(self, facts):
         terminal = self.wait_until(
@@ -798,6 +1076,22 @@ class Recorder:
             (bridge_frame.get("stop") == 1 or
              (abs(float(bridge_frame.get("throttle") or 0.0)) <= 0.001 and
               abs(float(bridge_frame.get("steer") or 0.0)) <= 0.001)))
+        # G1.5: dowod telemetrii w kazdym scenariuszu (logi/fakty).
+        facts.update({
+            "heartbeat_seen": self.heartbeat_count > 0,
+            "heartbeat_count": self.heartbeat_count,
+            "heartbeat_session_id": self.heartbeat_last.get(
+                "session_id"),
+            "operator_link_ok_seen": self.operator_link_ok_seen,
+            "detection_seen": self.detection_count > 0,
+            "detection_count": self.detection_count,
+            "detection_contract_ok": self.detection_contract_ok,
+            "detection_sessions": list(self.detection_sessions),
+            "detection_last_status_seq": self.detection_last.get(
+                "status_seq"),
+            "telemetry_state": dict(self.telemetry_state),
+            "link_status": dict(self.link_status),
+        })
         if self.scenario_id == "sudden_obstacle":
             facts.setdefault("sudden_inserted",
                              self.sudden_inserted_t is not None)
@@ -829,9 +1123,11 @@ def main():
     parser.add_argument("scenario", nargs="?", choices=SCENARIO_ORDER)
     parser.add_argument("--artifacts", default=None)
     parser.add_argument("--summary", default=None)
+    parser.add_argument("--summary-scenarios", nargs="*", default=None,
+                        choices=SCENARIO_ORDER)
     args = parser.parse_args()
     if args.summary:
-        return summarize(args.summary)
+        return summarize(args.summary, args.summary_scenarios)
     if not args.scenario:
         parser.error("podaj scenariusz albo --summary")
     artifacts = args.artifacts or os.path.join(
