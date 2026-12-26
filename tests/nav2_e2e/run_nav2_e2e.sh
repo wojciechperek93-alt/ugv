@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
 # Testy Nav2 NavigateToPose na danych syntetycznych.
-# Domyslnie szesc rozszerzonych scenariuszy (skret, przeszkoda statyczna,
-# przeszkoda nagla, patrol, recovery reroute i recovery negatywny) — kazdy na swiezym launchu, osobny PASS/FAIL.
+# Domyslnie szesc rozszerzonych scenariuszy Nav2 (skret, przeszkoda
+# statyczna, przeszkoda nagla, patrol, recovery reroute i recovery
+# negatywny) oraz dwa scenariusze G1.5 zaniku/powrotu danych
+# (heartbeat operatora, detekcja z replay i restartem) — kazdy na
+# swiezym launchu, osobny PASS/FAIL; podsumowanie raportuje 6/6 Nav2
+# i 2/2 G1 osobno, PASS calosci wymaga wszystkich. Wszystkie
+# scenariusze jada na produkcyjnych bramkach heartbeat + detekcji
+# (syntetyczne zrodla w synthetic_node.py, kontrakt PR #44).
 # NAV2_E2E_MODE=straight odtwarza historyczny pojedynczy przejazd Q2.
+# NAV2_E2E_SCENARIOS="turn90 ..." ogranicza liste (np. pojedynczy
+# scenariusz lokalnie); domyslnie pelna lista.
+# ROS_SETUP nadpisuje sciezke setup.bash (domyslnie
+# /opt/ros/jazzy/setup.bash; lokalny prefix Jazzy poza /opt).
 # Wymaga: ROS 2 Jazzy + Nav2 zainstalowane, workspace zbudowany
 # (colcon build) i zaladowany albo skrypt buduje go sam.
 # Exit code: 0 = PASS, 1 = FAIL (przyczyny w logu i artefaktach).
@@ -18,12 +28,13 @@ ARTIFACTS="${NAV2_E2E_ARTIFACTS:-$ROOT/ros2_ws/log/nav2_extended}"
 
 # Skrypty setup ROS/workspace odwolują się do nieustawionych zmiennych
 # (np. AMENT_TRACE_SETUP_FILES), wiec na czas source wylaczamy set -u.
+ROS_SETUP="${ROS_SETUP:-/opt/ros/jazzy/setup.bash}"
 set +u
 # shellcheck disable=SC1091
-source /opt/ros/jazzy/setup.bash
+source "$ROS_SETUP"
 RC=$?
 set -u
-[ "$RC" -eq 0 ] || { echo "FAIL: brak /opt/ros/jazzy"; exit 1; }
+[ "$RC" -eq 0 ] || { echo "FAIL: brak ROS Jazzy ($ROS_SETUP)"; exit 1; }
 if [ ! -f ros2_ws/install/setup.bash ]; then
   (cd ros2_ws && colcon build --symlink-install) || { echo "FAIL: colcon build"; exit 1; }
 fi
@@ -53,6 +64,13 @@ stop_launch() {
     wait "$LAUNCH_PID" 2>/dev/null
     LAUNCH_PID=""
   fi
+  # Transport SHM (srodowiska bez UDP): martwe segmenty FastDDS po
+  # kazdym launchu spowalniaja discovery kolejnych scenariuszy
+  # (setki plikow /dev/shm, lifecycle nie aktywuje sie w limicie).
+  # Sprzatamy dopiero po zabiciu procesow launchu.
+  if [ "${FASTDDS_BUILTIN_TRANSPORTS:-}" = "SHM" ]; then
+    rm -f /dev/shm/fastrtps_* 2>/dev/null || true
+  fi
 }
 trap stop_launch EXIT
 
@@ -76,7 +94,8 @@ mkdir -p "$ARTIFACTS"
 : > "$LOG"
 OVERALL=0
 INDEX=0
-for SCENARIO in turn90 static_obstacle sudden_obstacle patrol recovery_reroute recovery_blocked; do
+SCENARIOS="${NAV2_E2E_SCENARIOS:-turn90 static_obstacle sudden_obstacle patrol recovery_reroute recovery_blocked g1_heartbeat_loss g1_detection_loss}"
+for SCENARIO in $SCENARIOS; do
   INDEX=$((INDEX + 1))
   # Osobna domena DDS na scenariusz: stale wezly poprzedniego launchu
   # nie moga udawac biezacych.
@@ -139,7 +158,9 @@ PYEOF
   sleep 2
 done
 
-python3 tests/nav2_e2e/run_extended.py --summary "$ARTIFACTS"
+# shellcheck disable=SC2086
+python3 tests/nav2_e2e/run_extended.py --summary "$ARTIFACTS" \
+  --summary-scenarios $SCENARIOS
 SUMMARY_CODE=$?
 cat "$ARTIFACTS/summary.md" >> "$LOG" 2>/dev/null || true
 if [ "$OVERALL" -ne 0 ] || [ "$SUMMARY_CODE" -ne 0 ]; then
