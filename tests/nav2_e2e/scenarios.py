@@ -167,7 +167,9 @@ SCENARIOS = {
     "g1_monitor_release": {
         "title": "Zwolnienie PolygonSlow w tej samej akcji",
         "start": (1.0, 0.0, math.pi / 2),
-        "waypoints": [(3.0, 0.0, 0.0)],
+        # Position already within the 0.18 m goal tolerance. Keep the
+        # shim in its goal-heading phase when the planner updates the path.
+        "waypoints": [(1.10, 0.0, 0.0)],
         "static_obstacles": [], "dynamic_obstacles": [],
         "sudden_obstacle": None, "sudden_trigger_x": None,
         "timeout_s": 120.0,
