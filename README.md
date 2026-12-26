@@ -65,8 +65,17 @@ pojazdu bez nadzoru — RC i failsafe działają zawsze.
 - Limit patrolowy w AUTO: 40% (~8 km/h), niezależnie od Nav2.
 - Telemetria JSON 10 Hz po USB do SBC.
 
-`ros2/ugv_bridge.py` (RK3588): `/cmd_vel` → JSON do ESP32, telemetria →
-`/odom` (z RPM kół) i `/battery_state`. Do zmierzenia: rozstaw kół.
+Most ROS 2 ↔ ESP32 (RK3588) to wyłącznie pakiet
+`ros2_ws/src/ugv_bridge/ugv_bridge/ugv_bridge.py` (entry point
+`ugv_bridge`, start przez `ros2 launch ugv_bringup ugv.launch.py` po
+`./install.sh --ros2`): `/cmd_vel` → JSON do ESP32, telemetria →
+`/odom` (z RPM kół) i `/battery_state`, a ruch AUTO tylko przy zgodzie
+`/ugv/safety_gate` z węzła misji i bramce zerowej ramki po STOP
+(`zero_gate`). Do zmierzenia: rozstaw kół.
+Stara ścieżka `ros2/ugv_bridge.py` jest WYCOFANA i ZABLOKOWANA
+(fail-closed, Codex 17): nie miała bramek `safety_gate`/`zero_gate`,
+więc jej uruchomienie kończy się błędem wskazującym most pakietowy —
+nie uruchamiać, nie kopiować z historii jako wdrożenia.
 
 ⚠️ **ESP32-C3 Super Mini to wąskie gardło:** mało GPIO, 2 UART-y.
 Sketch mieści się (RC 6 pinów + 2 UART-y + E-stop, SBC po natywnym USB),
