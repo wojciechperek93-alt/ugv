@@ -40,6 +40,9 @@ def _launch(context, *args, **kwargs):
     extended = scenario_id != "straight"
     if extended and scenario_id not in SCENARIOS:
         raise ValueError(f"nieznany scenario_id={scenario_id!r}")
+    if extended:
+        from replan import prepare
+        params = prepare(params, FindPackageShare("nav2_bt_navigator").perform(context), maps_dir)
     scenario = SCENARIOS.get(scenario_id)
     start = scenario["start"] if scenario else (0.0, 0.0, 0.0)
     static_obstacles = scenario["static_obstacles"] if scenario else []
