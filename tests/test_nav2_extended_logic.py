@@ -125,8 +125,17 @@ def test_clearances():
 def test_evaluate_all_scenarios():
     for scenario_id in SCENARIOS:
         overrides = {}
+        if scenario_id == "g1_turn_stop":
+            overrides.update(turn_interrupted=True, stop_confirmed=True,
+                             held_after_stop=True, fresh_ramp=True,
+                             turn_after_restart=True, action_canceled_count=1)
+            for key in overrides:
+                bad = dict(overrides, **{key: False})
+                assert not evaluate_scenario(scenario_id, base_facts(**bad))[0]
         if scenario_id == "recovery_reroute":
             overrides["collision_stop_seen"] = False
+            assert not evaluate_scenario(scenario_id, base_facts(
+                collision_stop_seen=False, final_distance_m=0.201))[0]
         if scenario_id == "recovery_blocked":
             overrides.update({
                 "mission_state": "fault",

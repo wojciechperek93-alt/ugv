@@ -94,7 +94,7 @@ mkdir -p "$ARTIFACTS"
 : > "$LOG"
 OVERALL=0
 INDEX=0
-SCENARIOS="${NAV2_E2E_SCENARIOS:-turn90 static_obstacle sudden_obstacle patrol recovery_reroute recovery_blocked g1_heartbeat_loss g1_detection_loss}"
+SCENARIOS="${NAV2_E2E_SCENARIOS:-turn90 static_obstacle sudden_obstacle patrol recovery_reroute recovery_blocked g1_heartbeat_loss g1_detection_loss g1_turn_stop}"
 for SCENARIO in $SCENARIOS; do
   INDEX=$((INDEX + 1))
   # Osobna domena DDS na scenariusz: stale wezly poprzedniego launchu

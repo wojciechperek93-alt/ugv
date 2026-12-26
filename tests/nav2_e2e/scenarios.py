@@ -164,6 +164,14 @@ SCENARIOS = {
         "dynamic_obstacles": [],
         "timeout_s": 180.0,
     },
+    "g1_turn_stop": {
+        "title": "STOP podczas obrotu i nowa misja",
+        "start": (1.0, 0.0, math.pi / 2),
+        "waypoints": [(3.0, 0.0, 0.0)],
+        "static_obstacles": [], "dynamic_obstacles": [],
+        "sudden_obstacle": None, "sudden_trigger_x": None,
+        "timeout_s": 120.0,
+    },
     "g1_detection_loss": {
         "title": "G1: utrata pokrycia detekcji, replay i restart",
         "start": (0.0, 0.0, 0.0),
@@ -176,11 +184,11 @@ SCENARIOS = {
     },
 }
 # G1.5: szesc scenariuszy Nav2 (bounded recovery + negatywny w srodku)
-# oraz dwa scenariusze zaniku/powrotu danych G1. Podsumowanie raportuje
-# je osobno (6/6 Nav2 + 2/2 G1), PASS calosci wymaga wszystkich.
+# oraz dwa zaniki danych i STOP podczas obrotu. Podsumowanie raportuje
+# je osobno (6/6 Nav2 + 3/3 G1), PASS calosci wymaga wszystkich.
 NAV2_SCENARIO_ORDER = ("turn90", "static_obstacle", "sudden_obstacle",
                        "patrol", "recovery_reroute", "recovery_blocked")
-G1_SCENARIO_ORDER = ("g1_heartbeat_loss", "g1_detection_loss")
+G1_SCENARIO_ORDER = ("g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop")
 SCENARIO_ORDER = NAV2_SCENARIO_ORDER + G1_SCENARIO_ORDER
 
 
@@ -416,7 +424,7 @@ def evaluate_scenario(scenario_id, facts):
 
     if scenario_id in ("turn90", "static_obstacle", "patrol",
                        "recovery_reroute",
-                       "g1_heartbeat_loss", "g1_detection_loss"):
+                       "g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop"):
         _require(reasons, facts.get("mission_state") == "completed",
                  f"misja nie zakonczona completed "
                  f"(state={facts.get('mission_state')})")
@@ -424,7 +432,7 @@ def evaluate_scenario(scenario_id, facts):
                  "brak zerowego cmd_vel/napedu po zakonczeniu")
     if scenario_id in ("turn90", "static_obstacle",
                        "recovery_reroute",
-                       "g1_heartbeat_loss", "g1_detection_loss"):
+                       "g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop"):
         _require(reasons, facts.get("action_succeeded_count", 0) >= 1,
                  "brak NavigateToPose SUCCEEDED")
         dist = facts.get("final_distance_m")
@@ -466,7 +474,15 @@ def evaluate_scenario(scenario_id, facts):
                  "wykryto samoczynne wznowienie po obstacle_cleared")
         _require(reasons, facts.get("final_cmd_zero"),
                  "brak zerowego cmd_vel/napedu na koncu scenariusza")
+    elif scenario_id == "g1_turn_stop":
+        for key in ("turn_interrupted", "stop_confirmed", "held_after_stop",
+                    "fresh_ramp", "turn_after_restart"):
+            _require(reasons, facts.get(key) is True, "missing proof: " + key)
+        _require(reasons, facts.get("action_canceled_count", 0) >= 1,
+                 "missing canceled action before restart")
     elif scenario_id == "recovery_reroute":
+        _require(reasons, dist is not None and dist <= 0.20,
+                 f"reroute terminal error exceeds 0.20 m: {dist}")
         _require(reasons, facts.get("dynamic_inserted_count", 0) >= 1,
                  "blokada gornego korytarza nie zostala wstawiona")
         _require(reasons,

@@ -190,7 +190,7 @@ def test_g1_scenarios_and_criteria():
             "recovery_reroute", "recovery_blocked")
     assert SCENARIO_ORDER[:6] == nav2
     assert SCENARIO_ORDER[6:] == ("g1_heartbeat_loss",
-                                  "g1_detection_loss")
+                                  "g1_detection_loss", "g1_turn_stop")
     for scenario in ("g1_heartbeat_loss", "g1_detection_loss"):
         passed, reasons = evaluate_scenario(scenario, _g1_facts())
         assert passed, (scenario, reasons)

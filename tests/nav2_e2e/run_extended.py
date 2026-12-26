@@ -138,9 +138,9 @@ def summarize(root, scenario_ids=None):
     g1_passed = sum(by_id[s]["status"] == "PASS" for s in g1_ids)
     summary = {
         "status": "PASS" if passed else "FAIL",
-        # G1.5: szesc scenariuszy Nav2 i dwa zaniku/powrotu danych
+        # G1.5: szesc scenariuszy Nav2 i trzy G1
         # raportowane osobno; PASS calosci wymaga wszystkich
-        # uruchomionych (pelny przebieg: 6/6 + 2/2).
+        # uruchomionych (pelny przebieg: 6/6 + 3/3).
         "nav2_scenarios": f"{nav2_passed}/{len(nav2_ids)}",
         "g1_fault_scenarios": f"{g1_passed}/{len(g1_ids)}",
         "synthetic_only": True,
@@ -214,6 +214,7 @@ class Recorder:
         self.cmd = (0.0, 0.0)
         self.nav = (None, None)
         self.nav_t = None
+        self.nav_history = []
         self.cmd_t = None
         self.cmd_samples = []
         self.smoothed = (0.0, 0.0)
@@ -375,6 +376,7 @@ class Recorder:
     def _on_nav(self, msg):
         self.nav = (float(msg.linear.x), float(msg.angular.z))
         self.nav_t = self.now()
+        self.nav_history.append(self.nav)
 
     def _on_cmd(self, msg):
         self.cmd = (float(msg.linear.x), float(msg.angular.z))
@@ -703,6 +705,8 @@ class Recorder:
             self._run_recovery_blocked(facts)
         elif self.scenario_id == "g1_heartbeat_loss":
             self._run_g1_heartbeat_loss(facts)
+        elif self.scenario_id == "g1_turn_stop":
+            self._turn_stop(facts, waypoints)
         elif self.scenario_id == "g1_detection_loss":
             self._run_g1_detection_loss(facts)
         else:
@@ -717,6 +721,40 @@ class Recorder:
             self.publish_mission({"action": "stop"})
             self.wait_until(lambda: False, 1.0, "stop koncowy")
         return self._facts(facts)
+
+    def _turn_stop(self, facts, waypoints):
+        def turning():
+            return (self.mission_status.get("state") == "running"
+                    and self.drive_state.get("omega", 0.0) <= -0.5
+                    and self.nav[1] is not None and self.nav[1] <= -0.5)
+
+        facts["turn_interrupted"] = self.wait_until(turning, 20.0, "rotation")
+        if not facts["turn_interrupted"]:
+            return
+        self.publish_mission({"action": "stop"})
+        facts["stop_confirmed"] = self.wait_until(
+            lambda: self.mission_status.get("state") == "stopped"
+            and self.GoalStatus.STATUS_CANCELED in self.action_statuses.values()
+            and self._drive_zero(), 10.0, "STOP and action cancellation")
+        if not facts["stop_confirmed"]:
+            return
+        facts["held_after_stop"], _ = self._observe_no_resume(3.0, "stopped")
+        if not facts["held_after_stop"]:
+            return
+        index = len(self.nav_history)
+        self.publish_mission({"action": "start", "waypoints": waypoints})
+        facts["turn_after_restart"] = self.wait_until(turning, 20.0, "new turn")
+        samples = [w for v, w in self.nav_history[index:] if abs(w) > 1e-6]
+        facts["restart_angular_samples"] = samples[:8]
+        # Jazzy shim reset starts from zero, 1 rad/s² at 10 Hz.
+        facts["fresh_ramp"] = bool(len(samples) >= 4 and -0.101 <= samples[0] < 0
+                                   and all(abs(b-a) <= 0.101 for a, b in
+                                           zip(samples, samples[1:4])))
+        if not facts["fresh_ramp"] or not facts["turn_after_restart"]:
+            return
+        self.wait_until(lambda: self.mission_status.get("state") in
+                        ("completed", "fault", "stopped"), 90.0, "completion")
+        self.wait_until(lambda: False, 2.0, "observe stop")
 
     def _run_g1_heartbeat_loss(self, facts):
         """Zanik heartbeat w ruchu -> pauza; powrot bez auto-resume;
