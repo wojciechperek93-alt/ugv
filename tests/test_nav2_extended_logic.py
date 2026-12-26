@@ -69,6 +69,7 @@ def base_facts(**overrides):
         "operator_link_ok_seen": True,
         "detection_seen": True,
         "detection_contract_ok": True,
+        "drive_stop_observed": True, "replay_received": 1,
         "fault_injected_while_moving": True,
         "operator_link_lost_seen": True,
         "paused_after_heartbeat_loss": True,
