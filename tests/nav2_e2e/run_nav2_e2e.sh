@@ -2,10 +2,10 @@
 # Testy Nav2 NavigateToPose na danych syntetycznych.
 # Domyslnie szesc rozszerzonych scenariuszy Nav2 (skret, przeszkoda
 # statyczna, przeszkoda nagla, patrol, recovery reroute i recovery
-# negatywny) oraz trzy scenariusze G1.5
+# negatywny) oraz cztery scenariusze G1.5
 # (heartbeat operatora, detekcja z replay i restartem, STOP podczas obrotu) — kazdy na
 # swiezym launchu, osobny PASS/FAIL; podsumowanie raportuje 6/6 Nav2
-# i 3/3 G1 osobno, PASS calosci wymaga wszystkich. Wszystkie
+# i 4/4 G1 osobno, PASS calosci wymaga wszystkich. Wszystkie
 # scenariusze jada na produkcyjnych bramkach heartbeat + detekcji
 # (syntetyczne zrodla w synthetic_node.py, kontrakt PR #44).
 # NAV2_E2E_MODE=straight odtwarza historyczny pojedynczy przejazd Q2.
@@ -94,7 +94,7 @@ mkdir -p "$ARTIFACTS"
 : > "$LOG"
 OVERALL=0
 INDEX=0
-SCENARIOS="${NAV2_E2E_SCENARIOS:-turn90 static_obstacle sudden_obstacle patrol recovery_reroute recovery_blocked g1_heartbeat_loss g1_detection_loss g1_turn_stop}"
+SCENARIOS="${NAV2_E2E_SCENARIOS:-turn90 static_obstacle sudden_obstacle patrol recovery_reroute recovery_blocked g1_heartbeat_loss g1_detection_loss g1_turn_stop g1_monitor_release}"
 for SCENARIO in $SCENARIOS; do
   INDEX=$((INDEX + 1))
   # Osobna domena DDS na scenariusz: stale wezly poprzedniego launchu

@@ -164,6 +164,14 @@ SCENARIOS = {
         "dynamic_obstacles": [],
         "timeout_s": 180.0,
     },
+    "g1_monitor_release": {
+        "title": "Zwolnienie PolygonSlow w tej samej akcji",
+        "start": (1.0, 0.0, math.pi / 2),
+        "waypoints": [(3.0, 0.0, 0.0)],
+        "static_obstacles": [], "dynamic_obstacles": [],
+        "sudden_obstacle": None, "sudden_trigger_x": None,
+        "timeout_s": 120.0,
+    },
     "g1_turn_stop": {
         "title": "STOP podczas obrotu i nowa misja",
         "start": (1.0, 0.0, math.pi / 2),
@@ -188,7 +196,7 @@ SCENARIOS = {
 # je osobno (6/6 Nav2 + 3/3 G1), PASS calosci wymaga wszystkich.
 NAV2_SCENARIO_ORDER = ("turn90", "static_obstacle", "sudden_obstacle",
                        "patrol", "recovery_reroute", "recovery_blocked")
-G1_SCENARIO_ORDER = ("g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop")
+G1_SCENARIO_ORDER = ("g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop", "g1_monitor_release")
 SCENARIO_ORDER = NAV2_SCENARIO_ORDER + G1_SCENARIO_ORDER
 
 
@@ -424,7 +432,7 @@ def evaluate_scenario(scenario_id, facts):
 
     if scenario_id in ("turn90", "static_obstacle", "patrol",
                        "recovery_reroute",
-                       "g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop"):
+                       "g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop", "g1_monitor_release"):
         _require(reasons, facts.get("mission_state") == "completed",
                  f"misja nie zakonczona completed "
                  f"(state={facts.get('mission_state')})")
@@ -432,7 +440,7 @@ def evaluate_scenario(scenario_id, facts):
                  "brak zerowego cmd_vel/napedu po zakonczeniu")
     if scenario_id in ("turn90", "static_obstacle",
                        "recovery_reroute",
-                       "g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop"):
+                       "g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop", "g1_monitor_release"):
         _require(reasons, facts.get("action_succeeded_count", 0) >= 1,
                  "brak NavigateToPose SUCCEEDED")
         dist = facts.get("final_distance_m")
@@ -474,6 +482,14 @@ def evaluate_scenario(scenario_id, facts):
                  "wykryto samoczynne wznowienie po obstacle_cleared")
         _require(reasons, facts.get("final_cmd_zero"),
                  "brak zerowego cmd_vel/napedu na koncu scenariusza")
+    elif scenario_id == "g1_monitor_release":
+        for key in ("monitor_slow_held", "monitor_released", "same_goal",
+                    "fresh_release_ramp", "release_channels_observed"):
+            _require(reasons, facts.get(key) is True, "missing proof: " + key)
+        _require(reasons, not facts.get("collision_stop_seen"),
+                 "STOP replaced the expected slowdown")
+        _require(reasons, not facts.get("safety_gate_failure_seen"),
+                 "mission safety gate changed during slowdown")
     elif scenario_id == "g1_turn_stop":
         for key in ("turn_interrupted", "stop_confirmed", "held_after_stop",
                     "fresh_ramp", "fresh_drive_ramp", "turn_after_restart"):
