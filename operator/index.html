@@ -19,6 +19,10 @@ border:1px solid var(--border);font-weight:600}
 #stop{background:var(--stop);color:#fff;border:3px solid #fff;border-radius:12px;
 padding:14px 30px;font-size:22px;font-weight:800;margin-left:auto;cursor:pointer;
 min-height:60px;min-width:150px}
+/* Zakres STOP panelu (Codex 02): programowy stop przez sieć, NIE E-STOP. */
+#stop-scope{margin:10px 14px 0;padding:10px 14px;border-radius:10px;
+border:2px solid var(--warn);background:var(--panel2);color:var(--text);
+font-size:15px;font-weight:600}
 .hbtn{background:var(--panel2);color:var(--text);border:1px solid var(--border);
 border-radius:10px;padding:10px 14px;cursor:pointer;min-height:48px;font-size:16px}
 #alert-banner{display:none;position:sticky;top:84px;z-index:20;margin:10px 14px 0;
@@ -92,7 +96,8 @@ background:var(--panel2);color:var(--text);cursor:pointer}
 @media (max-width:700px){
  header{gap:6px;padding:8px}header b{font-size:17px}
  #stop{position:fixed;right:10px;bottom:12px;z-index:40;margin:0;min-width:140px;
-  box-shadow:0 4px 18px rgba(0,0,0,.5)}
+  padding:12px 14px;font-size:19px;box-shadow:0 4px 18px rgba(0,0,0,.5)}
+ #stop-scope{margin:8px 8px 0;font-size:14px}
  nav{padding:8px}
  nav button{flex:1 1 18%;min-height:56px;padding:10px 4px;font-size:15px}
  #reset-stop{position:fixed;left:10px;bottom:12px;z-index:40;min-height:60px;
@@ -125,8 +130,12 @@ background:var(--panel2);color:var(--text);cursor:pointer}
  aria-label="Dźwięk alertów">Dźwięk: wył.</button>
 <button id="reset-stop" disabled
  aria-label="Reset zatrzasku STOP (nie uzbraja i nie rusza pojazdu)">Reset STOP</button>
-<button id="stop" aria-label="STOP awaryjny — zawsze dostępny">⛔ STOP</button>
+<button id="stop" title="STOP panelu: zatrzymuje AUTO/teleop przez sieć. Nie jest E-STOP, nie zatrzymuje jazdy RC w MANUAL, bez łączności nie działa."
+ aria-label="STOP panelu — zatrzymuje AUTO i teleop przez sieć; nie jest E-STOP, nie zatrzymuje jazdy RC w MANUAL i nie działa bez łączności">⛔ STOP panelu</button>
 </header>
+<div id="stop-scope" role="note">⚠ STOP panelu ≠ E-STOP: działa tylko przez
+sieć na AUTO/teleop. Jazdy RC w MANUAL nie zatrzymuje, a bez łączności nie
+działa wcale — w zagrożeniu użyj CH3 albo grzybka E-STOP.</div>
 <div id="alert-banner" role="alert" aria-live="assertive"></div>
 <div id="msg" role="status" aria-live="polite"></div>
 <nav id="tabs" role="tablist" aria-label="Widoki panelu"></nav>
@@ -171,7 +180,7 @@ const groupOf=t=>(GROUPS.find(g=>g[1].some(v=>v[0]===t))||GROUPS[0])[0];
 const PRESERVE=new Set(["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Diagnostyka","Ustawienia"]);
 let tab="Pulpit",renderedTab=null,lastMsg="",userNav=false,driveCam=1;
 let statusFreshAt=0,statusSeq=0,stopBusy=false,resetBusy=false,stopEpoch=0,resetPromise=null;
-const STATE_PL={ARMED:"Uzbrojony",DISARMED:"Rozbrojony",ESTOP:"STOP awaryjny",
+const STATE_PL={ARMED:"Uzbrojony",DISARMED:"Rozbrojony",ESTOP:"ESTOP (grzybek/CH3)",
  FAULT:"Awaria (FAULT)",UNAVAILABLE:"Niedostępny"};
 const MODE_PL={MANUAL:"Tryb ręczny",AUTO:"Tryb automatyczny"};
 const PRIO_PL={critical:"KRYTYCZNY",alert:"ALERT",warn:"ostrzeżenie",info:"informacja"};
@@ -496,7 +505,7 @@ async function refresh(){
   (ST.battery_pct!=null?"%":"");
  $("#reason").hidden=!(ST.stop_latch||ST.stop_reason);
  $("#reason").textContent=ST.stop_latch
-  ?("STOP operatora"+(ST.stop_physically_confirmed?" (fizycznie potwierdzony)":ST.stop_command_confirmed?" (polecenie potwierdzone, czekam na fizyczny stop)":" (oczekiwanie na potwierdzenie)"))
+  ?("STOP panelu"+(ST.stop_physically_confirmed?" (fizycznie potwierdzony)":ST.stop_command_confirmed?" (polecenie potwierdzone, czekam na fizyczny stop)":" (oczekiwanie na potwierdzenie)"))
   :(ST.stop_reason||"");
  flushQueue();
  if(!userNav&&innerWidth<=700&&(ST.demo||ST.source_label==="DEMO")
@@ -674,7 +683,8 @@ function render(force=false){
   </div></div>
   <p class="hint">Teleop działa tylko przy aktywnym RC. Przełączenie zakładki,
   ukrycie strony, utrata połączenia albo błąd wysyłki zatrzymują teleop.
-  STOP i reset STOP zawsze widoczne.</p>`;
+  STOP panelu i reset STOP zawsze widoczne (STOP panelu ≠ E-STOP:
+  nie zatrzymuje jazdy RC w MANUAL).</p>`;
  else if(tab=="Misje"){const wps=(ST.mission||{}).waypoints||[];
   v.innerHTML=card("Misja patrolowa",
   `<p id="mission-state">${missionText()}</p>
@@ -1012,14 +1022,20 @@ $("#stop").onclick=async()=>{if(stopBusy)return;stopBusy=true;stopEpoch++;
   catch(e){retryErr=e}
   const freshOk=!retryErr&&await refresh();
   if(freshOk&&freshStatus()&&ST.stop_latch)
-   showMsg("⛔ STOP nadrzędny wobec resetu — zatrzask "+
-    "aktywny, potwierdzony świeżym statusem.","warn");
-  else showMsg("⛔ STOP wysłany po resecie, ale BRAK potwierdzenia "+
-   "zatrzasku w świeżym statusie — sprawdź połączenie.","err")}
- else if(firstErr)showError(firstErr,"⛔ STOP NIE potwierdzony przez serwer: ");
- else if(r&&r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
- else showMsg("⛔ STOP opublikowany i zatrzasknięty w panelu — oczekiwanie "+
-  "na potwierdzenie /ugv/status.","warn");
+   showMsg("⛔ STOP panelu nadrzędny wobec resetu — zatrzask "+
+    "aktywny, potwierdzony świeżym statusem. To nie E-STOP: "+
+    "jazda RC w MANUAL nadal możliwa.","warn");
+  else showMsg("⛔ STOP panelu wysłany po resecie, ale BRAK potwierdzenia "+
+   "zatrzasku w świeżym statusie — sprawdź połączenie. To nie E-STOP: "+
+   "jazda RC w MANUAL nadal możliwa.","err")}
+ else if(firstErr)showError(firstErr,"⛔ STOP panelu NIE potwierdzony przez "+
+  "serwer (bez łączności panel nie zatrzyma pojazdu — użyj CH3/grzybka "+
+  "E-STOP; MANUAL RC jedzie dalej): ");
+ else if(r&&r.confirmed)showMsg("⛔ STOP panelu zatrzasknięty i potwierdzony "+
+  "przez status. To nie E-STOP: jazda RC w MANUAL nadal możliwa.","warn");
+ else showMsg("⛔ STOP panelu opublikowany i zatrzasknięty w panelu — "+
+  "oczekiwanie na potwierdzenie /ugv/status. To nie E-STOP: jazda RC "+
+  "w MANUAL nadal możliwa.","warn");
  stopBusy=false;updateResetBtn();
  if(!pendingReset)refresh()}; // po wyścigu status już odświeżony wyżej
 queueWrite(queueRead());
