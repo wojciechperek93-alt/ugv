@@ -1,6 +1,9 @@
-# CI (CYBER-4): przenieś do .github/workflows/ci.yml w UI repo — aktywacja
-# TBD właściciela (integracja nie ma uprawnienia workflows; uruchomienie
-# w GitHub NIEWYKONANO). Manualnie: ./install.sh --dev-tests
+# CI (CYBER-4, ustalenie 16): workflow jest AKTYWNY jako
+# .github/workflows/ci.yml i realnie działa na push/PR. Ten plik to
+# kopia źródłowa do ręcznej instalacji: integracja GitHub nie ma
+# uprawnienia workflows, więc zmianę workflow wgrywa właściciel
+# w UI repo, kopiując ten plik 1:1 do .github/workflows/ci.yml.
+# Manualnie bez CI: ./install.sh --dev-tests
 name: CI
 on: [push, pull_request]
 permissions:
@@ -9,7 +12,7 @@ jobs:
   host-tests:
     runs-on: ubuntu-latest
     steps:
-      # Actions przypięte do wersji; przypięcie do SHA: TBD przy aktywacji
+      # Actions przypięte do wersji; przypięcie do SHA: TBD
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
@@ -18,9 +21,9 @@ jobs:
         run: python3 scripts/scan_secrets.py .
       - name: SBOM
         run: python3 scripts/generate_sbom.py /tmp/sbom.json && test -s /tmp/sbom.json
-      - name: Testy Python
+      - name: Testy Python (bez browser — osobny job browser)
         run: |
-          for t in tests/test_*.py; do case "$t" in *browser*) echo "skip $t (Playwright osobno, SKIP != PASS)";; *) python3 "$t";; esac; done
+          for t in tests/test_*.py; do case "$t" in *browser*) echo "skip $t (job browser, SKIP != PASS)";; *) python3 "$t";; esac; done
       - name: Test logiki C++ (UBSan/ASan)
         run: |
           g++ -std=c++17 -fsanitize=address,undefined tests/test_control_logic.cpp -o /tmp/tcl
@@ -34,6 +37,27 @@ jobs:
           for f in glob.glob('**/package.xml', recursive=True):
               ET.parse(f); print('XML OK', f)
           PY
+      - name: Czyste drzewo po testach (testy nie piszą do repo)
+        run: |
+          status="$(git status --porcelain)"
+          if [ -n "$status" ]; then echo "BRUDNE DRZEWO PO TESTACH:"; echo "$status"; exit 1; fi
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install "playwright==1.49.1" "pyyaml==6.0.2"
+      - name: Chromium dla Playwright
+        run: python3 -m playwright install --with-deps chromium
+      - name: Testy przeglądarkowe panelu (zrzuty do katalogu tymczasowego)
+        run: |
+          python3 -c "import playwright"  # brak Playwright = FAIL, nie SKIP
+          for t in tests/test_*browser*.py; do echo "== $t"; python3 "$t"; done
+      - name: Czyste drzewo po testach (zrzuty nie lądują w repo)
+        run: |
+          status="$(git status --porcelain)"
+          if [ -n "$status" ]; then echo "BRUDNE DRZEWO PO TESTACH:"; echo "$status"; exit 1; fi
   firmware:
     runs-on: ubuntu-latest
     steps:

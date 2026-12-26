@@ -20,6 +20,10 @@ Publikacje (komendy operatora):
                        Węzeł misji ma wykonać akcję i potwierdzić ją
                        zmianą /ugv/mission_status; panel NIE deklaruje
                        stanu misji przed tym potwierdzeniem.
+  /ugv/operator_heartbeat std_msgs/String, JSON {source, session_id, seq,
+                       ts} — tylko z rzeczywistej aktywności przeglądarki
+                       operatora (note_operator_activity z GET /api/status);
+                       most mierzy wiek i wykrywa utratę WAN (Codex 10).
   /ugv/stop_cmd        std_msgs/String, JSON {"stop": true|false,
                        "source": "operator_panel", "ts": <epoch>}
                        Jawny STOP: most ma zatrzasnąć stop=1 do ESP32
@@ -29,7 +33,10 @@ Publikacje (komendy operatora):
 STOP zatrzaskuje się też po stronie adaptera: teleop/mission start są
 blokowane lokalnie, a status pokazuje stop_confirmed dopiero, gdy świeży
 /ugv/status po żądaniu potwierdzi zatrzymanie (source=stop, stan
-ESTOP/DISARMED albo stop_reason) przy prędkości ~0. Reset kasuje
+ESTOP/DISARMED albo stop_reason) przy obu osiach prędkości ~0
+(linear.x i angular.z; brak/nieprawidłowa/stara próbka którejkolwiek
+osi = nieznana, nie zero). Potwierdzenie jest bieżące: ruch, cisza
+odometrii/statusu albo zmiana źródła je cofają. Reset kasuje
 zatrzask dopiero po potwierdzeniu neutralnego stanu (świeży status,
 brak aktywnego źródła komend, prędkość ~0, misja nie-running) i udanej
 publikacji {"stop": false}.
@@ -38,7 +45,7 @@ Bez rclpy/ROS 2 adapter zwraca available=False i odmawia publikacji
 (RuntimeError) — panel pokazuje unavailable, nie udaje danych pojazdu.
 Węzeł można wstrzyknąć (node=...) — tak testują testy hosta na fake'u.
 """
-import json, math, threading, time
+import json, math, threading, time, uuid
 
 try:
     import rclpy
@@ -95,6 +102,10 @@ except Exception:  # host bez ROS 2: typy zastępcze, logika testowalna
 
 STATUS_FRESH_S = 2.0     # starszy /ugv/status = unavailable, rc_ok=False
 ODOM_FRESH_S = 2.0
+# Progi fizycznego postoju do potwierdzenia STOP (Codex 01): obrót
+# w miejscu ma linear.x ~0, więc sama oś liniowa nie wystarcza.
+STOP_LINEAR_EPS_MS = 0.05
+STOP_ANGULAR_EPS_RADS = 0.05
 BATTERY_FRESH_S = 5.0    # starsza bateria = nieznana (None), nie stara wartość
 MISSION_FRESH_S = 2.0    # starszy mission_status = misja nieznana
 MISSION_ACTIONS = ("start", "pause", "resume", "stop", "cancel", "waypoints")
@@ -129,6 +140,14 @@ def validate_waypoints(raw):
     return out
 
 
+def _finite_number(value):
+    """Skończona liczba (nie bool/str) albo None = wartość nieznana."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
 def _get(obj, *names, default=None):
     """Atrybut lub klucz dict, po ścieżce nazw (msg.pose.pose.position)."""
     cur = obj
@@ -153,7 +172,16 @@ class RosAdapter:
         self.node = node
         self._own_node = False
         self.last, self.last_t = None, 0.0          # /ugv/status
-        self.odom, self.odom_t = None, 0.0          # /odom
+        self.odom, self.odom_t = None, 0.0          # /odom (pozycja)
+        # Prędkości obu osi osobno, ze świeżością per oś; None = nieznana
+        # (brak pola / NaN / inf), nigdy zastępowana zerem.
+        self._vel_ms, self._vel_ms_t = None, None
+        self._vel_rads, self._vel_rads_t = None, None
+        # Kolejność odbioru odometrii (jak _status_seq dla statusu):
+        # próbka sprzed żądania STOP nie potwierdza postoju po STOP,
+        # także gdy jest jeszcze świeża (Codex, PR #28).
+        self._odom_seq = 0
+        self._vel_ms_seq, self._vel_rads_seq = 0, 0
         self.battery_pct, self.battery_t = None, 0.0
         self.mission_raw, self.mission_t = None, 0.0
         self.route = []                             # ostatnia trasa z panelu
@@ -163,12 +191,15 @@ class RosAdapter:
         self.diagnostics, self.diag_t = {}, 0.0    # /diagnostics
         self.detection, self.detection_t = None, 0.0  # /ugv/detection_status
         self.odom_frame = "odom"
+        self._heartbeat_session = uuid.uuid4().hex
+        self._heartbeat_seq = 0
         self.stop_latch = False
         self.stop_confirmed = False            # fizyczne zatrzymanie
         self.stop_command_confirmed = False    # most przyjął zatrzask STOP
         self.stop_requested_t = 0.0
         self._status_seq = 0
         self._stop_request_seq = 0
+        self._stop_request_odom_seq = 0
         self.pubs = {}
         if self.node is None and HAS_ROS:
             if not rclpy.ok():
@@ -180,6 +211,8 @@ class RosAdapter:
                 "teleop": self.node.create_publisher(Twist, "/cmd_vel_teleop", 10),
                 "mission": self.node.create_publisher(String, "/ugv/mission_cmd", 10),
                 "stop": self.node.create_publisher(String, "/ugv/stop_cmd", 10),
+                "heartbeat": self.node.create_publisher(
+                    String, "/ugv/operator_heartbeat", 10),
             }
             self.node.create_subscription(String, "/ugv/status",
                                           self._on_status, 10)
@@ -219,37 +252,54 @@ class RosAdapter:
             self.last, self.last_t = data, self.clock()
             self._status_seq += 1
             if self.stop_latch:
-                if self._command_confirmed_locked():
-                    self.stop_command_confirmed = True
-                if self._confirms_stop_locked():
-                    self.stop_confirmed = True
+                # Bieżące, nie historyczne: zmiana źródła / zła
+                # telemetria cofa potwierdzenie (Codex 20).
+                self.stop_command_confirmed = \
+                    self._command_confirmed_locked()
+                self.stop_confirmed = self._confirms_stop_locked()
 
     def _on_odom(self, msg):
         pos = _get(msg, "pose", "pose", "position")
         ori = _get(msg, "pose", "pose", "orientation")
         twist = _get(msg, "twist", "twist")
         x, y = _get(pos, "x"), _get(pos, "y")
-        if x is None or y is None:
-            return
-        qx, qy = _get(ori, "x", default=0.0) or 0.0, _get(ori, "y", default=0.0) or 0.0
-        qz, qw = _get(ori, "z", default=0.0) or 0.0, _get(ori, "w", default=1.0)
-        qw = 1.0 if qw is None else qw
-        yaw = math.atan2(2.0 * (qw * qz + qx * qy),
-                         1.0 - 2.0 * (qy * qy + qz * qz))
-        speed = _get(twist, "linear", "x", default=0.0) or 0.0
-        frame = _get(msg, "header", "frame_id") or "odom"
+        # Obie osie prędkości; brak/nieprawidłowa = nieznana (None),
+        # nigdy zero (Codex 01/20). Aktualizowane także przy złej
+        # pozycji, żeby ruch cofał potwierdzenie STOP.
+        speed = _finite_number(_get(twist, "linear", "x"))
+        yaw_rate = _finite_number(_get(twist, "angular", "z"))
         with self.lock:
-            self.odom_frame = str(frame)
-            self.odom = {"x": float(x), "y": float(y), "yaw": yaw,
-                         "speed_ms": float(speed)}
-            self.odom_t = self.clock()
-            pt = [round(float(x), 2), round(float(y), 2)]
-            if not self.trajectory or math.hypot(
-                    pt[0] - self.trajectory[-1][0],
-                    pt[1] - self.trajectory[-1][1]) >= 0.1:
-                self.trajectory = (self.trajectory + [pt])[-500:]
-            if self.stop_latch and self._confirms_stop_locked():
-                self.stop_confirmed = True
+            now = self.clock()
+            self._odom_seq += 1
+            self._vel_ms = speed
+            self._vel_ms_t = now if speed is not None else None
+            self._vel_ms_seq = self._odom_seq if speed is not None else 0
+            self._vel_rads = yaw_rate
+            self._vel_rads_t = now if yaw_rate is not None else None
+            self._vel_rads_seq = self._odom_seq \
+                if yaw_rate is not None else 0
+            if x is not None and y is not None:
+                qx = _get(ori, "x", default=0.0) or 0.0
+                qy = _get(ori, "y", default=0.0) or 0.0
+                qz = _get(ori, "z", default=0.0) or 0.0
+                qw = _get(ori, "w", default=1.0)
+                qw = 1.0 if qw is None else qw
+                yaw = math.atan2(2.0 * (qw * qz + qx * qy),
+                                 1.0 - 2.0 * (qy * qy + qz * qz))
+                frame = _get(msg, "header", "frame_id") or "odom"
+                self.odom_frame = str(frame)
+                self.odom = {"x": float(x), "y": float(y), "yaw": yaw,
+                             "speed_ms": speed,
+                             "yaw_rate_rads": yaw_rate}
+                self.odom_t = now
+                pt = [round(float(x), 2), round(float(y), 2)]
+                if not self.trajectory or math.hypot(
+                        pt[0] - self.trajectory[-1][0],
+                        pt[1] - self.trajectory[-1][1]) >= 0.1:
+                    self.trajectory = (self.trajectory + [pt])[-500:]
+            if self.stop_latch:
+                # Ruch / nieznana oś cofa potwierdzenie (Codex 20).
+                self.stop_confirmed = self._confirms_stop_locked()
 
     def _on_detection_status(self, msg):
         try:
@@ -406,9 +456,26 @@ class RosAdapter:
             self.clock() - self.last_t <= STATUS_FRESH_S
 
     def _speed_ok_locked(self):
-        """Prędkość ~0; bez świeżego /odom wymagamy potwierdzenia statusu."""
-        if self.odom is not None and self.clock() - self.odom_t <= ODOM_FRESH_S:
-            return abs(self.odom["speed_ms"]) <= 0.05
+        """Obie osie ~0 na świeżych próbkach odebranych PO żądaniu
+        STOP: True; znany ruch którejkolwiek osi: False; brak/stara/
+        nieprawidłowa/przed-STOP próbka: None (nieznana — nie
+        potwierdza STOP). Postój sprzed STOP nie dowodzi postoju
+        po STOP, nawet gdy próbka jest jeszcze świeża (Codex, PR #28);
+        kolejność odbioru rozstrzyga sekwencja, jak dla statusu."""
+        now = self.clock()
+        axes = ((self._vel_ms, self._vel_ms_t, self._vel_ms_seq,
+                 STOP_LINEAR_EPS_MS),
+                (self._vel_rads, self._vel_rads_t, self._vel_rads_seq,
+                 STOP_ANGULAR_EPS_RADS))
+        fresh = [(value, eps) for value, t, seq, eps in axes
+                 if value is not None and t is not None
+                 and seq > self._stop_request_odom_seq
+                 and t >= self.stop_requested_t
+                 and now - t <= ODOM_FRESH_S]
+        if any(abs(value) > eps for value, eps in fresh):
+            return False
+        if len(fresh) == len(axes):
+            return True
         return None  # nieznana
 
     # Źródła/przyczyny stopu uznawane za potwierdzenie polecenia STOP;
@@ -442,7 +509,9 @@ class RosAdapter:
 
     def _confirms_stop_locked(self):
         """Potwierdzenie FIZYCZNEGO zatrzymania: polecenie potwierdzone
-        i ZNANA świeża prędkość ~0. Nieznana prędkość nie potwierdza."""
+        i ZNANE świeże prędkości obu osi ~0 (linear.x i angular.z)
+        z odometrii odebranej po żądaniu STOP. Nieznana/stara/
+        sprzed-STOP oś nie potwierdza."""
         if not self._command_confirmed_locked():
             return False
         return self._speed_ok_locked() is True
@@ -511,8 +580,21 @@ class RosAdapter:
                 available, reason = True, raw.get("stop_reason")
             if self.stop_latch:
                 reason = "STOP operatora"
+                # Potwierdzenie bieżące, nie historyczne: cisza
+                # odometrii/statusu cofa je także bez nowej
+                # wiadomości (Codex 20).
+                self.stop_command_confirmed = \
+                    self._command_confirmed_locked()
+                self.stop_confirmed = self._confirms_stop_locked()
             odom = self.odom if (self.odom is not None and
                                  now - self.odom_t <= ODOM_FRESH_S) else {}
+            vel_ms = self._vel_ms if (
+                self._vel_ms is not None and self._vel_ms_t is not None
+                and now - self._vel_ms_t <= ODOM_FRESH_S) else None
+            vel_rads = self._vel_rads if (
+                self._vel_rads is not None
+                and self._vel_rads_t is not None
+                and now - self._vel_rads_t <= ODOM_FRESH_S) else None
             battery = self.battery_pct if (
                 self.battery_pct is not None and
                 now - self.battery_t <= BATTERY_FRESH_S) else None
@@ -529,6 +611,14 @@ class RosAdapter:
                 "source": raw.get("source"),
                 # rc_ok tylko ze świeżego statusu mostu; brak pola = False.
                 "rc_ok": bool(fresh and _as_bool(raw.get("rc_ok", False))),
+                # Codex 10: łącza osobno; brak/nieświeży status = False.
+                "esp_link_ok": bool(fresh and raw.get("esp_link_ok") is True),
+                "operator_link_ok": bool(
+                    fresh and raw.get("operator_link_ok") is True),
+                "link_ok": bool(fresh and raw.get("link_ok") is True),
+                "link_reason": raw.get("link_reason") if fresh else None,
+                "operator_heartbeat_age_s": (
+                    raw.get("operator_heartbeat_age_s") if fresh else None),
                 "armed": bool(fresh and _as_bool(raw.get("armed", False))),
                 "stop_reason": reason,
                 "stop_latch": self.stop_latch,
@@ -539,8 +629,29 @@ class RosAdapter:
                     self.stop_latch and self.stop_confirmed),
                 "battery_pct": (round(battery, 1)
                                 if battery is not None else None),
-                "speed_ms": (round(odom["speed_ms"], 2) if odom else
-                             raw.get("speed_ms")),
+                # 4 RPM z mostu tylko ze świeżego statusu; zła/brak
+                # wartości = None per koło, nigdy zero (Codex 12).
+                "wheel_rpm": {
+                    w: (float(v) if fresh and isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and math.isfinite(v) else None)
+                    for w, v in ((raw.get("wheel_rpm") or {}).items()
+                                 if isinstance(raw.get("wheel_rpm"), dict)
+                                 else [])
+                } | {w: None for w in ("fl", "fr", "rl", "rr")
+                     if not isinstance(raw.get("wheel_rpm"), dict)
+                     or w not in raw["wheel_rpm"]},
+                # Brak czujnika prądu: jawnie niedostępny (Codex 12).
+                "current_a": None, "current_available": False,
+                "current_source": "unavailable_no_sensor",
+                # Świeża odometria z nieznaną osią = prędkość nieznana
+                # (None), nie zero ani stara wartość z mostu (Codex 01/20,
+                # PR #28); obie osie jawnie w statusie.
+                "speed_ms": (round(vel_ms, 2) if vel_ms is not None
+                             else None if odom
+                             else raw.get("speed_ms")),
+                "yaw_rate_rads": (round(vel_rads, 3)
+                                  if vel_rads is not None else None),
                 # Pozycja tylko w frame mapy (TF) albo jawnie nieznana;
                 # surowy /odom (frame odom) nigdy na mapie (frame map).
                 **(lambda p: {
@@ -594,6 +705,23 @@ class RosAdapter:
 
     def _publish_json(self, name, payload):
         return self._publish(name, String(data=json.dumps(payload)))
+
+    def note_operator_activity(self):
+        """Heartbeat panelu z rzeczywistego żądania przeglądarki operatora.
+
+        Wołane wyłącznie z obsługi GET /api/status dla roli operator/admin
+        (server.py) — nigdy z pętli tła, więc utrata WAN zatrzymuje
+        heartbeat. Zwraca False bez ROS/publishera (nie udaje aktywności).
+        """
+        if self.node is None:
+            return False
+        with self.lock:
+            self._heartbeat_seq += 1
+            seq = self._heartbeat_seq
+        return self._publish_json("heartbeat", {
+            "source": "operator_panel",
+            "session_id": self._heartbeat_session, "seq": seq,
+            "ts": time.time()})
 
     def teleop(self, throttle, steer):
         """Twist na /cmd_vel_teleop; przy zatrzasku STOP tylko zero."""
@@ -673,6 +801,7 @@ class RosAdapter:
             self.stop_command_confirmed = False
             self.stop_requested_t = self.clock()
             self._stop_request_seq = self._status_seq
+            self._stop_request_odom_seq = self._odom_seq
         published = []
         zero = Twist()  # linear/angular = 0
         for name, msg in (
@@ -690,10 +819,9 @@ class RosAdapter:
         with self.lock:
             # Status sprzed żądania nie potwierdza; świeży po żądaniu tak,
             # jeśli już wtedy pokazywał zatrzymanie (callback mógł zdążyć).
-            if self._command_confirmed_locked():
-                self.stop_command_confirmed = True
-            if self._confirms_stop_locked():
-                self.stop_confirmed = True
+            self.stop_command_confirmed = \
+                self._command_confirmed_locked()
+            self.stop_confirmed = self._confirms_stop_locked()
             return {"published": bool(published) and all(published),
                     "confirmed": self.stop_confirmed,
                     "command_confirmed": self.stop_command_confirmed,

@@ -2,16 +2,27 @@
 
 Wymaga: pip install playwright && playwright install chromium.
 Bez Playwright: SKIP (nie udaje sukcesu). Uruchamia serwer demo na
-wolnym porcie, robi autentyczne zrzuty docs/ui/ (desktop/ściana,
+wolnym porcie, robi autentyczne zrzuty do katalogu tymczasowego
+(desktop/ściana,
 sterowanie, telefon) i testuje deadman: zwolnienie przycisku,
 przełączenie zakładki i utratę połączenia zatrzymują pojazd.
 """
-import json, subprocess, sys, time, urllib.request
+import json, os, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
 PORT = 18081
 BASE = f"http://127.0.0.1:{PORT}"
+
+
+def screenshot_dir():
+    """Katalog zrzutów (ustalenie 16): domyślnie tymczasowy, test nie
+    pisze do repo. Odświeżenie docs/ui/ tylko jawnie:
+    UGV_SCREENSHOT_DIR=docs/ui python3 tests/<ten test>."""
+    env = os.environ.get("UGV_SCREENSHOT_DIR")
+    out = Path(env) if env else Path(tempfile.mkdtemp(prefix="ugv-ui-"))
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 
 
 def status():
@@ -36,7 +47,7 @@ def main():
                 status(); break
             except Exception:
                 time.sleep(0.2)
-        out = ROOT / "docs/ui"; out.mkdir(parents=True, exist_ok=True)
+        out = screenshot_dir()
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
             page = browser.new_page(viewport={"width": 1600, "height": 900})
@@ -84,7 +95,7 @@ def main():
             phone.wait_for_timeout(2000)
             phone.screenshot(path=str(out / "panel-telefon.png"))
             browser.close()
-        print("browser panel: OK (zrzuty docs/ui/, deadman release/tab/"
+        print(f"browser panel: OK (zrzuty {out}, deadman release/tab/"
               "offline stop)")
         return 0
     finally:

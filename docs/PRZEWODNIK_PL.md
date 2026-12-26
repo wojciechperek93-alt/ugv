@@ -152,7 +152,13 @@ Zasady, które trzeba znać bez instrukcji technicznej:
 
 Widok Status (stan, bateria, zdarzenia), Sterowanie (deadman — trzymaj
 przycisk, zwolnienie zatrzymuje), misje patrolowe, harmonogramy,
-historia zdarzeń i powiadomienia: `operator/MONITORING.md`. Sieć
+historia zdarzeń i powiadomienia: `operator/MONITORING.md`.
+
+Przycisk **„⛔ STOP panelu”** to stop programowy przez sieć (zero teleop,
+`/ugv/stop_cmd`, pauza misji): zatrzymuje AUTO/teleop, ale **nie zastępuje
+fizycznego E-STOP** (grzybek), **nie zatrzymuje jazdy RC w MANUAL**
+i bez łączności nie działa wcale. W sytuacji zagrożenia używaj CH3 albo
+grzybka, nie panelu. Sieć
 i Vizanti: `ros2_ws/SIEC_I_VIZANTI.md`. Percepcja/autonomia działa
 w symulacji; fizycznie pojazd jeździ pod RC i nadzorem operatora
 (`ros2_ws/PERCEPCJA_I_AUTONOMIA.md`).

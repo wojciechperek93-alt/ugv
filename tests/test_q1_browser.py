@@ -2,8 +2,9 @@
 
 Ścieżki: start (pulpit ścienny), misja+trasa, alert globalny z innej
 zakładki + potwierdzenie offline/resync, utrata sieci, status,
-diagnostyka, STOP, telefon, tryb dzień/noc. Zrzuty DEMO do docs/ui/
-(q1-*.png, plakietka DEMO widoczna w nagłówku).
+diagnostyka, STOP, telefon, tryb dzień/noc. Zrzuty DEMO do
+katalogu tymczasowego (q1-*.png; docs/ui tylko przez
+UGV_SCREENSHOT_DIR, plakietka DEMO widoczna w nagłówku).
 Bez Playwright: SKIP (nie udaje sukcesu).
 """
 import glob, json, os, subprocess, sys, tempfile, time, urllib.request
@@ -12,6 +13,16 @@ from pathlib import Path
 ROOT = Path(__file__).parent.parent
 PORT = 18082
 BASE = f"http://127.0.0.1:{PORT}"
+
+
+def screenshot_dir():
+    """Katalog zrzutów (ustalenie 16): domyślnie tymczasowy, test nie
+    pisze do repo. Odświeżenie docs/ui/ tylko jawnie:
+    UGV_SCREENSHOT_DIR=docs/ui python3 tests/<ten test>."""
+    env = os.environ.get("UGV_SCREENSHOT_DIR")
+    out = Path(env) if env else Path(tempfile.mkdtemp(prefix="ugv-ui-"))
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 
 
 def api(path, body=None):
@@ -54,7 +65,7 @@ def main():
                 api("/api/status"); break
             except Exception:
                 time.sleep(0.2)
-        out = ROOT / "docs/ui"; out.mkdir(parents=True, exist_ok=True)
+        out = screenshot_dir()
         with sync_playwright() as pw:
             browser = launch(pw)
             page = browser.new_page(viewport={"width": 1600, "height": 900})
@@ -143,7 +154,7 @@ def main():
             phone.screenshot(path=str(out / "q1-telefon.png"))
             browser.close()
         print("q1 browser: OK (pulpit/misja/alert offline-resync/sieć/"
-              "diagnostyka/STOP/telefon, zrzuty docs/ui/q1-*.png)")
+              f"diagnostyka/STOP/telefon, zrzuty {out}/q1-*.png)")
         return 0
     finally:
         srv.terminate()

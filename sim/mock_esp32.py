@@ -31,6 +31,7 @@ class MockEsp32:
         self.max_speed, self.track = max_speed, track
         self.x = self.y = self.yaw = 0.0
         self.armed = self.auto_req = self.auto_ready = False
+        self.mode_hold = False
         self.fault = self.stop_latch = False
         self.cmd = (0.0, 0.0)
         self.seq = 0
@@ -41,6 +42,8 @@ class MockEsp32:
         self.armed, self.fault, self.stop_latch = True, False, False
 
     def set_auto(self, on, t):
+        if self.armed and bool(on) != self.auto_req:
+            self.mode_hold = True  # jak firmware: zmiana trybu przy armed
         if on and not self.auto_req:
             self.req_seq = self.seq
         self.auto_req = on
@@ -59,6 +62,8 @@ class MockEsp32:
             self.req_seq = self.seq
             self.cmd = (0.0, 0.0)
             return True
+        if abs(throttle) < 0.05 and abs(steer) < 0.05:
+            self.mode_hold = False  # neutralna komenda SBC zwalnia hold
         if self.auto_req and self.armed and abs(throttle) < 0.05 \
                 and abs(steer) < 0.05 and self.seq != self.req_seq:
             self.auto_ready, self.stop_latch = True, False
@@ -70,7 +75,9 @@ class MockEsp32:
         if self.armed and self.auto_ready and self.last_frame_t is not None \
                 and t - self.last_frame_t >= SBC_TIMEOUT_S:
             self.fault, self.armed, self.auto_ready = True, False, False
+            self.mode_hold = False
         if not (self.armed and self.auto_req and self.auto_ready
+                and not self.mode_hold
                 and not self.fault and not self.stop_latch):
             return 0.0, 0.0
         throttle, steer = self.cmd
@@ -90,5 +97,7 @@ class MockEsp32:
                 "armed": int(self.armed), "auto": int(self.auto_req),
                 "estop": 0, "fault": int(self.fault), "rc_ok": 1,
                 "fs_guard": 0, "fb_f": 1, "fb_r": 1,
+                "auto_ready": int(self.auto_ready),
+                "mode_hold": int(self.mode_hold),
                 "rpm_fl": 0, "rpm_fr": 0, "rpm_rl": 0, "rpm_rr": 0,
                 "vbat_f": 42.0, "vbat_r": 42.0, "x": self.x, "y": self.y}
