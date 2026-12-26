@@ -64,6 +64,22 @@ def base_facts(**overrides):
         "waypoint_order_ok": True,
         "waypoint_reached_times_s": [10.0, 25.0, 40.0],
         "mission_index_sequence": [0, 1, 2, 3],
+        # G1.5: telemetria heartbeat/detekcji wymagana w kazdym SIL.
+        "heartbeat_seen": True,
+        "operator_link_ok_seen": True,
+        "detection_seen": True,
+        "detection_contract_ok": True,
+        "fault_injected_while_moving": True,
+        "operator_link_lost_seen": True,
+        "paused_after_heartbeat_loss": True,
+        "no_auto_resume_after_heartbeat_return": True,
+        "resumed_after_explicit_resume": True,
+        "detection_gate_closed_seen": True,
+        "stopped_after_detection_loss": True,
+        "replay_did_not_reopen_gate": True,
+        "gate_reopened_after_detection_restart": True,
+        "no_auto_resume_after_detection_return": True,
+        "completed_after_explicit_start": True,
     }
     facts.update(overrides)
     return facts

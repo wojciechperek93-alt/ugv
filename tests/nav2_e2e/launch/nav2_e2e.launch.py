@@ -108,6 +108,12 @@ def _launch(context, *args, **kwargs):
                 "goal_timeout_s": 0.0,
                 # Bramki niewylaczalne w REAL; tu jawnie wlaczane.
                 "require_gates": True,
+                # G1.5: heartbeat operatora (Codex 10) i pokrycie
+                # detekcji (Codex 04) jawnie wymagane; syntetyczne
+                # zrodla publikuje synthetic_node, zanik/powrot
+                # steruje runner (/synthetic/telemetry_cmd).
+                "require_operator_link": True,
+                "require_detection_coverage": True,
                 "scan_frame_id": "base_link",
                 "geofence_polygon": [xmin, ymin, xmax, ymin,
                                      xmax, ymax, xmin, ymax],
@@ -136,6 +142,10 @@ def _launch(context, *args, **kwargs):
             "-p baud:=115200 -p wheel_radius:=0.0825 "
             "-p track_width:=0.55 -p max_speed:=5.5 "
             "-p cmd_timeout:=0.4 -p teleop_timeout:=0.5 "
+            # G1.5: timeout heartbeat 3 s zamiast produkcyjnych 10 s,
+            # zeby zanik byl ograniczony czasowo w scenariuszu;
+            # zaostrzenie bramki, nie oslabienie (heartbeat co 0,5 s).
+            "-p operator_heartbeat_timeout_s:=3.0 "
             "-p battery_profile:='10S'")
         actions.append(ExecuteProcess(
             cmd=["bash", "-c", bridge_cmd], output="screen",
