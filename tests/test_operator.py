@@ -65,6 +65,7 @@ class FakeNode:
 def odom_msg(x, y, yaw, speed):
     import math
     return SimpleNamespace(
+        header=SimpleNamespace(frame_id="odom", stamp=time.time()),
         pose=SimpleNamespace(pose=SimpleNamespace(
             position=SimpleNamespace(x=x, y=y, z=0.0),
             orientation=SimpleNamespace(x=0.0, y=0.0, z=math.sin(yaw / 2),

@@ -161,13 +161,15 @@ def _get(obj, *names, default=None):
 
 class RosAdapter:
     def __init__(self, node=None, clock=time.monotonic,
-                 map_msg_type=None, diag_msg_type=None, tf_lookup=None):
+                 map_msg_type=None, diag_msg_type=None, tf_lookup=None,
+                 wall_clock=time.time):
         # tf_lookup(map_frame, odom_frame) -> (dx, dy, dyaw) | None:
         # transformacja pozycji odom->map; brak TF = pozycja na mapie
         # nieznana (ukryta), nigdy surowy odom nałożony na mapę.
         self.tf_lookup = tf_lookup
         self._tf_buffer = None
         self.clock = clock
+        self.wall_clock = wall_clock
         self.lock = threading.RLock()
         self.node = node
         self._own_node = False
@@ -177,6 +179,7 @@ class RosAdapter:
         # (brak pola / NaN / inf), nigdy zastępowana zerem.
         self._vel_ms, self._vel_ms_t = None, None
         self._vel_rads, self._vel_rads_t = None, None
+        self._odom_stamp_age = None  # wiek wykonania probki przy odbiorze
         # Kolejność odbioru odometrii (jak _status_seq dla statusu):
         # próbka sprzed żądania STOP nie potwierdza postoju po STOP,
         # także gdy jest jeszcze świeża (Codex, PR #28).
@@ -268,9 +271,26 @@ class RosAdapter:
         # pozycji, żeby ruch cofał potwierdzenie STOP.
         speed = _finite_number(_get(twist, "linear", "x"))
         yaw_rate = _finite_number(_get(twist, "angular", "z"))
+        # Wiek WYKONANIA probki (header.stamp), nie tylko odbioru:
+        # opozniona odometria sprzed 5 s nie potwierdza STOP (P0-B).
+        # Brak/zerowy stamp = nieznany wiek = brak potwierdzenia.
+        stamp = _get(msg, "header", "stamp")
+        stamp_s = None
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+            stamp_s = float(stamp)
+        elif stamp is not None:
+            sec, nsec = _get(stamp, "sec"), _get(stamp, "nanosec")
+            if sec is not None and nsec is not None:
+                stamp_s = float(sec) + float(nsec) / 1e9
+        stamp_age = None
+        if stamp_s is not None and stamp_s > 0:
+            age = self.wall_clock() - stamp_s
+            if -0.5 <= age:
+                stamp_age = max(0.0, age)
         with self.lock:
             now = self.clock()
             self._odom_seq += 1
+            self._odom_stamp_age = stamp_age
             self._vel_ms = speed
             self._vel_ms_t = now if speed is not None else None
             self._vel_ms_seq = self._odom_seq if speed is not None else 0
@@ -467,8 +487,11 @@ class RosAdapter:
                  STOP_LINEAR_EPS_MS),
                 (self._vel_rads, self._vel_rads_t, self._vel_rads_seq,
                  STOP_ANGULAR_EPS_RADS))
+        stamp_fresh = self._odom_stamp_age is not None and \
+            self._odom_stamp_age + max(
+                0.0, now - (self._vel_ms_t or now)) <= ODOM_FRESH_S
         fresh = [(value, eps) for value, t, seq, eps in axes
-                 if value is not None and t is not None
+                 if stamp_fresh and value is not None and t is not None
                  and seq > self._stop_request_odom_seq
                  and t >= self.stop_requested_t
                  and now - t <= ODOM_FRESH_S]

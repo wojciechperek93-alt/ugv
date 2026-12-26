@@ -109,14 +109,14 @@ def test_brak_pokrycia_detekcji_zamyka_bramke_auto():
         g.update_detection_coverage("ready", now, last_frame_age_s=bad)
         assert g.check(now)[0] is False, bad
     # ready + swieza klatka otwiera (pozostale bramki tez ok)
-    g.update_detection_coverage("ready", now, last_frame_age_s=0.2)
+    g.update_detection_coverage("ready", now, last_frame_age_s=0.2, capture_age_s=0.2, inference_age_s=0.1, consecutive_errors=0)
     assert g.check(now) == (True, "")
     # utrata swiezosci statusu/klatki w trakcie zamyka ponownie
     refresh(g, now + 30)
     assert g.check(now + 30)[0] is False
     # mock dopuszczalny tylko jawnie (symulacja)
     g2 = gates(now, require_detection=True, allow_mock_detection=True)
-    g2.update_detection_coverage("mock", now, last_frame_age_s=0.1)
+    g2.update_detection_coverage("mock", now, last_frame_age_s=0.1, capture_age_s=0.1, inference_age_s=0.1, consecutive_errors=0)
     assert g2.check(now)[0] is True
 
 
@@ -136,7 +136,7 @@ def test_misja_nie_startuje_bez_modelu_i_staje_po_utracie_pokrycia():
     assert m.start(operator=True) is False       # brak modelu/pokrycia
     g.update_detection_coverage("unavailable", now, last_frame_age_s=0.1)
     assert m.start(operator=True) is False       # pusty model_path
-    g.update_detection_coverage("ready", now, last_frame_age_s=0.1)
+    g.update_detection_coverage("ready", now, last_frame_age_s=0.1, capture_age_s=0.1, inference_age_s=0.1, consecutive_errors=0)
     assert m.start(operator=True) is True
     m.drain_actions()
     # model/kamera padaja w trakcie jazdy -> STOPPED + cancel/stop
@@ -149,7 +149,7 @@ def test_misja_nie_startuje_bez_modelu_i_staje_po_utracie_pokrycia():
     assert any(a["action"] == "cancel_goal" for a in acts)
     assert any(a["action"] == "stop" for a in acts)
     # powrot pokrycia nie wznawia sam
-    g.update_detection_coverage("ready", now + 2, last_frame_age_s=0.1)
+    g.update_detection_coverage("ready", now + 2, last_frame_age_s=0.1, capture_age_s=0.1, inference_age_s=0.1, consecutive_errors=0)
     refresh(g, now + 2)
     assert m.state is State.STOPPED
 

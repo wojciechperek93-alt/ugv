@@ -8,7 +8,7 @@
    watchdog łączności; zatrzask stop do mostu.
 3. Scheduler: tylko armed+AUTO+RC+available, nie odblokowuje STOP.
 """
-import json, math, sys, pathlib
+import json, math, sys, pathlib, time
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -95,6 +95,7 @@ def _odom(node, speed, yaw_rate=0.0):
     if yaw_rate is not None:
         twist.angular = SimpleNamespace(z=yaw_rate)
     node.subs["/odom"](SimpleNamespace(
+        header=SimpleNamespace(frame_id="odom", stamp=time.time()),
         pose=SimpleNamespace(pose=SimpleNamespace(
             position=SimpleNamespace(x=1.0, y=2.0),
             orientation=SimpleNamespace(x=0, y=0, z=0, w=1))),

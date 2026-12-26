@@ -189,7 +189,10 @@ class SafetyGates:
                  expected_scan_frame=None, clock_skew_s=0.5,
                  require_detection=False, allow_mock_detection=False,
                  detection_status_max_age_s=5.0,
-                 detection_frame_max_age_s=5.0):
+                 detection_frame_max_age_s=2.0,
+                 detection_capture_max_age_s=2.0,
+                 detection_inference_max_age_s=2.0,
+                 detection_max_consecutive_errors=3):
         self.geofence = geofence or Geofence()
         # Rezerwa w procentach (30 = 30%); wejście energii to ułamek 0..1.
         self.reserve_pct = float(reserve_pct)
@@ -207,8 +210,17 @@ class SafetyGates:
         self.allow_mock_detection = bool(allow_mock_detection)
         self.detection_status_max_age_s = float(detection_status_max_age_s)
         self.detection_frame_max_age_s = float(detection_frame_max_age_s)
+        self.detection_capture_max_age_s = float(
+            detection_capture_max_age_s)
+        self.detection_inference_max_age_s = float(
+            detection_inference_max_age_s)
+        self.detection_max_consecutive_errors = int(
+            detection_max_consecutive_errors)
         self.detection_status = None; self.detection_status_t = None
         self.detection_frame_age_s = None
+        self.detection_capture_age_s = None
+        self.detection_inference_age_s = None
+        self.detection_consecutive_errors = None
         self.position = None; self.position_t = None
         self.scan_t = None
         # Geometria ostatniego ważnego skanu w base_footprint:
@@ -527,24 +539,40 @@ class SafetyGates:
         return True
 
     # --- pokrycie detekcji osoba/zwierzę (Codex 04) ----------------------
-    def update_detection_coverage(self, status, now, last_frame_age_s=None):
-        """Status węzła detekcji + wiek ostatniej klatki w chwili statusu.
+    def update_detection_coverage(self, status, now,
+                                  last_frame_age_s=None,
+                                  capture_age_s=None,
+                                  inference_age_s=None,
+                                  consecutive_errors=None):
+        """Status detekcji + trzy czasy niezaleznie (Codex 04 + P0-B).
 
-        "ready" znaczy załadowany model; "unavailable" (np. pusty
-        model_path), "mock" (poza symulacją), nieznany status, zły wiek
-        klatki albo zły czas zamykają bramkę (fail-closed). Zwraca
-        bieżącą ocenę pokrycia.
+        Odbior klatki (last_frame_age_s), wykonanie zdjecia
+        (capture_age_s) i ostatnia poprawna inferencja
+        (inference_age_s) musza byc znane i swieze; bledy dekodowania/
+        modelu pod rzad (consecutive_errors) zamykaja bramke.
+        Brak ktoregokolwiek pola = zamknieta (fail-closed), takze
+        dla statusu ze starego wezla bez nowych pol.
         """
+        def age(v):
+            return float(v) if _finite_number(v) and float(v) >= 0 \
+                else None
         if not _finite_number(now):
             self.detection_status = None; self.detection_status_t = None
             self.detection_frame_age_s = None
+            self.detection_capture_age_s = None
+            self.detection_inference_age_s = None
+            self.detection_consecutive_errors = None
             return False
         self.detection_status = str(status).strip().lower() \
             if isinstance(status, str) else None
         self.detection_status_t = float(now)
-        self.detection_frame_age_s = float(last_frame_age_s) \
-            if _finite_number(last_frame_age_s) \
-            and float(last_frame_age_s) >= 0 else None
+        self.detection_frame_age_s = age(last_frame_age_s)
+        self.detection_capture_age_s = age(capture_age_s)
+        self.detection_inference_age_s = age(inference_age_s)
+        self.detection_consecutive_errors = int(consecutive_errors) \
+            if _finite_number(consecutive_errors) \
+            and float(consecutive_errors) >= 0 \
+            and float(consecutive_errors).is_integer() else None
         return self.detection_ok(now)
 
     def detection_ok(self, now):
@@ -563,11 +591,23 @@ class SafetyGates:
         if status_age < -self.clock_skew_s \
                 or status_age > self.detection_status_max_age_s:
             return False
-        if self.detection_frame_age_s is None:
+        # Kazdy wiek starzeje sie od chwili statusu.
+        for value, limit in (
+                (self.detection_frame_age_s,
+                 self.detection_frame_max_age_s),
+                (self.detection_capture_age_s,
+                 self.detection_capture_max_age_s),
+                (self.detection_inference_age_s,
+                 self.detection_inference_max_age_s)):
+            if value is None:
+                return False
+            if value + max(0.0, status_age) > limit:
+                return False
+        if self.detection_consecutive_errors is None or \
+                self.detection_consecutive_errors \
+                >= self.detection_max_consecutive_errors:
             return False
-        # Klatka starzeje się od chwili statusu, nie od teraz.
-        frame_age = self.detection_frame_age_s + max(0.0, status_age)
-        return frame_age <= self.detection_frame_max_age_s
+        return True
 
     # --- ocena -----------------------------------------------------------
     def localization_ok(self, now):
