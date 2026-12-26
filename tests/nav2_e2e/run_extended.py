@@ -29,6 +29,31 @@ from scenarios import (G1_SCENARIO_ORDER, NAV2_SCENARIO_ORDER,  # noqa: E402
                        min_geofence_gate_clearance, scenario_obstacles)
 
 
+def restart_drive_ramp(samples, requested_at):
+    """Check measured mock drive, allowing the initial deadband step."""
+    prior_t = requested_at
+    prior_w = 0.0
+    for stamp, received, v, w in samples:
+        if stamp < requested_at:
+            continue
+        dt = stamp - prior_t
+        if not (0 < dt <= 0.20 and 0 <= received - stamp <= 0.20
+                and math.isfinite(v) and math.isfinite(w)
+                and abs(v) <= 0.01 and -0.81 <= w <= 0.01):
+            return False
+        # The 0.40 rad/s deadband allows a first step to 0.40.
+        # Allow one 10 Hz publication interval to observe that step.
+        if abs(prior_w) <= 0.01:
+            if abs(w) > 0.501:
+                return False
+        elif abs(w - prior_w) > dt + 0.051:
+            return False
+        if w <= -0.5:
+            return True
+        prior_t, prior_w = stamp, w
+    return False
+
+
 def _jsonable(value):
     if isinstance(value, tuple):
         return [_jsonable(v) for v in value]
@@ -215,6 +240,7 @@ class Recorder:
         self.nav = (None, None)
         self.nav_t = None
         self.nav_history = []
+        self.drive_history = []
         self.cmd_t = None
         self.cmd_samples = []
         self.smoothed = (0.0, 0.0)
@@ -376,7 +402,7 @@ class Recorder:
     def _on_nav(self, msg):
         self.nav = (float(msg.linear.x), float(msg.angular.z))
         self.nav_t = self.now()
-        self.nav_history.append(self.nav)
+        self.nav_history.append((time.monotonic(), *self.nav))
 
     def _on_cmd(self, msg):
         self.cmd = (float(msg.linear.x), float(msg.angular.z))
@@ -460,6 +486,12 @@ class Recorder:
 
     def _on_drive_state(self, msg):
         self.drive_state = self._json(msg)
+        fields = [self.drive_state.get(k) for k in ("sample_monotonic_s", "v", "omega")]
+        if all(type(value) in (float, int) for value in fields):
+            stamp, v, w = fields
+        else:
+            stamp = v = w = math.nan
+        self.drive_history.append((stamp, time.monotonic(), v, w))
         self.drive_samples.append((self.now(), self._sample_zero(self.drive_state)))
         if (self.drive_state.get("sudden_ever_inserted") and
                 self.sudden_inserted_t is None):
@@ -579,7 +611,8 @@ class Recorder:
                     self.manager_timeouts += 1
                     print("[E2E] is_active timeout, repeating read only", flush=True)
                     continue
-                if future.result().success:
+                response = future.result()
+                if response is not None and response.success:
                     return True
                 next_check = self.now() + 0.5
                 self.wait_until(lambda: self.now() >= next_check, 0.6,
@@ -788,15 +821,25 @@ class Recorder:
         if not facts["held_after_stop"]:
             return
         index = len(self.nav_history)
+        drive_index = len(self.drive_history)
+        requested_at = time.monotonic()
         self.publish_mission({"action": "start", "waypoints": waypoints})
         facts["turn_after_restart"] = self.wait_until(turning, 20.0, "new turn")
-        samples = [w for v, w in self.nav_history[index:] if abs(w) > 1e-6]
+        timed_nav = [(t - requested_at, w)
+                     for t, _, w in self.nav_history[index:] if abs(w) > 1e-6]
+        samples = [w for _, w in timed_nav]
+        facts["restart_nav_timed"] = timed_nav[:8]
+        drive = self.drive_history[drive_index:]
+        facts["restart_drive_timed"] = [
+            (t - requested_at, received - requested_at, v, w)
+            for t, received, v, w in drive[:30]]
+        facts["fresh_drive_ramp"] = restart_drive_ramp(drive, requested_at)
         facts["restart_angular_samples"] = samples[:8]
         # Jazzy shim reset starts from zero, 1 rad/s² at 10 Hz.
         facts["fresh_ramp"] = bool(len(samples) >= 4 and -0.101 <= samples[0] < 0
                                    and all(abs(b-a) <= 0.101 for a, b in
                                            zip(samples, samples[1:4])))
-        if not facts["fresh_ramp"] or not facts["turn_after_restart"]:
+        if not all(facts[k] for k in ("fresh_ramp", "fresh_drive_ramp", "turn_after_restart")):
             return
         self.wait_until(lambda: self.mission_status.get("state") in
                         ("completed", "fault", "stopped"), 90.0, "completion")

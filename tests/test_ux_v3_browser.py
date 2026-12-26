@@ -10,6 +10,29 @@ PORT = 18083
 BASE = f"http://127.0.0.1:{PORT}"
 
 
+def expect_demo_frames(page, camera):
+    """Two distinct decoded blob URLs on the selected camera within 5 s."""
+    started = time.monotonic()
+    previous = ""
+    for frame in (1, 2):
+        remaining = 5000 - int((time.monotonic() - started) * 1000)
+        assert remaining > 0, (camera, frame)
+        handle = page.wait_for_function(
+            """([camera, previous]) => {
+                const imgs = document.querySelectorAll('.drive img.cam');
+                const img = imgs[0];
+                if (imgs.length !== 1 || img.dataset.demoCam !== camera ||
+                    !img.complete || !img.naturalWidth || !img.naturalHeight ||
+                    !img.currentSrc.startsWith('blob:') ||
+                    img.currentSrc !== img.src || img.currentSrc === previous)
+                    return false;
+                return img.currentSrc;
+            }""", arg=[str(camera), previous], timeout=remaining)
+        previous = handle.json_value()
+        handle.dispose()
+        print(f"DEMO K{camera} frame {frame}: {time.monotonic()-started:.3f}s")
+
+
 def screenshot_dir():
     """Katalog zrzutów (ustalenie 16): domyślnie tymczasowy, test nie
     pisze do repo. Odświeżenie docs/ui/ tylko jawnie:
@@ -324,20 +347,16 @@ def main():
             page = browser.new_page(viewport={"width": 1600, "height": 900})
             page.goto(BASE + "/"); page.wait_for_timeout(2500)
             assert "Pulpit" in page.inner_text("body")  # kiosk: Przegląd
-            page.click("#group-Jazda"); page.wait_for_timeout(1500)
+            page.click("#group-Jazda")
             assert page.locator(".drive img.cam").count() == 1
-            assert page.evaluate(
-                "() => document.querySelector('.drive img.cam')"
-                ".naturalWidth") > 0
+            expect_demo_frames(page, 1)
             assert page.locator(".drive canvas#map").count() == 1
             assert no_overflow(page)
             page.screenshot(path=str(out / "ux-v3-jazda-pc.png"))
             # wybór kamery K2
-            page.click("#cam-sel-2"); page.wait_for_timeout(1200)
+            page.click("#cam-sel-2")
             assert "Kamera 2" in page.inner_text(".drive")
-            assert page.evaluate(
-                "() => document.querySelector('.drive img.cam')"
-                ".naturalWidth") > 0
+            expect_demo_frames(page, 2)
             browser.close()
         print("ux v3 browser: OK (telefon Jazda/kamera/mapa/ruch/deadman/"
               "STOP-reset/alarm/widoki, desktop, zrzuty ux-v3-*.png)")

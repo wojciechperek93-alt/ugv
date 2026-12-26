@@ -127,7 +127,7 @@ def test_evaluate_all_scenarios():
         overrides = {}
         if scenario_id == "g1_turn_stop":
             overrides.update(turn_interrupted=True, stop_confirmed=True,
-                             held_after_stop=True, fresh_ramp=True,
+                             held_after_stop=True, fresh_ramp=True, fresh_drive_ramp=True,
                              turn_after_restart=True, action_canceled_count=1)
             for key in overrides:
                 bad = dict(overrides, **{key: False})
@@ -365,7 +365,20 @@ def test_keepout_mask_and_trigger_pose():
     assert "before_y.append(self.dynamic_inserted_pose[1])" in runner
 
 
+def test_restart_drive_ramp():
+    from run_extended import restart_drive_ramp
+    ramp = [(0.05, 0.06, 0., 0.), (0.15, 0.16, 0., -0.4),
+            (0.25, 0.26, 0., -0.5)]
+    assert restart_drive_ramp(ramp, 0.)
+    assert not restart_drive_ramp(ramp[:1] + [(0.15, 0.16, 0., -0.8)], 0.)
+    assert not restart_drive_ramp(ramp[:2], 0.)
+    assert not restart_drive_ramp(ramp[:1] + [(0.38, 0.39, 0., -0.5)], 0.)
+    assert not restart_drive_ramp(ramp[:1] + [(0.15, 0.45, 0., -0.5)], 0.)
+    assert not restart_drive_ramp(ramp[:1] + [(0.15, 0.16, 0.2, -0.5)], 0.)
+
+
 if __name__ == "__main__":
+    test_restart_drive_ramp()
     test_lifecycle_ready_requires_complete_set()
     test_raycast_matches_static_geometry()
     test_clearances()
