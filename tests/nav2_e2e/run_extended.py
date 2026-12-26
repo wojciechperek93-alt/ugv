@@ -231,6 +231,9 @@ class Recorder:
         self.bridge_gate_ok_seen = False
         self.battery_percentage = None
         self.drive_state = {}
+        self.drive_samples = []
+        self.healthy_statuses = set()
+        self.replay_received = 0
         self.scenario_events = []
         self.sudden_inserted_t = None
         self.sudden_cleared_t = None
@@ -433,6 +436,7 @@ class Recorder:
 
     def _on_drive_state(self, msg):
         self.drive_state = self._json(msg)
+        self.drive_samples.append((self.now(), self._sample_zero(self.drive_state)))
         if (self.drive_state.get("sudden_ever_inserted") and
                 self.sudden_inserted_t is None):
             self.sudden_inserted_t = self.now()
@@ -488,6 +492,13 @@ class Recorder:
             return
         self.detection_count += 1
         self.detection_last = data
+        if data.get("healthy") is True and data.get("detection") == "ready":
+            payload = json.dumps(data, sort_keys=True)
+            if self.telemetry_state.get("detection_mode") == "replay":
+                if payload in self.healthy_statuses:
+                    self.replay_received += 1
+            else:
+                self.healthy_statuses.add(payload)
         session = data.get("session_id")
         if isinstance(session, str) and session \
                 and session not in self.detection_sessions:
@@ -576,10 +587,27 @@ class Recorder:
         return (self.pose is not None and self.pose["x"] >= 0.5 and
                 abs(float(self.drive_state.get("v") or 0.0)) > 0.03)
 
+    @staticmethod
+    def _sample_zero(data):
+        return all(type(data.get(k)) in (int, float)
+                   and abs(data[k]) <= 0.01 for k in ("v", "omega"))
+
     def _drive_zero(self):
-        return (abs(float(self.drive_state.get("v") or 0.0)) <= 0.01
-                and abs(float(self.drive_state.get("omega") or 0.0))
-                <= 0.01)
+        # Synthetic drive publishes at 10 Hz. Missing data is not a stop.
+        return bool(self.drive_samples and self.drive_samples[-1][1]
+                    and 0 <= self.now() - self.drive_samples[-1][0] <= 0.5)
+
+    def _stationary_window(self, start):
+        previous = start
+        seen = False
+        for t, stopped in self.drive_samples:
+            if t < start:
+                continue
+            if not stopped or t - previous > 0.5:
+                return False
+            previous = t
+            seen = True
+        return seen and self._drive_zero()
 
     def _observe_no_resume(self, seconds, expected_state):
         """Okno obserwacji: stan bez zmian, brak ruchu i napedu."""
@@ -594,7 +622,8 @@ class Recorder:
              for s in after] + [0.0])
         return bool(
             self.mission_status.get("state") == expected_state
-            and displacement <= 0.03 and self._drive_zero()), \
+            and after and displacement <= 0.03
+            and self._stationary_window(start_t)), \
             round(displacement, 4)
 
     def run(self):
@@ -685,8 +714,8 @@ class Recorder:
             and self.mission_status.get("blocked_reason")
             == "operator_link_lost",
             20.0, "paused/operator_link_lost po zaniku heartbeat")
-        self.wait_until(self._drive_zero, 10.0,
-                        "zerowy naped po pauzie heartbeat")
+        facts["drive_stop_observed"] = self.wait_until(
+            self._drive_zero, 10.0, "zerowy naped po pauzie heartbeat")
         facts["pose_after_heartbeat_loss"] = dict(self.pose or {})
         # Powrot danych: lacze wraca, misja NIE wznawia sie sama.
         self.publish_telemetry(heartbeat_mode="on")
@@ -732,8 +761,8 @@ class Recorder:
         facts["stopped_after_detection_loss"] = self.wait_until(
             lambda: self.mission_status.get("state") == "stopped",
             20.0, "stopped po utracie detekcji")
-        self.wait_until(self._drive_zero, 10.0,
-                        "zerowy naped po utracie detekcji")
+        facts["drive_stop_observed"] = self.wait_until(
+            self._drive_zero, 10.0, "zerowy naped po utracie detekcji")
         facts["pose_after_detection_loss"] = dict(self.pose or {})
         # Zanik statusu, potem zalegla wiadomosc (replay zamrozonej
         # zdrowej ramki): bramka ma zostac zamknieta, misja stopped.
@@ -753,6 +782,7 @@ class Recorder:
         facts["gate_open_during_replay_first_s"] = (
             gate_open_during_replay[0]
             if gate_open_during_replay else None)
+        facts["replay_received"] = self.replay_received
         facts["replay_did_not_reopen_gate"] = bool(
             not gate_open_during_replay
             and self.mission_status.get("state") == "stopped"
@@ -909,8 +939,7 @@ class Recorder:
         facts["no_auto_resume"] = bool(
             self.mission_status.get("state") == "paused" and
             displacement <= 0.03 and
-            abs(float(self.drive_state.get("v") or 0.0)) <= 0.01 and
-            abs(float(self.drive_state.get("omega") or 0.0)) <= 0.01)
+            self._drive_zero())
 
     def _facts(self, facts):
         trace = [s for s in self.trace
@@ -1069,13 +1098,12 @@ class Recorder:
         facts["final_drive_omega"] = self.drive_state.get("omega")
         facts["final_bridge_frame"] = bridge_frame
         facts["final_cmd_zero"] = bool(
-            abs(float(self.drive_state.get("v") or 0.0)) <= 0.01 and
-            abs(float(self.drive_state.get("omega") or 0.0)) <= 0.01 and
+            self._drive_zero() and
             ((abs(self.cmd[0]) <= 0.001 and abs(self.cmd[1]) <= 0.001) or
              (cmd_age is not None and cmd_age > 1.0)) and
             (bridge_frame.get("stop") == 1 or
-             (abs(float(bridge_frame.get("throttle") or 0.0)) <= 0.001 and
-              abs(float(bridge_frame.get("steer") or 0.0)) <= 0.001)))
+             all(type(bridge_frame.get(k)) in (float, int)
+                 and abs(bridge_frame[k]) <= 0.001 for k in ("throttle", "steer"))))
         # G1.5: dowod telemetrii w kazdym scenariuszu (logi/fakty).
         facts.update({
             "heartbeat_seen": self.heartbeat_count > 0,

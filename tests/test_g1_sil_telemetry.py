@@ -168,6 +168,7 @@ def _g1_facts(**overrides):
         "operator_link_ok_seen": True,
         "mission_state": "completed", "final_cmd_zero": True,
         "action_succeeded_count": 1, "final_distance_m": 0.2,
+        "drive_stop_observed": True, "replay_received": 1,
         "fault_injected_while_moving": True,
         "paused_after_heartbeat_loss": True,
         "operator_link_lost_seen": True,
@@ -229,7 +230,44 @@ def test_harness_wiring():
     assert "g1_detection_loss" in runner
 
 
+def test_stop_evidence():
+    from run_extended import Recorder
+    recorder = Recorder.__new__(Recorder)
+    recorder.now = lambda: 1.
+    recorder.drive_samples = []
+    assert not recorder._drive_zero()
+    for data in ({}, {"v": 0}, {"v": False, "omega": 0},
+                 {"v": 0, "omega": float("nan")}, {"v": 0, "omega": 1}):
+        assert not recorder._sample_zero(data)
+    assert recorder._sample_zero({"v": 0, "omega": 0.})
+    recorder.drive_samples = [(.1, True)]
+    assert not recorder._drive_zero()
+    recorder.drive_samples += [(.9, True)]
+    assert not recorder._stationary_window(0.)
+    recorder.drive_samples.insert(1, (.5, False))
+    assert not recorder._stationary_window(0.)
+    recorder.drive_samples[1] = (.5, True)
+    assert recorder._stationary_window(0.)
+    from types import SimpleNamespace
+    recorder.detection_count = recorder.replay_received = 0
+    recorder.detection_sessions = []
+    recorder.healthy_statuses = set()
+    recorder.telemetry_state = {"detection_mode": "healthy"}
+    detector = DetectionTelemetry()
+    original = SimpleNamespace(data=json.dumps(detector.next_payload(100)))
+    recorder._on_detection_status(original)
+    recorder.telemetry_state["detection_mode"] = "replay"
+    recorder._on_detection_status(SimpleNamespace(data=json.dumps(detector.next_payload(200))))
+    assert recorder.replay_received == 0
+    recorder._on_detection_status(original)
+    assert recorder.replay_received == 1
+    for name in ("g1_heartbeat_loss", "g1_detection_loss"):
+        assert not evaluate_scenario(name, _g1_facts(drive_stop_observed=False))[0]
+    assert not evaluate_scenario("g1_detection_loss", _g1_facts(replay_received=0))[0]
+
+
 if __name__ == "__main__":
+    test_stop_evidence()
     test_heartbeat_contract()
     test_detection_contract()
     test_detection_message_freshness_when_available()

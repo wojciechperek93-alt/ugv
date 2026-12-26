@@ -503,6 +503,8 @@ def evaluate_scenario(scenario_id, facts):
                  "wariant negatywny doszedl do STOP collision_monitor "
                  "zamiast bounded abort przed strefa STOP")
     elif scenario_id == "g1_heartbeat_loss":
+        _require(reasons, facts.get("drive_stop_observed") is True,
+                 "brak potwierdzenia postoju przed przywroceniem danych")
         _require(reasons, facts.get("fault_injected_while_moving"),
                  "zanik heartbeat nie zostal wstrzykniety w ruchu")
         _require(reasons, facts.get("operator_link_lost_seen"),
@@ -518,6 +520,10 @@ def evaluate_scenario(scenario_id, facts):
         _require(reasons, facts.get("resumed_after_explicit_resume"),
                  "misja nie wznowila sie po jawnej komendzie resume")
     elif scenario_id == "g1_detection_loss":
+        _require(reasons, facts.get("replay_received", 0) > 0,
+                 "brak dowodu odbioru powtorzonej zdrowej ramki")
+        _require(reasons, facts.get("drive_stop_observed") is True,
+                 "brak potwierdzenia postoju przed przywroceniem danych")
         _require(reasons, facts.get("fault_injected_while_moving"),
                  "utrata detekcji nie zostala wstrzyknieta w ruchu")
         _require(reasons, facts.get("detection_gate_closed_seen"),
