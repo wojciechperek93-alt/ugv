@@ -13,6 +13,7 @@ source), status: /ugv/detection_status (JSON). Bez uzbrojenia/konfrontacji.
 import json
 import os
 import time
+import uuid
 
 import rclpy
 from rclpy.node import Node
@@ -53,6 +54,8 @@ class DetectionNode(Node):
         self.last_error = None
         # P0-B: trzy czasy niezaleznie, fail-closed.
         self.health = DetectionHealth()
+        self.session_id = uuid.uuid4().hex
+        self.status_seq = 0
         self.detector, self.status, self.reason = self._make_detector()
         self.pub_events = self.create_publisher(String, "/ugv/events", 10)
         self.pub_status = self.create_publisher(
@@ -174,6 +177,8 @@ class DetectionNode(Node):
             self.events_published += 1
 
     def publish_status(self):
+        stamp_ns = self.get_clock().now().nanoseconds
+        self.status_seq += 1
         snap = self.health.snapshot(time.monotonic())
         status = self.status
         reason = self.reason
@@ -184,6 +189,8 @@ class DetectionNode(Node):
             reason = "detekcja niesprawna: " + ",".join(snap["reasons"])
         self.pub_status.publish(String(data=json.dumps({
             "detection": status, "reason": reason,
+            "status_stamp_ns": stamp_ns, "status_seq": self.status_seq,
+            "session_id": self.session_id,
             "image_topic": self.image_topic,
             "frames_received": self.frames_received,
             "last_frame_age_s": snap["receive_age_s"],

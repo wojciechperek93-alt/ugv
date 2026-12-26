@@ -216,6 +216,9 @@ class SafetyGates:
             detection_inference_max_age_s)
         self.detection_max_consecutive_errors = int(
             detection_max_consecutive_errors)
+        self._detector_session = None
+        self._retired_detectors = set()
+        self._detector_seq = self._detector_stamp_ns = 0
         self.detection_status = None; self.detection_status_t = None
         self.detection_frame_age_s = None
         self.detection_capture_age_s = None
@@ -539,6 +542,38 @@ class SafetyGates:
         return True
 
     # --- pokrycie detekcji osoba/zwierzę (Codex 04) ----------------------
+    def update_detection_message(self, data, now, ros_now_ns):
+        """Age at publication plus transit time. Never refresh a repeated sample."""
+        def reject():
+            return self.update_detection_coverage(None, now)
+
+        if not isinstance(data, dict):
+            return reject()
+        stamp = data.get("status_stamp_ns")
+        seq = data.get("status_seq")
+        session = data.get("session_id")
+        if (type(stamp) is not int or type(seq) is not int or seq <= 0
+                or not isinstance(session, str) or not session
+                or session in self._retired_detectors
+                or not self._detector_stamp_ns < stamp <= ros_now_ns
+                or ros_now_ns - stamp > self.detection_status_max_age_s * 1e9):
+            return reject()
+        if session == self._detector_session:
+            if seq <= self._detector_seq:
+                return reject()
+        elif self._detector_session is not None:
+            self._retired_detectors.add(self._detector_session)
+        self._detector_session = session
+        self._detector_stamp_ns = stamp
+        self._detector_seq = seq
+        transit = (ros_now_ns - stamp) / 1e9
+        return self.update_detection_coverage(
+            data.get("detection"), now - transit,
+            last_frame_age_s=data.get("last_frame_age_s"),
+            capture_age_s=data.get("capture_age_s"),
+            inference_age_s=data.get("inference_age_s"),
+            consecutive_errors=data.get("consecutive_errors")) and self.detection_ok(now)
+
     def update_detection_coverage(self, status, now,
                                   last_frame_age_s=None,
                                   capture_age_s=None,
