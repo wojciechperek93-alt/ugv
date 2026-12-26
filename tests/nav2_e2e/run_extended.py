@@ -242,6 +242,8 @@ class Recorder:
         self.dynamic_inserted_t = None
         self.dynamic_inserted_count = 0
         self.dynamic_inserted_pose = None
+        from sensor_start import StartupWindow
+        self.startup = StartupWindow()
         self.scan_count = 0
         self.scan_min = None
         self.scan_nonmax = 0
@@ -320,7 +322,13 @@ class Recorder:
         return bool(predicate())
 
     # --- callbacki ---------------------------------------------------------
+    def _observe_stamp(self, topic, msg):
+        stamp = msg.header.stamp
+        self.startup.observe(topic, stamp.sec * 10**9 + stamp.nanosec,
+                             self.node.get_clock().now().nanoseconds)
+
     def _on_odom(self, msg):
+        self._observe_stamp('odom', msg)
         p = msg.pose.pose
         yaw = math.atan2(
             2.0 * (p.orientation.w * p.orientation.z +
@@ -387,6 +395,7 @@ class Recorder:
         ranges = [float(v) for v in msg.ranges if math.isfinite(v)]
         if not ranges:
             return
+        self._observe_stamp('scan', msg)
         self.scan_count += 1
         self.scan_total += len(ranges)
         self.scan_nonmax += sum(
@@ -570,6 +579,7 @@ class Recorder:
 
     def gates_ready(self):
         return (
+            self.startup.ready(self.node.get_clock().now().nanoseconds) and
             self.pose is not None and self.scan_count > 0 and
             self.mission_status.get("state") == "idle" and
             self.safety_gate.get("ok") is True and
@@ -661,6 +671,7 @@ class Recorder:
         self.wait_until(
             lambda: self.mission_cmd_pub.get_subscription_count() > 0,
             10.0, "subskrybent /ugv/mission_cmd")
+        self.startup.reset()
         gates_ok = self.wait_until(self.gates_ready, 60.0,
                                    "bramki RC/AUTO/energii/geofence")
         facts["gates_ready_before_start"] = gates_ok
