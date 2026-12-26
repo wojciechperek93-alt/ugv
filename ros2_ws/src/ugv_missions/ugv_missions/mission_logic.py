@@ -17,6 +17,7 @@ Węzeł ROS wykonuje akcje z drain_actions():
   {"action": "stop", "reason": str}          # zerowy cmd_vel + zdarzenie
   {"action": "event", "kind": str, "msg": str}
 """
+import json
 import math
 import time
 from enum import Enum
@@ -56,15 +57,47 @@ def yaw_to_quaternion(yaw):
     return (0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
 
 
+def parse_link_status(raw):
+    """Ramka /ugv/link_status -> (esp_ok, operator_ok) albo None.
+
+    Nowy kontrakt mostu (Codex 10): JSON {"esp_ok":bool,"operator_ok":bool}.
+    Legacy "lost" = obie strony stracone; legacy "ok" dowodzi tylko
+    ESP/USB, więc operator jest nieznany = False (fail-closed).
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.lower() == "lost":
+        return (False, False)
+    if text.lower() == "ok":
+        return (True, False)
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) \
+            or not isinstance(data.get("esp_ok"), bool) \
+            or not isinstance(data.get("operator_ok"), bool):
+        return None
+    return (data["esp_ok"], data["operator_ok"])
+
+
 class Mission:
-    def __init__(self, waypoints, gates=None, require_gates=False):
+    def __init__(self, waypoints, gates=None, require_gates=False,
+                 require_operator_link=False):
         self.gates = gates
         self.require_gates = require_gates
         self.waypoints = [normalize_waypoint(w) for w in waypoints]
         self.index = 0
         self.state = State.IDLE
         self.log = []  # (zdarzenie, szczegoly) — log zdarzeń misji
-        self.link_ok = True
+        # Codex 10: ESP/USB i operator/WAN osobno. Węzeł misji ustawia
+        # require_operator_link=True: start/resume wymagają świeżego
+        # heartbeat panelu, jego utrata pauzuje AUTO. Domyślnie False
+        # tylko dla czystych testów logiki bez kanału heartbeat.
+        self.require_operator_link = require_operator_link
+        self.esp_link_ok = True
+        self.operator_link_ok = not require_operator_link
         self.obstacle_present = False
         self.blocked_reason = None  # "link_lost" | "obstacle" | "paused" | ...
         self.goal_active = False    # cel Nav2 wysłany i bez wyniku
@@ -82,6 +115,11 @@ class Mission:
         """Akcje dla węzła ROS od ostatniego wywołania (i wyczyść kolejkę)."""
         out, self._actions = self._actions, []
         return out
+
+    @property
+    def link_ok(self):
+        return self.esp_link_ok and (self.operator_link_ok
+                                      or not self.require_operator_link)
 
     @property
     def current(self):
@@ -179,17 +217,45 @@ class Mission:
         return False
 
     def link_lost(self):
-        self.link_ok = False
+        """Utrata ESP/USB (telemetria), niezależna od operatora."""
+        self.esp_link_ok = False
         if self.state in (State.RUNNING, State.PAUSED):
             self.state = State.PAUSED; self.blocked_reason = "link_lost"
             self._log("link_lost_pause"); self._cancel_and_stop("link_lost")
             self._act("event", kind="link_lost",
-                      msg="Utrata łączności: misja wstrzymana, cel anulowany")
+                      msg="Utrata łączności ESP32: misja wstrzymana, "
+                          "cel anulowany")
         return self.state
 
     def link_restored(self):
-        self.link_ok = True
+        self.esp_link_ok = True
         self._log("link_restored_no_auto_resume")  # bez samoczynnego wznowienia
+        if self.state is State.PAUSED \
+                and self.blocked_reason == "link_lost" \
+                and not self.operator_link_ok:
+            self.blocked_reason = "operator_link_lost"
+        return self.state
+
+    def operator_link_lost(self):
+        """Utrata heartbeat panelu/WAN: pauza AUTO (D2), RC ręczne działa."""
+        self.operator_link_ok = False
+        if self.state in (State.RUNNING, State.PAUSED):
+            self.state = State.PAUSED
+            self.blocked_reason = "operator_link_lost"
+            self._log("operator_link_lost_pause")
+            self._cancel_and_stop("operator_link_lost")
+            self._act("event", kind="operator_link_lost",
+                      msg="Utrata panelu operatora/WAN: AUTO wstrzymane, "
+                          "cel anulowany (RC ręczne bez zmian)")
+        return self.state
+
+    def operator_link_restored(self):
+        self.operator_link_ok = True
+        self._log("operator_link_restored_no_auto_resume")
+        if self.state is State.PAUSED \
+                and self.blocked_reason == "operator_link_lost" \
+                and not self.esp_link_ok:
+            self.blocked_reason = "link_lost"
         return self.state
 
     def obstacle(self):

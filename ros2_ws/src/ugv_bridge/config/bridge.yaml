@@ -11,6 +11,9 @@ ugv_bridge:
     sign_rr: 1
     cmd_timeout: 0.4            # s; potem jawny stop=1 do ESP32
     teleop_timeout: 0.5         # s; priorytet /cmd_vel_teleop nad /cmd_vel
+    operator_heartbeat_timeout_s: 10.0  # Codex 10: brak heartbeat panelu
+                                # (GET /api/status co ~1 s) dłużej = utrata
+                                # operatora/WAN, misja pauzuje AUTO
     # Po zaniku teleopa zatrzask STOP (bez powrotu do Nav2) do nowego
     # polecenia teleop albo nowej sesji Nav2 po przerwie w publikacji.
     battery_profile: "10S"      # obecne pakiety hoverboard; po montażu

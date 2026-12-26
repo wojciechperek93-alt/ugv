@@ -3,7 +3,8 @@
 Komendy operatora: /ugv/mission_cmd (std_msgs/String JSON
 {"action":"start|pause|resume|stop|cancel|waypoints|obstacle|
 obstacle_cleared","waypoints":[[x,y,yaw],...]}; plain-text też działa).
-Łączność: /ugv/link_status (lost|ok). Przeszkoda też z /ugv/events
+Łączność: /ugv/link_status JSON {esp_ok, operator_ok} (Codex 10:
+ESP/USB i panel/WAN osobno; legacy ok/lost też parsowane). Przeszkoda też z /ugv/events
 (JSON {"type": "obstacle"} — np. przyszły radar mmWave).
 Status: /ugv/mission_status (JSON), zdarzenia: /ugv/events (JSON
 {"type": kind, "msg": ...}: mission_started/mission_done/link_lost/
@@ -34,7 +35,8 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
 from .mission_logic import (LinkWatchdog, Mission, NavResult, State,
-                            goal_response_action, yaw_to_quaternion)
+                            goal_response_action, parse_link_status,
+                            yaw_to_quaternion)
 from .safety_gates import Geofence, SafetyGates, effective_require_gates
 
 _GOAL_STATUS = {
@@ -55,6 +57,9 @@ class MissionNode(Node):
         self.declare_parameter("nav_server_wait_s", 60.0)
         # timeout pojedynczego celu; 0 = wyłączony (TBD wg terenu)
         self.declare_parameter("goal_timeout_s", 0.0)
+        # Codex 10/D2: AUTO wymaga świeżego heartbeat panelu; timeout
+        # mierzy most (operator_heartbeat_timeout_s), tu polityka pauzy.
+        self.declare_parameter("require_operator_link", True)
         # Bramki M3/Q3: w REAL niewyłączalne (require_gates=false jest
         # ignorowane poza symulacją use_sim_time=true), AUTO fail-closed.
         self.declare_parameter("require_gates", True)
@@ -101,11 +106,16 @@ class MissionNode(Node):
         try:
             self.mission = Mission(
                 wps, gates=self.gates,
-                require_gates=self._require_gates)
+                require_gates=self._require_gates,
+                require_operator_link=bool(
+                    self.get_parameter("require_operator_link").value))
         except ValueError as exc:
             self.get_logger().error(f"waypoints: {exc}")
-            self.mission = Mission([], gates=self.gates,
-                                   require_gates=self.mission_require_gates())
+            self.mission = Mission(
+                [], gates=self.gates,
+                require_gates=self.mission_require_gates(),
+                require_operator_link=bool(
+                    self.get_parameter("require_operator_link").value))
         self._nav = ActionClient(
             self, NavigateToPose,
             str(self.get_parameter("nav_action_name").value))
@@ -259,13 +269,23 @@ class MissionNode(Node):
             self._watchdog.feed(time.monotonic())
 
     def on_link(self, msg):
-        data = msg.data.strip().lower()
-        if data == "lost":
-            self.mission.link_lost()       # cancel + STOP, PAUSED
-        elif data == "ok":
-            self.mission.link_restored()   # bez auto-resume
-        else:
+        parsed = parse_link_status(msg.data)
+        if parsed is None:
+            self.get_logger().warn(
+                f"/ugv/link_status: odrzucona ramka {msg.data!r}",
+                throttle_duration_sec=5.0)
             return
+        esp_ok, operator_ok = parsed
+        # Każda strona osobno; utrata dowolnej pauzuje AUTO (cancel+STOP),
+        # powrót nie wznawia samoczynnie.
+        if esp_ok:
+            self.mission.link_restored()
+        else:
+            self.mission.link_lost()
+        if operator_ok:
+            self.mission.operator_link_restored()
+        else:
+            self.mission.operator_link_lost()
         self._execute_actions()
         self.publish_status()
 
@@ -493,7 +513,9 @@ class MissionNode(Node):
             "state": m.state.value, "waypoint_index": m.index,
             "waypoints_total": len(m.waypoints),
             "current": m.current, "blocked_reason": m.blocked_reason,
-            "link_ok": m.link_ok, "obstacle_present": m.obstacle_present,
+            "link_ok": m.link_ok, "esp_link_ok": m.esp_link_ok,
+            "operator_link_ok": m.operator_link_ok,
+            "obstacle_present": m.obstacle_present,
             "goal_active": self._goal_handle is not None
                            or self._pending_goal is not None,
             "cancel_pending": self._cancel_pending,

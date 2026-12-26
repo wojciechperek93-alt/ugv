@@ -203,6 +203,107 @@ def auto_ready(tel, tel_age, source):
     return stop_reason(tel, tel_age, source) is None
 
 
+# --- Codex 10: łączność operatora (WAN/panel) osobno od USB ESP32 ---
+# Panel publikuje heartbeat tylko na podstawie rzeczywistych żądań
+# przeglądarki operatora (GET /api/status co ~1 s); utrata WAN zatrzymuje
+# heartbeat mimo sprawnego USB/LAN i procesu panelu na SBC. Most mierzy
+# wiek heartbeat i publikuje rozróżniony link_status; misja po timeoutcie
+# pauzuje AUTO (D2). Ręczne RC jest niezależne i może kontynuować.
+OPERATOR_HEARTBEAT_TIMEOUT_S = 10.0
+
+
+def parse_operator_heartbeat(raw):
+    """Ścisła ramka /ugv/operator_heartbeat albo None.
+
+    {"source":"operator_panel","session_id":str,"seq":int,"ts":liczba};
+    wiek liczy most od odbioru (zegar panelu nie jest dowodem świeżości).
+    """
+    if not isinstance(raw, str):
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("source") != "operator_panel":
+        return None
+    session = data.get("session_id")
+    if not isinstance(session, str) or not 8 <= len(session) <= 64 \
+            or not all(c.isalnum() or c in "-_" for c in session):
+        return None
+    seq = data.get("seq")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        return None
+    ts = data.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) \
+            or not math.isfinite(ts):
+        return None
+    return {"session_id": session, "seq": seq, "ts": float(ts)}
+
+
+class OperatorLink:
+    """Świeżość heartbeat panelu z ochroną przed replay/starą sesją.
+
+    Ta sama sesja: seq musi rosnąć. Nowa sesja (restart panelu) jest
+    przyjmowana, ale powrót do wcześniej widzianej sesji jest odrzucany —
+    odtworzona stara ramka nie udaje żywego operatora.
+    """
+
+    def __init__(self, timeout_s=OPERATOR_HEARTBEAT_TIMEOUT_S):
+        self.timeout_s = float(timeout_s) if isinstance(
+            timeout_s, (int, float)) and not isinstance(timeout_s, bool) \
+            and math.isfinite(timeout_s) and timeout_s > 0 \
+            else OPERATOR_HEARTBEAT_TIMEOUT_S
+        self._last_t = None
+        self._session = None
+        self._seq = -1
+        self._seen_sessions = []
+
+    def feed(self, raw, now):
+        beat = parse_operator_heartbeat(raw)
+        if beat is None:
+            return False
+        if beat["session_id"] == self._session:
+            if beat["seq"] <= self._seq:
+                return False  # replay / ramka spoza kolejności
+        elif beat["session_id"] in self._seen_sessions:
+            return False  # stara sesja po restarcie panelu
+        else:
+            self._seen_sessions.append(beat["session_id"])
+            del self._seen_sessions[:-32]
+            self._session = beat["session_id"]
+        self._seq = beat["seq"]
+        self._last_t = now
+        return True
+
+    def age_s(self, now):
+        return None if self._last_t is None else max(0.0, now - self._last_t)
+
+    def ok(self, now):
+        age = self.age_s(now)
+        return age is not None and age <= self.timeout_s
+
+
+def link_status_payload(esp_ok, operator_ok, operator_age_s=None,
+                        timeout_s=OPERATOR_HEARTBEAT_TIMEOUT_S):
+    """Rozróżniony status łącza: ESP/USB vs operator/WAN (Codex 10)."""
+    esp_ok, operator_ok = bool(esp_ok), bool(operator_ok)
+    if esp_ok and operator_ok:
+        reason = "ok"
+    elif not esp_ok and not operator_ok:
+        reason = "esp_and_operator_lost"
+    elif not esp_ok:
+        reason = "esp_lost"
+    else:
+        reason = "operator_lost"
+    return {"ok": esp_ok and operator_ok, "esp_ok": esp_ok,
+            "operator_ok": operator_ok, "reason": reason,
+            "operator_heartbeat_age_s": (
+                round(operator_age_s, 2)
+                if isinstance(operator_age_s, (int, float))
+                and math.isfinite(operator_age_s) else None),
+            "operator_heartbeat_timeout_s": float(timeout_s)}
+
+
 # Profile pakietu: (napięcie puste, pełne, wiarygodne min, wiarygodne max).
 # 10S = obecne pakiety hoverboard, 12S = docelowy pakiet. Procent tylko
 # dla znanego profilu i wiarygodnego napięcia; inaczej None (brak danych,
@@ -568,6 +669,10 @@ class UgvBridge(Node):
         # brak/nieświeży stan = niezerowe komendy SBC (/cmd_vel
         # i /cmd_vel_teleop) zablokowane; zero/STOP zawsze przechodzą.
         self.declare_parameter("auto_gate_timeout_s", AUTO_GATE_TIMEOUT_S)
+        # Codex 10: brak heartbeat panelu dłużej niż ten czas = utrata
+        # operatora/WAN (misja pauzuje AUTO; RC ręczne bez zmian).
+        self.declare_parameter("operator_heartbeat_timeout_s",
+                               OPERATOR_HEARTBEAT_TIMEOUT_S)
         for w in ("fl", "fr", "rl", "rr"):
             self.declare_parameter(f"sign_{w}", 1)  # kalibracja znaku RPM koła
         
@@ -596,6 +701,8 @@ class UgvBridge(Node):
             gate_timeout if isinstance(gate_timeout, (int, float))
             and math.isfinite(gate_timeout) and gate_timeout > 0
             else AUTO_GATE_TIMEOUT_S)
+        self.operator_link = OperatorLink(
+            self.get_parameter("operator_heartbeat_timeout_s").value)
         self.last_tel = None; self.last_tel_time = 0.0
         self.source = "stop"
         self.x = self.y = self.yaw = 0.0
@@ -608,6 +715,8 @@ class UgvBridge(Node):
                                  self.on_stop_cmd, 10)
         self.create_subscription(String, "/ugv/safety_gate",
                                  self.on_auto_gate, 10)
+        self.create_subscription(String, "/ugv/operator_heartbeat",
+                                 self.on_operator_heartbeat, 10)
         self.status_pub = self.create_publisher(String, "/ugv/status", 10)
         self.link_pub = self.create_publisher(String, "/ugv/link_status", 10)
         self._link_state = None
@@ -695,6 +804,12 @@ class UgvBridge(Node):
         self.teleop = None; self.teleop_time = 0.0
         self.teleop_stop = False
 
+    def on_operator_heartbeat(self, msg):
+        if not self.operator_link.feed(msg.data, time.monotonic()):
+            self.get_logger().warn(
+                "/ugv/operator_heartbeat: odrzucona ramka "
+                "(zła/replay/stara sesja)", throttle_duration_sec=5.0)
+
     def publish_status(self):
         age = time.monotonic() - self.last_tel_time if self.last_tel else 999
         tel = self.last_tel
@@ -723,17 +838,31 @@ class UgvBridge(Node):
                 time.monotonic()), 2)
                 if self.auto_gate.age_s(time.monotonic()) is not None
                 else None),
+            "esp_link_ok": bool(fresh_valid),
+            "operator_link_ok": bool(
+                self.operator_link.ok(time.monotonic())),
+            "operator_heartbeat_age_s": (
+                round(self.operator_link.age_s(time.monotonic()), 2)
+                if self.operator_link.age_s(time.monotonic()) is not None
+                else None),
+            "operator_heartbeat_timeout_s": self.operator_link.timeout_s,
             "battery_profile": str(
                 self.get_parameter("battery_profile").value),
         }
+        # Watchdog łączności (Codex 10): ESP/USB i operator/WAN osobno.
+        # Publikowany cyklicznie z publish_status (0,5 s); mission_node
+        # przy ok=false (dowolna strona) anuluje cel, pauzuje AUTO
+        # i zatrzaskuje STOP, z rozróżnioną przyczyną.
+        payload = link_status_payload(
+            fresh_valid, self.operator_link.ok(time.monotonic()),
+            operator_age_s=self.operator_link.age_s(time.monotonic()),
+            timeout_s=self.operator_link.timeout_s)
+        status["link_ok"] = payload["ok"]
+        status["link_reason"] = payload["reason"]
+        self._link_state = payload["reason"]
         msg = String(); msg.data = json.dumps(status)
         self.status_pub.publish(msg)
-        # Watchdog łączności: świeża ważna telemetria ESP32 = ok, inaczej
-        # lost. Publikowany cyklicznie z publish_status (0,5 s), nie ręcznie;
-        # mission_node na "lost" anuluje cel i zatrzaskuje STOP.
-        link = "ok" if fresh_valid else "lost"
-        self._link_state = link
-        lmsg = String(); lmsg.data = link
+        lmsg = String(); lmsg.data = json.dumps(payload)
         self.link_pub.publish(lmsg)
         diag = DiagnosticArray()
         diag.header.stamp = self.get_clock().now().to_msg()
