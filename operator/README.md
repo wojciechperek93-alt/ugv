@@ -71,9 +71,14 @@ deklarowane jako sukces.
   DOM, ukrycie/zamknięcie strony, utrata połączenia i błąd fetch
   czyszczą timer i wysyłają zero. Po stronie serwera/mostu komenda
   wygasa po 0,4 s bez odświeżenia.
-- Jawny STOP: publikacja zera teleop + `/ugv/stop_cmd {"stop": true}` +
-  pauza misji oraz zatrzask po stronie panelu/adaptera (teleop i start
-  misji blokowane lokalnie). Odpowiedź: 200 = status potwierdził
+- STOP panelu (przycisk „⛔ STOP panelu”): publikacja zera teleop +
+  `/ugv/stop_cmd {"stop": true}` + pauza misji oraz zatrzask po stronie
+  panelu/adaptera (teleop i start misji blokowane lokalnie). **To stop
+  programowy przez sieć, nie E-STOP:** nie zastępuje fizycznego E-STOP
+  (grzybek, osobna bramka sprzętowa), **nie zatrzymuje jazdy RC
+  w MANUAL** (firmware czyta wtedy RC, `sbcStop` działa w AUTO)
+  i bez łączności panel–pojazd nie działa wcale. W zagrożeniu: CH3
+  albo grzybek. Odpowiedź: 200 = status potwierdził
   zatrzymanie, 202 = opublikowano, oczekiwanie na potwierdzenie
   w `/ugv/status` (source=stop / ESTOP / stop_reason, prędkość ~0),
   503 = nieopublikowano (zatrzask panelu i tak ustawiony).
