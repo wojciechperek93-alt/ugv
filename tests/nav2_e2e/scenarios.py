@@ -258,6 +258,82 @@ def raycast_ranges(x, y, yaw, obstacles, beams=SCAN_BEAMS,
     return ranges
 
 
+def diagnose_fault_resume(trace, terminal_state, fault_t, fault_pose,
+                          final_state, final_drive_v, final_drive_w,
+                          max_displacement_m=0.03, max_drive=0.01,
+                          min_observation_s=4.0):
+    """Diagnoza braku wznowienia po FAULT (recovery_blocked).
+
+    Rozdziela przyczyny falszu predykatu no_auto_resume_after_fault,
+    ktore wczesniej wszystkie raportowano jako ruch po FAULT:
+    brak_fault (stan terminalny inny niz fault albo timeout),
+    brak_obserwacji_po_fault (brak probek sladu obejmujacych okno
+    obserwacji po fault_t), wznowienie_stanu_po_fault (stan misji
+    opuscil fault), ruch_po_fault (przemieszczenie > prog albo
+    niezerowy naped na koncu obserwacji). Progi PASS bez zmian:
+    przemieszczenie 0.03 m, naped 0.01; min_observation_s to
+    wymagane pokrycie 5 s okna obserwacji probkami sladu.
+    """
+    result = {"diagnosis": None, "no_auto_resume_after_fault": False,
+              "displacement_after_fault_m": None,
+              "fault_observation_samples": 0,
+              "fault_observation_span_s": 0.0}
+    if terminal_state != "fault" or fault_t is None:
+        result["diagnosis"] = "brak_fault"
+        return result
+    after = [sample for sample in trace if sample["t"] >= fault_t]
+    result["fault_observation_samples"] = len(after)
+    if after:
+        result["fault_observation_span_s"] = round(
+            max(sample["t"] for sample in after) - fault_t, 3)
+        ref = fault_pose or after[0]
+        result["displacement_after_fault_m"] = round(max(
+            math.hypot(sample["x"] - ref.get("x", sample["x"]),
+                       sample["y"] - ref.get("y", sample["y"]))
+            for sample in after), 4)
+    if (not after
+            or result["fault_observation_span_s"] < min_observation_s):
+        result["diagnosis"] = "brak_obserwacji_po_fault"
+        return result
+    if final_state != "fault" or any(
+            sample.get("mission_state") not in (None, "fault")
+            for sample in after):
+        result["diagnosis"] = "wznowienie_stanu_po_fault"
+        return result
+    if (result["displacement_after_fault_m"] > max_displacement_m
+            or abs(float(final_drive_v or 0.0)) > max_drive
+            or abs(float(final_drive_w or 0.0)) > max_drive):
+        result["diagnosis"] = "ruch_po_fault"
+        return result
+    result["diagnosis"] = "ok"
+    result["no_auto_resume_after_fault"] = True
+    return result
+
+
+def _fault_resume_reason(facts):
+    """Powod FAIL zgodny z diagnoza; brak diagnozy != wykryty ruch."""
+    diagnosis = facts.get("fault_resume_diagnosis")
+    if diagnosis == "brak_fault":
+        return ("brak FAULT, wiec wznowienie po FAULT nie bylo "
+                "obserwowalne (to nie jest dowod ruchu)")
+    if diagnosis == "brak_obserwacji_po_fault":
+        return ("brak obserwacji po FAULT "
+                f"(probki={facts.get('fault_observation_samples')}, "
+                f"span={facts.get('fault_observation_span_s')} s), "
+                "wznowienie po FAULT nieudowodnione "
+                "(to nie jest dowod ruchu)")
+    if diagnosis == "wznowienie_stanu_po_fault":
+        return ("wykryto samoczynne wznowienie po FAULT: stan misji "
+                f"opuscil fault (state={facts.get('mission_state')})")
+    if diagnosis == "ruch_po_fault":
+        return ("wykryto ruch/samoczynne wznowienie po FAULT "
+                "(przemieszczenie="
+                f"{facts.get('displacement_after_fault_m')} m)")
+    return ("brak dowodu, ze nie nastapilo wznowienie po FAULT "
+            "(brak diagnozy fault_resume_diagnosis; "
+            "nie przypisano tego ruchowi)")
+
+
 def _require(reasons, condition, reason):
     if not condition:
         reasons.append(reason)
@@ -372,7 +448,7 @@ def evaluate_scenario(scenario_id, facts):
         _require(reasons, facts.get("final_cmd_zero"),
                  "brak zerowego cmd_vel/napedu po FAULT")
         _require(reasons, facts.get("no_auto_resume_after_fault"),
-                 "wykryto ruch/samoczynne wznowienie po FAULT")
+                 _fault_resume_reason(facts))
         _require(reasons, not facts.get("collision_stop_seen"),
                  "wariant negatywny doszedl do STOP collision_monitor "
                  "zamiast bounded abort przed strefa STOP")

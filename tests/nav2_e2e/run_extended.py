@@ -22,7 +22,8 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from scenarios import (SCENARIO_ORDER, SCENARIOS, angle_diff,  # noqa: E402
-                       circle_rect_clearance, evaluate_scenario,
+                       circle_rect_clearance, diagnose_fault_resume,
+                       evaluate_scenario,
                        make_svg, min_geofence_clearance,
                        min_geofence_gate_clearance, scenario_obstacles)
 
@@ -193,6 +194,8 @@ class Recorder:
         self.collision_polygon = None
         self.collision_samples = []
         self.mission_status = {}
+        self.fault_first_seen_t = None
+        self.fault_pose = None
         self.mission_index_sequence = []
         self.mission_events = []
         self.bridge_status = {}
@@ -329,7 +332,15 @@ class Recorder:
         return data if isinstance(data, dict) else {}
 
     def _on_mission_status(self, msg):
+        previous_state = self.mission_status.get("state")
         self.mission_status = self._json(msg)
+        if (self.mission_status.get("state") == "fault"
+                and previous_state != "fault"):
+            # Czas/pozycja poczatku biezacego epizodu FAULT, nie
+            # koniec oczekiwania na stan terminalny: ruch miedzy
+            # FAULT a koncem wait tez jest ruchem po FAULT.
+            self.fault_first_seen_t = self.now()
+            self.fault_pose = dict(self.pose or {})
         index = self.mission_status.get("waypoint_index")
         if isinstance(index, int) and (
                 not self.mission_index_sequence or
@@ -509,23 +520,43 @@ class Recorder:
             float(self.scenario["timeout_s"]),
             "bounded zakonczenie recovery_blocked")
         facts["terminal_before_timeout"] = bool(terminal)
-        fault_pose = dict(self.pose or {})
-        fault_t = self.now()
+        terminal_state = self.mission_status.get("state")
+        if terminal_state != "fault":
+            # Brak FAULT (completed/stopped/timeout) to nie ruch po
+            # FAULT: nie ustawiamy fault_t i nie obserwujemy
+            # wznowienia, ktorego nie bylo od czego zaczac.
+            diagnosis = diagnose_fault_resume(
+                self.trace, terminal_state, None, None,
+                terminal_state, self.drive_state.get("v"),
+                self.drive_state.get("omega"))
+            facts["fault_t_s"] = None
+            facts["fault_resume_diagnosis"] = diagnosis["diagnosis"]
+            facts["displacement_after_fault_m"] = None
+            facts["fault_observation_samples"] = 0
+            facts["fault_observation_span_s"] = 0.0
+            facts["no_auto_resume_after_fault"] = False
+            return
+        fault_t = self.fault_first_seen_t
+        if fault_t is None:
+            fault_t = self.now()
         facts["fault_t_s"] = round(fault_t, 3)
         # Brak samoczynnego wznowienia po bounded FAULT: stan, pozycja
         # i naped maja pozostac zerowe przez cala obserwacje.
         self.wait_until(lambda: False, 5.0, "brak auto-resume po FAULT")
-        after = [s for s in self.trace if s["t"] >= fault_t]
-        displacement = max(
-            [math.hypot(s["x"] - fault_pose.get("x", s["x"]),
-                        s["y"] - fault_pose.get("y", s["y"]))
-             for s in after] + [0.0])
-        facts["displacement_after_fault_m"] = round(displacement, 4)
-        facts["no_auto_resume_after_fault"] = bool(
-            terminal and self.mission_status.get("state") == "fault"
-            and displacement <= 0.03
-            and abs(float(self.drive_state.get("v") or 0.0)) <= 0.01
-            and abs(float(self.drive_state.get("omega") or 0.0)) <= 0.01)
+        diagnosis = diagnose_fault_resume(
+            self.trace, terminal_state, fault_t,
+            self.fault_pose or dict(self.pose or {}),
+            self.mission_status.get("state"),
+            self.drive_state.get("v"), self.drive_state.get("omega"))
+        facts["fault_resume_diagnosis"] = diagnosis["diagnosis"]
+        facts["displacement_after_fault_m"] = (
+            diagnosis["displacement_after_fault_m"])
+        facts["fault_observation_samples"] = (
+            diagnosis["fault_observation_samples"])
+        facts["fault_observation_span_s"] = (
+            diagnosis["fault_observation_span_s"])
+        facts["no_auto_resume_after_fault"] = (
+            diagnosis["no_auto_resume_after_fault"])
 
     def _run_sudden(self, facts):
         inserted = self.wait_until(
