@@ -550,6 +550,132 @@ class ZeroAfterStopGate:
         return cmd, stop, source
 
 
+class SerialLink:
+    """Właściciel portu szeregowego mostu: reconnect bez blokowania zapisu.
+
+    Ustalenie Codex 08: wcześniej reconnect spał 1 s pod tym samym zamkiem,
+    który brał zapis komendy 20 Hz — zapis blokował się dłużej niż failsafe
+    SBC ESP32 (500 ms), a przy kolejnych nieudanych próbach reconnectu
+    zamek mógł głodzić zapis przez kilka backoffów z rzędu.
+
+    Zasady:
+    - zamek chroni wyłącznie referencję portu i stan łącza; nigdy nie jest
+      trzymany podczas sleep/backoffu, otwierania ani zamykania portu,
+      a zapis pod zamkiem ogranicza write_timeout portu (0,2 s);
+    - przy niedostępnym porcie zapis kończy się od razu (fail-fast)
+      i ramka jest PORZUCANA — nic nie jest kolejkowane, więc po powrocie
+      łącza nie wychodzi żadna stara komenda; brak świeżych ramek to STOP
+      po stronie ESP32 (failsafe SBC), nie ruch z bufora;
+    - reconnect robi wyłącznie wątek odczytu (jeden właściciel otwierania
+      i zamykania portu); błąd zapisu/odczytu tylko oznacza łącze jako
+      niedostępne i zgłasza potrzebę reconnectu;
+    - `generation` rośnie przy każdej utracie i odzyskaniu łącza, żeby
+      cykl komend wykrył flap także między swoimi cyklami i wymusił
+      zerową ramkę przed ruchem (UgvBridge._observe_link).
+    """
+
+    def __init__(self, opener, backoff_s=1.0, sleep=None):
+        # Importy lokalne: testy hostowe wykonują czystą logikę mostu
+        # ze źródła w namespace bez importów modułu (bez ROS/pyserial).
+        import threading
+        import time as _time
+        self._opener = opener
+        self._backoff_s = backoff_s
+        self._sleep = sleep if sleep is not None else _time.sleep
+        self._lock = threading.Lock()
+        self._ser = None
+        self._retired = []  # porty do zamknięcia przez wątek reconnectu
+        self.down = True
+        self.need_reconnect = True
+        self.generation = 0
+        self.last_error = None
+
+    def open_initial(self):
+        """Pierwsze otwarcie przy starcie węzła; błąd = błąd startu."""
+        ser = self._opener()
+        with self._lock:
+            self._ser = ser
+            self.down = False
+            self.need_reconnect = False
+            self.generation += 1
+        return ser
+
+    def _mark_down_locked(self, ser, exc):
+        """Oznacz łącze niedostępne (zamek trzymany). Port trafia do
+        wycofanych i zamyka go wątek reconnectu — zapis nie zamyka portu
+        równolegle z odczytem."""
+        if self._ser is ser:
+            self._ser = None
+            self._retired.append(ser)
+        if not self.down:
+            self.down = True
+            self.generation += 1
+        self.need_reconnect = True
+        self.last_error = exc
+
+    def write(self, data):
+        """Zapisz ramkę; True tylko gdy port ją przyjął. Niedostępny port
+        albo błąd zapisu = False od razu (fail-fast), ramka porzucona."""
+        with self._lock:
+            ser = self._ser
+            if ser is None:
+                self.need_reconnect = True
+                return False
+            try:
+                ser.write(data)
+            except Exception as exc:
+                self._mark_down_locked(ser, exc)
+                return False
+            return True
+
+    def readline(self, size=4096):
+        """Odczyt telemetrii poza zamkiem (timeout portu ogranicza czas).
+        Błąd oznacza łącze niedostępne i propaguje do wątku odczytu."""
+        with self._lock:
+            ser = self._ser
+        if ser is None:
+            raise OSError("port szeregowy niedostępny")
+        try:
+            return ser.readline(size)
+        except Exception as exc:
+            with self._lock:
+                self._mark_down_locked(ser, exc)
+            raise
+
+    def reconnect(self):
+        """Jedna próba odzyskania portu (wyłącznie wątek odczytu).
+        Zamykanie, otwieranie i backoff poza zamkiem: zapis w tym czasie
+        kończy się fail-fast zamiast czekać. True = port odzyskany."""
+        with self._lock:
+            retired, self._retired = self._retired, []
+            if self._ser is not None:
+                retired.append(self._ser)
+                self._ser = None
+            if not self.down:
+                self.down = True
+                self.generation += 1
+            self.need_reconnect = True
+        for ser in retired:
+            try:
+                ser.close()
+            except Exception:
+                pass
+        try:
+            ser = self._opener()
+        except Exception as exc:
+            with self._lock:
+                self.last_error = exc
+            self._sleep(self._backoff_s)  # poza zamkiem: zapis fail-fast
+            return False
+        with self._lock:
+            self._ser = ser
+            self.down = False
+            self.need_reconnect = False
+            self.generation += 1
+            self.last_error = None
+        return True
+
+
 class UgvBridge(Node):
     def __init__(self):
         super().__init__("ugv_bridge")
@@ -580,11 +706,14 @@ class UgvBridge(Node):
         if not all(math.isfinite(v) and v > 0
                    for v in (self.max_speed, self.track, self.wheel_r)):
             raise ValueError("max_speed/track_width/wheel_radius muszą być > 0")
-        self.ser = serial.Serial(
-            self.get_parameter("port").value,
-            self.get_parameter("baud").value,
-            timeout=0.1, write_timeout=0.2,
-        )
+        # Port należy do SerialLink: reconnect (backoff poza zamkiem
+        # zapisu) robi wątek odczytu, zapis przy awarii fail-fast.
+        port = self.get_parameter("port").value
+        baud = self.get_parameter("baud").value
+        self.link = SerialLink(lambda: serial.Serial(
+            port, baud, timeout=0.1, write_timeout=0.2))
+        self.link.open_initial()
+        self._link_generation_seen = self.link.generation
 
         self.cmd = None; self.cmd_time = 0.0
         self.teleop = None; self.teleop_time = 0.0
@@ -618,7 +747,6 @@ class UgvBridge(Node):
         self.bat_pub = self.create_publisher(BatteryState, "/battery_state", 10)
         self.create_timer(0.05, self.send_cmd)  # 20 Hz, failsafe ESP32 = 500 ms
 
-        self.ser_lock = threading.Lock()
         # TF odom->base_footprint publikuje WYŁĄCZNIE EKF
         # (robot_localization, ekf.yaml publish_tf=true). Most publikuje
         # tylko /odom (child base_footprint) — jeden właściciel TF.
@@ -745,7 +873,22 @@ class UgvBridge(Node):
         diag.status = [st]
         self.diag_pub.publish(diag)
 
+    def _observe_link(self):
+        """Utrata/powrót łącza szeregowego wykryta w cyklu komend:
+        komendy sprzed awarii i zebrane podczas niej nie wznawiają napędu
+        po reconnect, a pierwsza dostarczona ramka po powrocie to STOP/
+        zero (kontrakt autoReady ESP32), nie ruch. Zatrzask STOP teleopa
+        zostaje (fail-closed); brak świeżych ramek trzyma STOP failsafe
+        SBC po stronie ESP32."""
+        if self.link.generation == self._link_generation_seen:
+            return
+        self._link_generation_seen = self.link.generation
+        self.cmd = None; self.cmd_time = 0.0
+        self.teleop = None; self.teleop_time = 0.0
+        self.zero_gate.need_zero = True
+
     def send_cmd(self):
+        self._observe_link()
         now = time.monotonic()
         # Zatrzask STOP po teleopie zdejmuje dopiero jawne przejście:
         # nowa wiadomość teleop (on_teleop) albo koniec sesji Nav2
@@ -787,44 +930,34 @@ class UgvBridge(Node):
             (throttle, steer), stop, self.source, auto_gate_ok=gate_ok)
         line = json.dumps({"throttle": throttle, "steer": steer,
                            "stop": stop}, separators=(",", ":")) + "\n"
-        try:
-            with self.ser_lock:
-                self.ser.write(line.encode())
-        except Exception as exc:  # port zniknął (restart ESP32)
-            # Jeden właściciel portu (wątek odczytu): zapis tylko zgłasza
-            # potrzebę reconnectu, nie zamyka portu równolegle z read.
-            self.get_logger().warn(f"Serial write: {exc}", throttle_duration_sec=5.0)
-            self.need_reconnect = True
+        if not self.link.write(line.encode()):
+            # Port zniknął (restart ESP32) albo reconnect w toku: ramka
+            # porzucona, cykl nie czeka na backoff (Codex 08). Jeden
+            # właściciel portu (wątek odczytu) reconnectuje; brak
+            # świeżych ramek = STOP failsafe SBC po stronie ESP32.
+            self.get_logger().warn(
+                f"Serial write: port niedostępny ({self.link.last_error}), "
+                "ramka porzucona", throttle_duration_sec=5.0)
 
     def reconnect(self):
         # ESP32 po restarcie wraca jako ten sam /dev/ttyACMx — otwórz port
-        # od nowa, inaczej most jest martwy do restartu węzła.
-        with self.ser_lock:
-            self._reconnect_locked()
-
-    def _reconnect_locked(self):
-        try:
-            self.ser.close()
-        except Exception:
-            pass
-        try:
-            self.ser = serial.Serial(
-                self.get_parameter("port").value,
-                self.get_parameter("baud").value, timeout=0.1,
-                write_timeout=0.2)
+        # od nowa, inaczej most jest martwy do restartu węzła. Zamykanie,
+        # otwieranie i backoff 1 s poza zamkiem zapisu (SerialLink):
+        # zapis komendy w tym czasie kończy się fail-fast.
+        if self.link.reconnect():
             self.get_logger().info("Serial: połączono ponownie")
-        except Exception as exc:
-            self.get_logger().warn(f"Serial reconnect: {exc}",
-                                   throttle_duration_sec=5.0)
-            time.sleep(1.0)
+            return True
+        self.get_logger().warn(f"Serial reconnect: {self.link.last_error}",
+                               throttle_duration_sec=5.0)
+        return False
 
     def read_telemetry(self):
         while rclpy.ok():
-            if getattr(self, "need_reconnect", False):
-                self.need_reconnect = False
-                self.reconnect()
+            if self.link.need_reconnect:
+                if not self.reconnect():
+                    continue  # backoff przespany poza zamkiem zapisu
             try:
-                raw = self.ser.readline(4096).decode(errors="ignore").strip()
+                raw = self.link.readline(4096).decode(errors="ignore").strip()
                 if not raw.startswith("{"):
                     continue
                 tel = json.loads(raw)
@@ -833,8 +966,14 @@ class UgvBridge(Node):
                 self.get_logger().warn(f"Telemetria: zła ramka ({exc})",
                                        throttle_duration_sec=5.0)
                 continue
-            except Exception:
-                self.reconnect()  # bez tego: ciasna pętla 100% CPU na martwym porcie
+            except Exception as exc:
+                # Awaria portu: SerialLink oznaczył łącze niedostępne,
+                # następna iteracja reconnectuje. Krótka pauza przeciw
+                # ciasnej pętli 100% CPU przy porcie, który otwiera się,
+                # ale od razu pada na odczycie; zapis fail-fast.
+                self.get_logger().warn(f"Serial read: {exc}",
+                                       throttle_duration_sec=5.0)
+                time.sleep(0.05)
                 continue
             if not valid_telemetry(tel):
                 self.get_logger().warn("Telemetria: zły schemat/wartości",
