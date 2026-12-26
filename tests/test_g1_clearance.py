@@ -37,5 +37,28 @@ def test_clearance():
         assert bounds[1] < rect[1] - stop_radius < rect[3] + stop_radius < bounds[3]
 
 
-if __name__ == '__main__':
+
+
+def test_rotation_ramp():
+    tests = Path(__file__).resolve().parent
+    params = yaml.safe_load((tests / 'nav2_e2e/nav2_params_e2e.yaml').read_text())
+    server = params['controller_server']['ros__parameters']
+    shim = server['FollowPath']
+    assert shim['plugin'] == 'nav2_rotation_shim_controller::RotationShimController'
+    assert shim['closed_loop'] is False and shim['rotate_to_goal_heading']
+    assert shim['max_angular_accel'] == 1.0
+    assert params['velocity_smoother']['ros__parameters']['max_accel'][2] == 1.0
+    convert = runpy.run_path(str(tests / 'test_bridge_logic.py'))['twist_to_cmd']
+    # Kinematic bound for sustained requests away from goal, before slow/stop.
+    step = shim['max_angular_accel'] / server['controller_frequency']
+    for sign in (-1, 1):
+        assert convert(0, sign * step, 5.5, 0.55) == (0, 0)
+        ramp = [sign * min(i * step, shim['rotate_to_heading_angular_vel'])
+                for i in range(9)]
+        assert all(abs(a-b) <= step + 1e-9 for a, b in zip(ramp, ramp[1:]))
+        assert sign * convert(0, ramp[-1], 5.5, 0.55)[1] > 0
+
+
+if __name__ == "__main__":
     test_clearance()
+    test_rotation_ramp()
