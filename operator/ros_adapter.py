@@ -200,6 +200,11 @@ class RosAdapter:
         self.stop_confirmed = False            # fizyczne zatrzymanie
         self.stop_command_confirmed = False    # most przyjął zatrzask STOP
         self.stop_requested_t = 0.0
+        self._stop_wall_time = 0.0
+        self._odom_stamp = None
+        # Najwyższy przyjęty stempel /odom (nieprzyszły): starsza lub
+        # powtórzona próbka nie nadpisuje nowszego pomiaru (P1, PR #44).
+        self._odom_stamp_max = None
         self._status_seq = 0
         self._stop_request_seq = 0
         self._stop_request_odom_seq = 0
@@ -285,12 +290,22 @@ class RosAdapter:
         stamp_age = None
         if stamp_s is not None and stamp_s > 0:
             age = self.wall_clock() - stamp_s
-            if -0.5 <= age:
+            if 0.0 <= age:
                 stamp_age = max(0.0, age)
         with self.lock:
+            # Monotoniczność stempla: próbka o stemplu <= najwyższego
+            # przyjętego (opóźniona/powtórzona) nie nadpisuje stanu
+            # prędkości ani pozycji; w szczególności starsze zero nie
+            # potwierdza STOP po nowszym pomiarze ruchu.
+            if stamp_age is not None and self._odom_stamp_max is not None \
+                    and stamp_s <= self._odom_stamp_max:
+                return
+            if stamp_age is not None:
+                self._odom_stamp_max = stamp_s
             now = self.clock()
             self._odom_seq += 1
             self._odom_stamp_age = stamp_age
+            self._odom_stamp = stamp_s
             self._vel_ms = speed
             self._vel_ms_t = now if speed is not None else None
             self._vel_ms_seq = self._odom_seq if speed is not None else 0
@@ -491,7 +506,8 @@ class RosAdapter:
             self._odom_stamp_age + max(
                 0.0, now - (self._vel_ms_t or now)) <= ODOM_FRESH_S
         fresh = [(value, eps) for value, t, seq, eps in axes
-                 if stamp_fresh and value is not None and t is not None
+                 if stamp_fresh and self._odom_stamp > self._stop_wall_time
+                 and value is not None and t is not None
                  and seq > self._stop_request_odom_seq
                  and t >= self.stop_requested_t
                  and now - t <= ODOM_FRESH_S]
@@ -823,6 +839,7 @@ class RosAdapter:
             self.stop_confirmed = False
             self.stop_command_confirmed = False
             self.stop_requested_t = self.clock()
+            self._stop_wall_time = self.wall_clock()
             self._stop_request_seq = self._status_seq
             self._stop_request_odom_seq = self._odom_seq
         published = []

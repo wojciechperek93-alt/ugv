@@ -155,8 +155,12 @@ def test_opozniona_odometria_nie_potwierdza_stop():
     # odometria wykonana 5 s temu, odebrana teraz, predkosci zero
     node.subs["/odom"](odom_msg(9995.0))
     assert ad.status()["stop_confirmed"] is False
-    # swieza odometria potwierdza
+    # Równoczesna próbka nie dowodzi postoju po STOP.
     node.subs["/odom"](odom_msg(10000.0))
+    assert ad.status()["stop_confirmed"] is False
+    clock[0] += 0.01
+    # swieza odometria potwierdza
+    node.subs["/odom"](odom_msg(clock[0]))
     assert ad.status()["stop_confirmed"] is True
     # brak stempla nie potwierdza
     clock[0] += 0.1

@@ -163,7 +163,8 @@ def test_okablowanie_wezla_i_konfiguracji():
     assert "protective_cleared" in node
     # pokrycie detekcji zasilane statusem wezla detekcji
     assert "/ugv/detection_status" in node
-    assert "update_detection_coverage" in node
+    assert "self.gates.update_detection_message(" in node
+    assert "def update_detection_coverage(" in (ROOT / "ros2_ws/src/ugv_missions/ugv_missions/safety_gates.py").read_text()
     assert "effective_require_detection_coverage" in node
     yaml = (ROOT / "ros2_ws/src/ugv_missions/config"
             "/mission.yaml").read_text()

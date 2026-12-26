@@ -431,16 +431,8 @@ class MissionNode(Node):
             data = json.loads(msg.data)
         except (ValueError, TypeError):
             data = None
-        if isinstance(data, dict):
-            self.gates.update_detection_coverage(
-                data.get("detection"), time.monotonic(),
-                last_frame_age_s=data.get("last_frame_age_s"),
-                capture_age_s=data.get("capture_age_s"),
-                inference_age_s=data.get("inference_age_s"),
-                consecutive_errors=data.get("consecutive_errors"))
-        else:
-            self.gates.update_detection_coverage(
-                None, time.monotonic(), last_frame_age_s=None)
+        self.gates.update_detection_message(
+            data, time.monotonic(), self.get_clock().now().nanoseconds)
         self._publish_safety_gate()
         if not self.mission.tick_gates():
             self.get_logger().warn(
