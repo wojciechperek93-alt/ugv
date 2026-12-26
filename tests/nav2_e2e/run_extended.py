@@ -558,6 +558,32 @@ class Recorder:
         self.telemetry_state = self._json(msg)
 
     # --- sterowanie scenariuszem -------------------------------------------
+    def _manager_ready(self, deadline):
+        """Do not compete for node get_state services during bringup."""
+        from std_srvs.srv import Trigger
+        client = self.node.create_client(
+            Trigger, "/lifecycle_manager_navigation/is_active")
+        try:
+            while time.monotonic() < deadline:
+                if not client.wait_for_service(timeout_sec=0.5):
+                    self.spin()
+                    continue
+                future = client.call_async(Trigger.Request())
+                remaining = max(0.0, deadline - time.monotonic())
+                self.rclpy.spin_until_future_complete(
+                    self.node, future, timeout_sec=remaining)
+                if not future.done():
+                    future.cancel()
+                    return False
+                if future.result().success:
+                    return True
+                next_check = self.now() + 0.5
+                self.wait_until(lambda: self.now() >= next_check, 0.6,
+                                "manager readiness")
+            return False
+        finally:
+            self.node.destroy_client(client)
+
     def lifecycle_states(self):
         # Klienci tworzeni raz: odtwarzanie ich co iteracje obciaza
         # DDS/CPU wolnego runnera i spowalnia aktywacje lifecycle.
@@ -658,7 +684,8 @@ class Recorder:
         # potrafi przekroczyc 60 s; kryterium PASS bez zmian, tylko
         # dluższe oczekiwanie na gotowosc przed startem misji.
         deadline = time.monotonic() + 120.0
-        while time.monotonic() < deadline:
+        facts["manager_ready"] = self._manager_ready(deadline)
+        while facts["manager_ready"] and time.monotonic() < deadline:
             states = self.lifecycle_states()
             if len(states) == 5 and all(
                     s == "active" for s in states.values()):
@@ -670,6 +697,8 @@ class Recorder:
             all(s == "active" for s in states.values()))
         print(f"[E2E] lifecycle: {states}", flush=True)
 
+        if not facts["lifecycle_active"]:
+            return self._facts(facts)
         self.wait_until(
             lambda: self.mission_cmd_pub.get_subscription_count() > 0,
             10.0, "subskrybent /ugv/mission_cmd")

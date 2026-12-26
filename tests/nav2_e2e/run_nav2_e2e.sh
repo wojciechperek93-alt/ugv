@@ -2,10 +2,10 @@
 # Testy Nav2 NavigateToPose na danych syntetycznych.
 # Domyslnie szesc rozszerzonych scenariuszy Nav2 (skret, przeszkoda
 # statyczna, przeszkoda nagla, patrol, recovery reroute i recovery
-# negatywny) oraz dwa scenariusze G1.5 zaniku/powrotu danych
-# (heartbeat operatora, detekcja z replay i restartem) — kazdy na
+# negatywny) oraz trzy scenariusze G1.5
+# (heartbeat operatora, detekcja z replay i restartem, STOP podczas obrotu) — kazdy na
 # swiezym launchu, osobny PASS/FAIL; podsumowanie raportuje 6/6 Nav2
-# i 2/2 G1 osobno, PASS calosci wymaga wszystkich. Wszystkie
+# i 3/3 G1 osobno, PASS calosci wymaga wszystkich. Wszystkie
 # scenariusze jada na produkcyjnych bramkach heartbeat + detekcji
 # (syntetyczne zrodla w synthetic_node.py, kontrakt PR #44).
 # NAV2_E2E_MODE=straight odtwarza historyczny pojedynczy przejazd Q2.
