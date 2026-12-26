@@ -25,22 +25,23 @@ def test_forward():
 def test_turn_in_place():
     t, s = twist_to_cmd(0.0, 1.0, 5.5, 0.55)
     assert t == 0.0 and abs(s - 0.55 / 4.4) < 1e-9
-def test_small_commands_deadband_compensation():
-    # Regresja E2E #7: male komendy RPP ginely w martwej strefie 0.05.
-    for v in (0.05, 0.1, 0.2):
+def test_small_commands_not_amplified():
+    # Audyt Codex 19 P0 / S2: dawna kompensacja martwej strefy
+    # podnosila male komendy RPP do 0.051, przekraczajac zadana
+    # predkosc po ograniczniku. Teraz skladowa ponizej martwej
+    # strefy (v < 0.11 m/s przy maks. efektywnym 2.2) jest zerowana.
+    for v in (0.05, 0.1):
         t, _ = twist_to_cmd(v, 0.0, 5.5, 0.55)
-        assert t >= 0.05, (v, t)
-    t, _ = twist_to_cmd(0.05, 0.0, 5.5, 0.55)
-    assert abs(t - 0.051) < 1e-9  # kompensacja, nie zero
+        assert t == 0.0, (v, t)
+    t, _ = twist_to_cmd(0.2, 0.0, 5.5, 0.55)  # wykonalna: bez zmiany
+    assert abs(t - 0.2 / 2.2) < 1e-9
     _, s = twist_to_cmd(0.0, 0.8, 5.5, 0.55)  # rotate_to_heading
     assert s >= 0.05 and abs(s - 0.8 * 0.55 / 4.4) < 1e-9
 def test_zero_crossing():
     assert twist_to_cmd(0.0, 0.0, 5.5, 0.55) == (0.0, 0.0)
-    t_pos, _ = twist_to_cmd(0.01, 0.0, 5.5, 0.55)
-    t_neg, _ = twist_to_cmd(-0.01, 0.0, 5.5, 0.55)
-    assert abs(t_pos - 0.051) < 1e-9 and abs(t_neg + 0.051) < 1e-9
-    _, s_neg = twist_to_cmd(0.0, -0.1, 5.5, 0.55)
-    assert abs(s_neg + 0.051) < 1e-9
+    assert twist_to_cmd(0.01, 0.0, 5.5, 0.55) == (0.0, 0.0)
+    assert twist_to_cmd(-0.01, 0.0, 5.5, 0.55) == (0.0, 0.0)
+    assert twist_to_cmd(0.0, -0.1, 5.5, 0.55) == (0.0, 0.0)
 def test_nan_rejected():
     assert twist_to_cmd(float("nan"), 0.0, 5.5, 0.55) is None
     assert twist_to_cmd(0.0, float("inf"), 5.5, 0.55) is None
