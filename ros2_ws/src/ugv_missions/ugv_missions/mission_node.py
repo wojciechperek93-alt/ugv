@@ -29,6 +29,7 @@ from geometry_msgs.msg import PoseStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import BatteryState, LaserScan
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
@@ -124,9 +125,15 @@ class MissionNode(Node):
         self._cancel_pending = False
         self._cancel_confirmed = None
         self.create_subscription(String, "/ugv/events", self.on_event, 10)
+        # Sensor QoS (best-effort, volatile): sterowniki LiDAR zwykle
+        # publikują best-effort, a subskrypcja reliable (depth=10)
+        # nie połączyłaby się z takim publisherem i bramka skanu
+        # nigdy by się nie otworzyła. Best-effort subskrybent przyjmuje
+        # też publishera reliable; zgubiona ramka = starszy skan,
+        # który bramka świeżości i tak odrzuci (fail-closed).
         self.create_subscription(
             LaserScan, str(self.get_parameter("scan_topic").value),
-            self._on_scan, 10)
+            self._on_scan, qos_profile_sensor_data)
         self.create_subscription(BatteryState, "/battery_state",
                                  self._on_battery, 10)
         self._tf_buffer = Buffer()
