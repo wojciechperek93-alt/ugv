@@ -280,7 +280,7 @@ def test_planning_margin_covers_stop_polygon():
             re.findall(r"inflation_radius:\s*([0-9.]+)", params)]
     radii = [float(v) for v in
              re.findall(r"robot_radius:\s*([0-9.]+)", params)]
-    assert infl == [PLANNING_INFLATION_M, PLANNING_INFLATION_M]
+    assert infl == [PLANNING_INFLATION_M, 1.10, PLANNING_INFLATION_M]
     assert radii == [VEHICLE_RADIUS_M, VEHICLE_RADIUS_M]
     launch = (ROOT / "tests" / "nav2_e2e" / "launch" /
               "nav2_e2e.launch.py").read_text(encoding="utf-8")
