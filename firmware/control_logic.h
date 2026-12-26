@@ -98,6 +98,28 @@ static inline bool parseSbcFrame(const char *s, float &throttle, float &steer,
   return haveT && haveS && matchLit(p, "}") && *p == '\0';
 }
 
+// --- Świeżość kanału odporna na zawinięcie uint32 ms (~49,7 dnia) ---
+// Sam wiek modulo 2^32 po pełnym okresie znów wygląda świeżo, więc
+// przekroczenie limitu ZATRZASKUJE nieświeżość: kanał wraca tylko na
+// NOWĄ próbkę (mark), nigdy przez samo zawinięcie zegara. Warunek:
+// fresh() odpytywane w każdej iteracji pętli (firmware tak robi;
+// watchdog 2 s i tak resetuje przy dłuższym zacięciu). Znacznik
+// z przyszłości (wyścig snapshotu) też zatrzaskuje — fail-closed,
+// następna prawdziwa próbka odblokowuje. mark(0) to ważna próbka,
+// nie sentinel braku danych.
+struct Freshness {
+  uint32_t lastMs = 0;
+  bool seen = false;
+  bool stale = true;
+  void mark(uint32_t nowMs) { lastMs = nowMs; seen = true; stale = false; }
+  bool fresh(uint32_t nowMs, uint32_t limitMs) {
+    if (!seen || stale) return false;
+    int32_t age = (int32_t)(nowMs - lastMs);
+    if (age < 0 || (uint32_t)age >= limitMs) { stale = true; return false; }
+    return true;
+  }
+};
+
 // Zatrzask zdarzenia STOP: parseSbc() może przetworzyć kilka ramek
 // w jednym przebiegu (stop:1, potem stop:0 z niezerową komendą) przed
 // wywołaniem smStep(). Zdarzenie STOP musi przetrwać do obsłużenia
