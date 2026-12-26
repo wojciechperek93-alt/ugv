@@ -19,6 +19,7 @@
             <topic>/cmd_vel</topic>
             <topic>/cmd_vel_teleop</topic>
             <topic>/ugv/stop_cmd</topic>
+            <topic>/ugv/operator_heartbeat</topic>
             <topic>/tf</topic>
             <topic>/tf_static</topic>
             <topic>/clock</topic>

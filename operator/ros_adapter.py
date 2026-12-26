@@ -20,6 +20,10 @@ Publikacje (komendy operatora):
                        Węzeł misji ma wykonać akcję i potwierdzić ją
                        zmianą /ugv/mission_status; panel NIE deklaruje
                        stanu misji przed tym potwierdzeniem.
+  /ugv/operator_heartbeat std_msgs/String, JSON {source, session_id, seq,
+                       ts} — tylko z rzeczywistej aktywności przeglądarki
+                       operatora (note_operator_activity z GET /api/status);
+                       most mierzy wiek i wykrywa utratę WAN (Codex 10).
   /ugv/stop_cmd        std_msgs/String, JSON {"stop": true|false,
                        "source": "operator_panel", "ts": <epoch>}
                        Jawny STOP: most ma zatrzasnąć stop=1 do ESP32
@@ -38,7 +42,7 @@ Bez rclpy/ROS 2 adapter zwraca available=False i odmawia publikacji
 (RuntimeError) — panel pokazuje unavailable, nie udaje danych pojazdu.
 Węzeł można wstrzyknąć (node=...) — tak testują testy hosta na fake'u.
 """
-import json, math, threading, time
+import json, math, threading, time, uuid
 
 try:
     import rclpy
@@ -163,6 +167,8 @@ class RosAdapter:
         self.diagnostics, self.diag_t = {}, 0.0    # /diagnostics
         self.detection, self.detection_t = None, 0.0  # /ugv/detection_status
         self.odom_frame = "odom"
+        self._heartbeat_session = uuid.uuid4().hex
+        self._heartbeat_seq = 0
         self.stop_latch = False
         self.stop_confirmed = False            # fizyczne zatrzymanie
         self.stop_command_confirmed = False    # most przyjął zatrzask STOP
@@ -180,6 +186,8 @@ class RosAdapter:
                 "teleop": self.node.create_publisher(Twist, "/cmd_vel_teleop", 10),
                 "mission": self.node.create_publisher(String, "/ugv/mission_cmd", 10),
                 "stop": self.node.create_publisher(String, "/ugv/stop_cmd", 10),
+                "heartbeat": self.node.create_publisher(
+                    String, "/ugv/operator_heartbeat", 10),
             }
             self.node.create_subscription(String, "/ugv/status",
                                           self._on_status, 10)
@@ -529,6 +537,14 @@ class RosAdapter:
                 "source": raw.get("source"),
                 # rc_ok tylko ze świeżego statusu mostu; brak pola = False.
                 "rc_ok": bool(fresh and _as_bool(raw.get("rc_ok", False))),
+                # Codex 10: łącza osobno; brak/nieświeży status = False.
+                "esp_link_ok": bool(fresh and raw.get("esp_link_ok") is True),
+                "operator_link_ok": bool(
+                    fresh and raw.get("operator_link_ok") is True),
+                "link_ok": bool(fresh and raw.get("link_ok") is True),
+                "link_reason": raw.get("link_reason") if fresh else None,
+                "operator_heartbeat_age_s": (
+                    raw.get("operator_heartbeat_age_s") if fresh else None),
                 "armed": bool(fresh and _as_bool(raw.get("armed", False))),
                 "stop_reason": reason,
                 "stop_latch": self.stop_latch,
@@ -594,6 +610,23 @@ class RosAdapter:
 
     def _publish_json(self, name, payload):
         return self._publish(name, String(data=json.dumps(payload)))
+
+    def note_operator_activity(self):
+        """Heartbeat panelu z rzeczywistego żądania przeglądarki operatora.
+
+        Wołane wyłącznie z obsługi GET /api/status dla roli operator/admin
+        (server.py) — nigdy z pętli tła, więc utrata WAN zatrzymuje
+        heartbeat. Zwraca False bez ROS/publishera (nie udaje aktywności).
+        """
+        if self.node is None:
+            return False
+        with self.lock:
+            self._heartbeat_seq += 1
+            seq = self._heartbeat_seq
+        return self._publish_json("heartbeat", {
+            "source": "operator_panel",
+            "session_id": self._heartbeat_session, "seq": seq,
+            "ts": time.time()})
 
     def teleop(self, throttle, steer):
         """Twist na /cmd_vel_teleop; przy zatrzasku STOP tylko zero."""

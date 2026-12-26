@@ -544,6 +544,8 @@ function telemetryHtml(){
  return `Stan: <b>${esc(STATE_PL[ST.state]||ST.state||"—")}</b> · `+
   `${esc(MODE_PL[ST.mode]||ST.mode||"")}<br>`+
   `RC: ${ST.rc_ok?"aktywne":"BRAK"} · uzbrojony: ${ST.armed?"tak":"nie"}<br>`+
+  `Łącze ESP/USB: ${ST.esp_link_ok===true?"OK":ST.esp_link_ok===false?"BRAK":"nieznane"} · `+
+  `panel/WAN: ${ST.operator_link_ok===true?"OK":ST.operator_link_ok===false?"BRAK (AUTO wstrzymane)":"nieznane"}<br>`+
   `Bateria: ${esc(num(ST.battery_pct,"brak danych"))}${ST.battery_pct!=null?"%":""} · `+
   `prędkość: ${esc(num(ST.speed_ms,"brak danych"))}${ST.speed_ms!=null?" m/s":""}<br>`+
   `Pozycja: x=${esc(num(ST.x))} y=${esc(num(ST.y))} yaw=${esc(num(ST.yaw))}`+

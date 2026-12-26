@@ -8,3 +8,5 @@ ugv_mission:
     stop_topic: /cmd_vel                 # zerowy Twist przy cancel/STOP
     nav_server_wait_s: 60.0              # czekanie na serwer Nav2 po starcie
     goal_timeout_s: 0.0                  # 0 = wyłączony; TBD wg terenu
+    require_operator_link: true          # Codex 10/D2: AUTO tylko ze
+                                         # świeżym heartbeat panelu
