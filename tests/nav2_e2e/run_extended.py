@@ -561,6 +561,7 @@ class Recorder:
     def _manager_ready(self, deadline):
         """Do not compete for node get_state services during bringup."""
         from std_srvs.srv import Trigger
+        self.manager_timeouts = 0
         client = self.node.create_client(
             Trigger, "/lifecycle_manager_navigation/is_active")
         try:
@@ -571,10 +572,13 @@ class Recorder:
                 future = client.call_async(Trigger.Request())
                 remaining = max(0.0, deadline - time.monotonic())
                 self.rclpy.spin_until_future_complete(
-                    self.node, future, timeout_sec=remaining)
+                    self.node, future, timeout_sec=min(5.0, remaining))
                 if not future.done():
+                    client.remove_pending_request(future)
                     future.cancel()
-                    return False
+                    self.manager_timeouts += 1
+                    print("[E2E] is_active timeout, repeating read only", flush=True)
+                    continue
                 if future.result().success:
                     return True
                 next_check = self.now() + 0.5
@@ -584,7 +588,7 @@ class Recorder:
         finally:
             self.node.destroy_client(client)
 
-    def lifecycle_states(self):
+    def lifecycle_states(self, deadline):
         # Klienci tworzeni raz: odtwarzanie ich co iteracje obciaza
         # DDS/CPU wolnego runnera i spowalnia aktywacje lifecycle.
         if not hasattr(self, "_lifecycle_clients"):
@@ -596,10 +600,18 @@ class Recorder:
                              "velocity_smoother")}
         states = {}
         for name, client in self._lifecycle_clients.items():
-            if client.wait_for_service(timeout_sec=1.0):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if client.wait_for_service(timeout_sec=min(1.0, remaining)):
                 future = client.call_async(self.GetState.Request())
                 self.rclpy.spin_until_future_complete(
-                    self.node, future, timeout_sec=5.0)
+                    self.node, future, timeout_sec=max(0.0, min(
+                        5.0, deadline - time.monotonic())))
+                if not future.done():
+                    client.remove_pending_request(future)
+                    future.cancel()
+                    continue
                 if future.result() is not None:
                     states[name] = \
                         future.result().current_state.label
@@ -687,8 +699,9 @@ class Recorder:
         # dluższe oczekiwanie na gotowosc przed startem misji.
         deadline = time.monotonic() + 120.0
         facts["manager_ready"] = self._manager_ready(deadline)
+        facts["manager_read_timeouts"] = self.manager_timeouts
         while facts["manager_ready"] and time.monotonic() < deadline:
-            states = self.lifecycle_states()
+            states = self.lifecycle_states(deadline)
             if len(states) == 5 and all(
                     s == "active" for s in states.values()):
                 break

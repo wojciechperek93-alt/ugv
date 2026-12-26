@@ -266,7 +266,36 @@ def test_stop_evidence():
     assert not evaluate_scenario("g1_detection_loss", _g1_facts(replay_received=0))[0]
 
 
+def test_manager_read():
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    from run_extended import Recorder
+    recorder = Recorder.__new__(Recorder)
+    recorder.node = Mock()
+    recorder.rclpy = Mock()
+    client = recorder.node.create_client.return_value
+    lost = Mock()
+    lost.done.return_value = False
+    valid = Mock()
+    valid.done.return_value = True
+    valid.result.return_value.success = True
+    client.call_async.side_effect = [lost, valid]
+    with patch.dict(sys.modules, {"std_srvs.srv": SimpleNamespace(Trigger=Mock())}):
+        assert not recorder._manager_ready(time.monotonic() - 1)
+        client.call_async.assert_not_called()
+        assert recorder._manager_ready(time.monotonic() + 60)
+    assert recorder.manager_timeouts == 1
+    client.remove_pending_request.assert_called_once_with(lost)
+    lost.cancel.assert_called_once()
+    lost.result.assert_not_called()
+    assert client.call_async.call_count == 2
+    for call in recorder.rclpy.spin_until_future_complete.call_args_list:
+        assert 0 < call.kwargs["timeout_sec"] <= 5
+
+
 if __name__ == "__main__":
+    test_manager_read()
     test_stop_evidence()
     test_heartbeat_contract()
     test_detection_contract()
