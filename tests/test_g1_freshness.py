@@ -41,7 +41,33 @@ def test_detection_transport():
     assert not feed(2.7, status_stamp_ns=13_000_000_000, session_id="b", status_seq=2)
 
 
+def test_stop_older_odom_does_not_overwrite_motion():
+    # P1 (review PR #44): opóźniona/powtórzona próbka /odom o starszym
+    # stemplu nie może nadpisać nowszego pomiaru ruchu i potwierdzić STOP.
+    n = FakeNode()
+    wall = [1000.]
+    adapter = RosAdapter(node=n, clock=lambda: 50., wall_clock=lambda: wall[0])
+    adapter.stop()
+    n.send("/ugv/status", dict(state="ARMED", telemetry_valid=True,
+                               source="stop_panel", armed=True, auto=True,
+                               rc_ok=True))
+    wall[0] = 1000.2
+
+    def feed(stamp, speed):
+        msg = odom_msg(0, 0, 0, speed)
+        msg.header.stamp = stamp
+        n.subs["/odom"](msg)
+        return adapter.status()["stop_confirmed"]
+
+    assert not feed(1000.15, 1.0)    # nowszy pomiar: ruch
+    assert not feed(1000.10, 0.0)    # starsze zero: bez potwierdzenia
+    assert not feed(1000.15, 0.0)    # powtórzony stempel: bez potwierdzenia
+    wall[0] = 1000.4
+    assert feed(1000.30, 0.0)        # nowsze zero po STOP potwierdza
+
+
 if __name__ == "__main__":
     test_stop_source_time()
     test_detection_transport()
+    test_stop_older_odom_does_not_overwrite_motion()
     print("G1 freshness OK")

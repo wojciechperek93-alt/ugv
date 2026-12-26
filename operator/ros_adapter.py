@@ -202,6 +202,9 @@ class RosAdapter:
         self.stop_requested_t = 0.0
         self._stop_wall_time = 0.0
         self._odom_stamp = None
+        # Najwyższy przyjęty stempel /odom (nieprzyszły): starsza lub
+        # powtórzona próbka nie nadpisuje nowszego pomiaru (P1, PR #44).
+        self._odom_stamp_max = None
         self._status_seq = 0
         self._stop_request_seq = 0
         self._stop_request_odom_seq = 0
@@ -290,6 +293,15 @@ class RosAdapter:
             if 0.0 <= age:
                 stamp_age = max(0.0, age)
         with self.lock:
+            # Monotoniczność stempla: próbka o stemplu <= najwyższego
+            # przyjętego (opóźniona/powtórzona) nie nadpisuje stanu
+            # prędkości ani pozycji; w szczególności starsze zero nie
+            # potwierdza STOP po nowszym pomiarze ruchu.
+            if stamp_age is not None and self._odom_stamp_max is not None \
+                    and stamp_s <= self._odom_stamp_max:
+                return
+            if stamp_age is not None:
+                self._odom_stamp_max = stamp_s
             now = self.clock()
             self._odom_seq += 1
             self._odom_stamp_age = stamp_age
