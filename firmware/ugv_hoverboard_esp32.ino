@@ -346,12 +346,13 @@ void loop() {
   if (now - lastTel >= 100 && Serial) {  // bez hosta USB nie blokuj pętli
     lastTel = now;
     Serial.printf(
-      "{\"state\":\"%s\",\"armed\":%d,\"auto\":%d,\"estop\":%d,\"fault\":%d,\"rc_ok\":%d,\"fs_guard\":%d,\"fb_f\":%d,\"fb_r\":%d,"
+      "{\"state\":\"%s\",\"armed\":%d,\"auto\":%d,\"estop\":%d,\"fault\":%d,\"rc_ok\":%d,\"fs_guard\":%d,\"fb_f\":%d,\"fb_r\":%d,\"auto_ready\":%d,\"mode_hold\":%d,"
       "\"rc\":[%d,%d,%d,%d,%d,%d],\"cmd_t\":%.2f,\"cmd_s\":%.2f,"
       "\"rpm_fl\":%d,\"rpm_fr\":%d,\"rpm_rl\":%d,\"rpm_rr\":%d,"
       "\"vbat_f\":%.2f,\"vbat_r\":%.2f,\"temp_f\":%.1f,\"temp_r\":%.1f}\n",
       estop ? "ESTOP" : faultLatch ? "FAULT" : armed ? "ARMED" : "DISARMED",
       armed, autoMode, estop, faultLatch, rcOk, fsGuard, fbF, fbR,
+      autoReady, modeHold,
       snapPulse[0], snapPulse[1], snapPulse[2], snapPulse[3], snapPulse[4], snapPulse[5],
       cmdThrottle, cmdSteer,
       fbFront.speedL_meas, fbFront.speedR_meas,
