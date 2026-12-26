@@ -62,6 +62,7 @@ int main() {
     SmInputs in{};
     in.rcOk = in.neutral = in.fbF = in.fbR = true;
     in.ch3Fresh = in.ch4Fresh = true;
+    in.wdtOk = true;  // watchdog sprawny (W1); osobne sekwencje niżej
     return in;
   };
   {  // LOW -> MID -> HIGH uzbraja; MID rozbraja
@@ -110,6 +111,35 @@ int main() {
     in.ch5Down = false; in.ch5High = true; smStep(sm, in); assert(sm.armed);
     in.ch3High = true; smStep(sm, in); assert(sm.swEstop && !sm.armed);
     in.ch3High = false; smStep(sm, in); assert(sm.swEstop);
+  }
+
+  // --- W1: wynik inicjalizacji watchdoga (esp_err_t jako int, ESP_OK=0) ---
+  // init OK / reconfigure po INVALID_STATE / subskrypcja potwierdzona statusem.
+  assert(wdtReady(0, -1, 0, -1));          // init+add OK
+  assert(wdtReady(0x103, 0, 0, -1));       // INVALID_STATE -> reconfigure OK
+  assert(wdtReady(0, -1, 0x102, 0));       // add: już subskrybowany, status OK
+  assert(!wdtReady(0x101, -1, 0, 0));      // NO_MEM przy init: fail-closed
+  assert(!wdtReady(0x103, 0x101, 0, 0));   // reconfigure też padł
+  assert(!wdtReady(0, -1, 0x101, 0x105));  // brak subskrypcji zadania pętli
+  {  // W1: niesprawny watchdog = brak arm i brak AUTO, także po re-arm
+    SmState sm; auto in = base(); in.wdtOk = false;
+    in.ch5Down = true; smStep(sm, in); assert(!sm.armReady && !sm.armed);
+    in.ch5Down = false; in.ch5High = true; smStep(sm, in);
+    assert(!sm.armed);
+    in.ch4High = true; in.sbcFresh = true; in.sbcZero = true; in.sbcSeq = 1;
+    smStep(sm, in); in.sbcSeq = 2; smStep(sm, in);
+    assert(!sm.armed && !sm.autoReady);
+  }
+  {  // W1: utrata watchdoga w ARMED/AUTO rozbraja i kasuje gotowość AUTO
+    SmState sm; auto in = base();
+    in.ch5Down = true; smStep(sm, in);
+    in.ch5Down = false; in.ch5High = true; smStep(sm, in); assert(sm.armed);
+    in.ch4High = true; in.sbcFresh = true; in.sbcZero = true; in.sbcSeq = 1;
+    smStep(sm, in); in.sbcSeq = 2; smStep(sm, in); assert(sm.autoReady);
+    in.wdtOk = false; smStep(sm, in);
+    assert(!sm.armed && !sm.autoReady && !sm.armReady);
+    // powrót wdtOk przy trzymanym CH5 HIGH nie uzbraja samoczynnie
+    in.wdtOk = true; smStep(sm, in); assert(!sm.armed);
   }
   std::printf("control_logic: OK\n");
   return 0;
