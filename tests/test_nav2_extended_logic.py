@@ -125,6 +125,14 @@ def test_clearances():
 def test_evaluate_all_scenarios():
     for scenario_id in SCENARIOS:
         overrides = {}
+        if scenario_id == "g1_monitor_release":
+            overrides.update(monitor_slow_held=True, monitor_released=True,
+                             same_goal=True, fresh_release_ramp=True,
+                             release_channels_observed=True,
+                             collision_stop_seen=False)
+            for key in overrides:
+                bad = dict(overrides, **{key: not overrides[key]})
+                assert not evaluate_scenario(scenario_id, base_facts(**bad))[0]
         if scenario_id == "g1_turn_stop":
             overrides.update(turn_interrupted=True, stop_confirmed=True,
                              held_after_stop=True, fresh_ramp=True, fresh_drive_ramp=True,

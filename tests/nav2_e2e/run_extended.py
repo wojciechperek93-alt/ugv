@@ -784,6 +784,8 @@ class Recorder:
             self._run_recovery_blocked(facts)
         elif self.scenario_id == "g1_heartbeat_loss":
             self._run_g1_heartbeat_loss(facts)
+        elif self.scenario_id == "g1_monitor_release":
+            self._monitor_release(facts)
         elif self.scenario_id == "g1_turn_stop":
             self._turn_stop(facts, waypoints)
         elif self.scenario_id == "g1_detection_loss":
@@ -800,6 +802,66 @@ class Recorder:
             self.publish_mission({"action": "stop"})
             self.wait_until(lambda: False, 1.0, "stop koncowy")
         return self._facts(facts)
+
+    def _monitor_release(self, facts):
+        def executing():
+            return [goal for goal, status in self.action_statuses.items()
+                    if status == self.GoalStatus.STATUS_EXECUTING]
+
+        if not self.wait_until(
+                lambda: len(executing()) == 1
+                and self.drive_state.get("omega", 0.0) <= -0.5,
+                20.0, "rotation before PolygonSlow"):
+            return
+        goal = executing()[0]
+        facts["release_goal_uuid"] = goal.hex()
+        self.obstacle_cmd_pub.publish(self.String(data="insert_turn_obstacle"))
+
+        def slowed():
+            return (self.collision_action == 2 and self.collision_polygon == "PolygonSlow"
+                    and self._drive_zero() and self.smoothed[1] < -0.5
+                    and -0.35 < self.cmd[1] < -0.05 and executing() == [goal])
+
+        if not self.wait_until(slowed, 5.0, "PolygonSlow and zero drive"):
+            return
+        hold = self.now()
+        while self.now() - hold < 0.45 and slowed():
+            self.spin()
+        facts["monitor_slow_held"] = self.now() - hold >= 0.45 and slowed()
+        if not facts["monitor_slow_held"]:
+            return
+        release_requested = self.now()
+        self.obstacle_cmd_pub.publish(self.String(data="clear_turn_obstacle"))
+        facts["monitor_released"] = self.wait_until(
+            lambda: self.collision_action == 0 and bool(self.collision_samples)
+            and self.collision_samples[-1][0] >= release_requested
+            and any(t >= release_requested and event.get("type") == "turn_obstacle_cleared"
+                    for t, event in self.scenario_events),
+            5.0, "confirmed PolygonSlow release")
+        if not facts["monitor_released"]:
+            return
+        release_time = self.collision_samples[-1][0]
+        release_stamp = self.epoch + release_time
+        facts["same_goal"] = executing() == [goal] and len(self.action_statuses) == 1
+        self.wait_until(lambda: abs(self.drive_state.get("omega", 0.0)) >= 0.5
+                        or executing() != [goal], 5.0, "drive after PolygonSlow")
+        facts["same_goal"] &= executing() == [goal] and len(self.action_statuses) == 1
+        samples = [s for s in self.drive_history if s[1] >= release_stamp]
+        facts["release_drive_samples"] = [
+            (t - release_stamp, rx - release_stamp, v, w)
+            for t, rx, v, w in samples[:30]]
+        facts["fresh_release_ramp"] = restart_drive_ramp(samples, release_stamp)
+        facts["release_commands"] = {
+            label: [(t - release_time, v, w) for t, v, w in history
+                    if 0 <= t - release_time <= 0.25]
+            for label, history in (
+                ("nav", [(t - self.epoch, v, w) for t, v, w in self.nav_history]),
+                ("before_monitor", self.smoothed_samples),
+                ("after_monitor", self.cmd_samples))}
+        facts["release_channels_observed"] = all(facts["release_commands"].values())
+        self.wait_until(lambda: self.mission_status.get("state") in
+                        ("completed", "fault", "stopped"), 90.0, "completion")
+        self.wait_until(lambda: False, 2.0, "observe stop")
 
     def _turn_stop(self, facts, waypoints):
         def turning():

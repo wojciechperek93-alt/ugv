@@ -77,6 +77,7 @@ class SyntheticVehicle(Node):
             if sudden_raw and sudden_raw != "[]" else None)
         self.sudden_trigger_x = float(
             self.get_parameter("sudden_trigger_x").value)
+        self.turn_obstacle = None
         self.sudden_inserted = False
         self.sudden_inserted_at = None
         self.dynamic_obstacles = []
@@ -229,6 +230,15 @@ class SyntheticVehicle(Node):
             self.wz = float(msg.angular.z)
 
     def _obstacle_cmd(self, msg):
+        if msg.data == "insert_turn_obstacle" and self.turn_obstacle is None:
+            # World-fixed reflector outside the footprint and PolygonStop.
+            x = self.x - 0.62 * math.cos(self.yaw)
+            y = self.y - 0.62 * math.sin(self.yaw)
+            self.turn_obstacle = (x - 0.045, y - 0.045, x + 0.045, y + 0.045)
+            self._publish_event("turn_obstacle_inserted", rect=self.turn_obstacle)
+        elif msg.data == "clear_turn_obstacle" and self.turn_obstacle is not None:
+            self.turn_obstacle = None
+            self._publish_event("turn_obstacle_cleared")
         if msg.data.strip() == "clear_sudden" and self.sudden_inserted:
             self.sudden_inserted = False
             self._publish_event("sudden_cleared")
@@ -300,6 +310,8 @@ class SyntheticVehicle(Node):
 
     def active_obstacles(self):
         obstacles = list(self.static_obstacles)
+        if self.turn_obstacle is not None:
+            obstacles.append(self.turn_obstacle)
         if self.sudden_inserted and self.sudden_obstacle:
             obstacles.append(self.sudden_obstacle)
         obstacles.extend(item["rect"] for item in self.dynamic_obstacles
