@@ -182,6 +182,7 @@ float sbcThrottle = 0, sbcSteer = 0;
 bool sbcStop = false;
 StopLatch sbcStopLatch;  // zdarzenie STOP z paczki ramek do smStep()
 uint32_t sbcLastMs = 0, sbcSeq = 0;
+bool wdtOk = false;  // W1: ustawiane w setup() po sprawdzeniu TWDT
 String sbcLine;
 
 void parseSbc() {
@@ -221,18 +222,37 @@ void setup() {
   pinMode(PIN_ESTOP, INPUT_PULLUP);
   // Watchdog: zawieszona pętla = reset ESP32, a płyty EFeru po timeoutcie
   // UART zatrzymują silniki (ustaw timeout w configu EFeru!).
+  // W1: wynik KAŻDEGO kroku jest sprawdzany. Błąd = fail-closed:
+  // wdtOk=false blokuje arm i AUTO w smStep() (control_logic.h),
+  // a powód ląduje w logu i telemetrii (wdt_ok). Uwaga: sdkconfig
+  // Arduino startuje TWDT sam (5 s), więc na core >= 3 init zwraca
+  // ESP_ERR_INVALID_STATE i właściwą konfigurację (2 s) ustawia
+  // dopiero esp_task_wdt_reconfigure() — bez tego timeout był 5 s.
+  int wdtInitErr, wdtReconfErr = -1, wdtAddErr = -1, wdtStatusErr = -1;
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   esp_task_wdt_config_t wdtCfg = { .timeout_ms = 2000,
       .idle_core_mask = 0, .trigger_panic = true };
-  esp_task_wdt_init(&wdtCfg);
+  wdtInitErr = (int)esp_task_wdt_init(&wdtCfg);
+  if (wdtInitErr == (int)ESP_ERR_INVALID_STATE)
+    wdtReconfErr = (int)esp_task_wdt_reconfigure(&wdtCfg);
 #else
-  esp_task_wdt_init(2, true);
+  // Stary wariant API sam aktualizuje timeout/panic, gdy TWDT już działa.
+  wdtInitErr = (int)esp_task_wdt_init(2, true);
 #endif
-  esp_task_wdt_add(nullptr);
+  if (wdtInitErr == 0 || wdtReconfErr == 0) {
+    wdtAddErr = (int)esp_task_wdt_add(nullptr);
+    if (wdtAddErr != 0)  // np. zadanie już subskrybowane: potwierdź statusem
+      wdtStatusErr = (int)esp_task_wdt_status(nullptr);
+  }
+  wdtOk = wdtReady(wdtInitErr, wdtReconfErr, wdtAddErr, wdtStatusErr);
+  if (!wdtOk)
+    Serial.printf("{\"wdt_error\":\"init=%d reconf=%d add=%d status=%d "
+                  "— arm/AUTO zablokowane (fail-closed)\"}\n",
+                  wdtInitErr, wdtReconfErr, wdtAddErr, wdtStatusErr);
 }
 
 void loop() {
-  esp_task_wdt_reset();
+  if (wdtOk) esp_task_wdt_reset();
   parseSbc();
   uint32_t nowFb = millis();
   if (readFeedback(BoardFront, fbFront)) fbFrontMs = nowFb;
@@ -263,13 +283,13 @@ void loop() {
   bool stopEvent = sbcStopLatch.consume();
   in.sbcFresh = sbcFresh; in.sbcStop = (sbcStop && sbcFresh) || stopEvent;
   in.sbcZero = fabsf(sbcThrottle) < 0.05f && fabsf(sbcSteer) < 0.05f;
-  in.sbcSeq = sbcSeq;
+  in.sbcSeq = sbcSeq; in.wdtOk = wdtOk;
   smStep(sm, in);
   bool armedLatch = sm.armed, faultLatch = sm.fault;
   bool swEstop = sm.swEstop, mushLatch = sm.mushLatch, autoReady = sm.autoReady;
 
   bool estop = mushLatch || swEstop;
-  bool armed = armedLatch && rcOk;
+  bool armed = armedLatch && rcOk && wdtOk;  // W1 fail-closed
   bool autoMode = rcOk && rcSwitch(3, now);            // CH4
   // Zmiana trybu AUTO<->MANUAL: stop i czekaj na neutralne źródło,
   // inaczej powrót do RC przy wciśniętym spuście rusza pojazdem.
@@ -346,12 +366,13 @@ void loop() {
   if (now - lastTel >= 100 && Serial) {  // bez hosta USB nie blokuj pętli
     lastTel = now;
     Serial.printf(
-      "{\"state\":\"%s\",\"armed\":%d,\"auto\":%d,\"estop\":%d,\"fault\":%d,\"rc_ok\":%d,\"fs_guard\":%d,\"fb_f\":%d,\"fb_r\":%d,"
+      "{\"state\":\"%s\",\"armed\":%d,\"auto\":%d,\"estop\":%d,\"fault\":%d,\"rc_ok\":%d,\"wdt_ok\":%d,\"fs_guard\":%d,\"fb_f\":%d,\"fb_r\":%d,"
       "\"rc\":[%d,%d,%d,%d,%d,%d],\"cmd_t\":%.2f,\"cmd_s\":%.2f,"
       "\"rpm_fl\":%d,\"rpm_fr\":%d,\"rpm_rl\":%d,\"rpm_rr\":%d,"
       "\"vbat_f\":%.2f,\"vbat_r\":%.2f,\"temp_f\":%.1f,\"temp_r\":%.1f}\n",
       estop ? "ESTOP" : faultLatch ? "FAULT" : armed ? "ARMED" : "DISARMED",
-      armed, autoMode, estop, faultLatch, rcOk, fsGuard, fbF, fbR,
+      armed, autoMode, estop, faultLatch, rcOk, wdtOk, fsGuard,
+      fbF, fbR,
       snapPulse[0], snapPulse[1], snapPulse[2], snapPulse[3], snapPulse[4], snapPulse[5],
       cmdThrottle, cmdSteer,
       fbFront.speedL_meas, fbFront.speedR_meas,
