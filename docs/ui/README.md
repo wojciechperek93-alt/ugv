@@ -26,3 +26,11 @@ Binarny push PNG bywa niedostępny w integracji GitHub, dlatego każdy
 `base64 -d q1-pulpit-desktop.png.base64 > q1-pulpit-desktop.png`
 (analogicznie pozostałe). Zrzuty pulpit/telefon odświeżone 2026-12-19
 Chromium headless z działającego panelu demo.
+
+## Odświeżanie zrzutów (ustalenie 16)
+
+Testy przeglądarkowe (`tests/test_*browser*.py`) zapisują zrzuty
+domyślnie do katalogu tymczasowego i nie zmieniają repo. Zrzuty w tym
+katalogu odświeża się wyłącznie jawnie, np.:
+`UGV_SCREENSHOT_DIR=docs/ui python3 tests/test_browser_panel.py`
+(analogicznie pozostałe testy), a wynik przegląda przed commitem.
