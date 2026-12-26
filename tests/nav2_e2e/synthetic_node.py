@@ -134,7 +134,7 @@ class SyntheticVehicle(Node):
             raise ValueError(f"nieznany drive_mode={self.drive_mode!r}")
 
         self.create_timer(0.05, self._tick)    # 20 Hz TF/odom/naped
-        self.create_timer(0.1, self._scan)     # 10 Hz scan
+        self._scan_due = True  # 10 Hz, same pose and stamp as TF
         self.create_timer(0.1, self._drive_state)
         self.create_timer(0.5, self._status)   # tylko tryb direct
         if self.drive_mode == "esp32_pty":
@@ -372,9 +372,13 @@ class SyntheticVehicle(Node):
         odom.twist.twist.angular.z = self.wz
         self.odom_pub.publish(odom)
 
-    def _scan(self):
+        if self._scan_due:
+            self._scan(stamp)
+        self._scan_due = not self._scan_due
+
+    def _scan(self, stamp):
         scan = LaserScan()
-        scan.header.stamp = self.get_clock().now().to_msg()
+        scan.header.stamp = stamp
         scan.header.frame_id = "base_link"
         scan.angle_min = -math.pi
         scan.angle_max = math.pi
