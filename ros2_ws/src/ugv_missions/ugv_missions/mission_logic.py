@@ -2,10 +2,15 @@
 
 Zasady bezpieczeństwa:
 - start/resume/restart tylko jawną komendą operatora;
-- przeszkoda lub utrata łączności => PAUSED + akcje cancel_goal i stop
-  (węzeł anuluje cel Nav2 i publikuje STOP); po ustąpieniu przeszkody /
-  powrocie łączności NIE ma samoczynnego wznowienia;
-- resume odrzucone, dopóki trwa utrata łączności albo przeszkoda;
+- przeszkoda, detekcja osoby/zwierzęcia (Codex 04) lub utrata
+  łączności => PAUSED + akcje cancel_goal i stop (węzeł anuluje cel
+  Nav2 i publikuje STOP); po ustąpieniu przeszkody / powrocie
+  łączności NIE ma samoczynnego wznowienia, a zatrzask detekcji
+  zdejmuje tylko jawne potwierdzenie operatora, że strefa jest czysta
+  (detekcja nie niesie odległości, więc każda jest traktowana jak
+  w strefie ochronnej — fail-closed);
+- resume odrzucone, dopóki trwa utrata łączności, przeszkoda albo
+  zatrzask detekcji osoba/zwierzę;
 - wynik Nav2 ABORTED/REJECTED => FAULT + stop, bez automatycznych ponowień;
   nieoczekiwany CANCELED w trakcie jazdy => PAUSED + stop;
 - wyniki nieaktualnych celów (stary indeks po cancel/resume) są ignorowane.
@@ -56,6 +61,31 @@ def yaw_to_quaternion(yaw):
     return (0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
 
 
+# Typy zdarzeń /ugv/events z detection_logic (COCO -> osoba/zwierze)
+# oraz surowe etykiety z innych źródeł. Pojazd/przeszkoda to osobne tory.
+_PROTECTIVE_TYPES = {"osoba": "osoba", "person": "osoba",
+                     "zwierze": "zwierze", "animal": "zwierze"}
+_PROTECTIVE_LABELS = {"person": "osoba", "dog": "zwierze",
+                      "cat": "zwierze", "horse": "zwierze",
+                      "bird": "zwierze"}
+
+
+def protective_event_kind(event):
+    """Zdarzenie /ugv/events -> "osoba"/"zwierze" albo None (Codex 04).
+
+    Rozpoznaje typ z detection_logic i surową etykietę COCO; własne
+    zdarzenia misji, pojazd i obstacle nie są detekcją ochronną.
+    """
+    if not isinstance(event, dict):
+        return None
+    kind = _PROTECTIVE_TYPES.get(
+        str(event.get("type") or "").strip().lower())
+    if kind:
+        return kind
+    return _PROTECTIVE_LABELS.get(
+        str(event.get("label") or "").strip().lower())
+
+
 class Mission:
     def __init__(self, waypoints, gates=None, require_gates=False):
         self.gates = gates
@@ -66,6 +96,10 @@ class Mission:
         self.log = []  # (zdarzenie, szczegoly) — log zdarzeń misji
         self.link_ok = True
         self.obstacle_present = False
+        # Zatrzask detekcji osoba/zwierzę (04): zdejmuje go tylko
+        # protective_cleared() operatora, nie upływ czasu.
+        self.protective_present = False
+        self.protective_kind = None  # "osoba" | "zwierze"
         self.blocked_reason = None  # "link_lost" | "obstacle" | "paused" | ...
         self.goal_active = False    # cel Nav2 wysłany i bez wyniku
         self.goal_index = None      # indeks waypointu aktywnego celu
@@ -137,8 +171,10 @@ class Mission:
             self._log("start_rejected", "wymagany operator"); return False
         if self.state in (State.RUNNING, State.PAUSED) or not self.waypoints:
             self._log("start_rejected", self.state.value); return False
-        if not self.link_ok or self.obstacle_present:
-            self._log("start_rejected", "brak łączności/przeszkoda"); return False
+        if not self.link_ok or self.obstacle_present \
+                or self.protective_present:
+            self._log("start_rejected",
+                      "brak łączności/przeszkoda/detekcja"); return False
         ok, reason = self._gates_ok()
         if not ok:
             self._log("start_rejected", f"bramka:{reason}"); return False
@@ -165,6 +201,9 @@ class Mission:
             self._log("resume_rejected", "brak łączności"); return False
         if self.obstacle_present:
             self._log("resume_rejected", "przeszkoda"); return False
+        if self.protective_present:
+            self._log("resume_rejected", "detekcja osoba/zwierzę")
+            return False
         ok, reason = self._gates_ok()
         if not ok:
             self._log("resume_rejected", f"bramka:{reason}"); return False
@@ -206,6 +245,34 @@ class Mission:
     def obstacle_cleared(self):
         self.obstacle_present = False
         self._log("obstacle_cleared_no_auto_resume")
+        return self.state
+
+    def protective_detection(self, kind):
+        """Osoba/zwierzę w strefie ochronnej: jak przeszkoda (04).
+
+        PAUSED + cancel celu + STOP, zatrzask do jawnego potwierdzenia
+        operatora (protective_cleared); brak samoczynnego wznowienia.
+        """
+        kind = kind if kind in ("osoba", "zwierze") else "osoba"
+        self.protective_present = True
+        self.protective_kind = kind
+        reason = f"detekcja_{kind}"
+        if self.state is State.RUNNING:
+            self.state = State.PAUSED; self.blocked_reason = reason
+            self._log("protective_pause", kind)
+            self._cancel_and_stop(reason)
+            self._act("event", kind=reason,
+                      msg=f"Detekcja {kind}: misja wstrzymana, "
+                          "cel anulowany")
+        elif self.state is State.PAUSED and self.blocked_reason is None:
+            self.blocked_reason = reason
+        return self.state
+
+    def protective_cleared(self):
+        """Operator potwierdził czystą strefę; bez samowznowienia."""
+        self.protective_present = False
+        self.protective_kind = None
+        self._log("protective_cleared_no_auto_resume")
         return self.state
 
     def fault(self, reason=""):
