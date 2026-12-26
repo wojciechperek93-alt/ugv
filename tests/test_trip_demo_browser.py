@@ -6,8 +6,9 @@ stałych odstępach 1 s, próbka nieważna/luka bez dopisywania dystansu,
 utrata połączenia, DEMO -> REAL (widżet znika, sesja wyczyszczona),
 reload od zera, widoczność 1600x900 i 390x844 bez przewijania
 i poziomego scrolla, tryb jasny i ciemny. Na końcu autentyczne
-zrzuty uruchomionego demo: docs/ui/niespodzianka-17-pc.png.base64
-i niespodzianka-17-telefon.png.base64 (konwencja repo: PNG base64).
+zrzuty uruchomionego demo do katalogu tymczasowego
+(niespodzianka-17-*.png.base64, konwencja repo: PNG base64;
+docs/ui tylko jawnie przez UGV_SCREENSHOT_DIR).
 """
 import base64, copy, glob, json, os, subprocess, sys, tempfile, time
 import urllib.request
@@ -16,6 +17,16 @@ from pathlib import Path
 ROOT = Path(__file__).parent.parent
 PORT = 18087
 BASE = f"http://127.0.0.1:{PORT}"
+
+
+def screenshot_dir():
+    """Katalog zrzutów (ustalenie 16): domyślnie tymczasowy, test nie
+    pisze do repo. Odświeżenie docs/ui/ tylko jawnie:
+    UGV_SCREENSHOT_DIR=docs/ui python3 tests/<ten test>."""
+    env = os.environ.get("UGV_SCREENSHOT_DIR")
+    out = Path(env) if env else Path(tempfile.mkdtemp(prefix="ugv-ui-"))
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 
 
 def launch(pw):
@@ -172,8 +183,7 @@ def logic_test(browser, template):
 
 
 def layout_and_shots(browser):
-    out = ROOT / "docs/ui"
-    out.mkdir(parents=True, exist_ok=True)
+    out = screenshot_dir()
     shots = [("pc", {"width": 1600, "height": 900}, "dark", False),
              ("telefon", {"width": 390, "height": 844}, "light", True)]
     for name, viewport, theme, mobile in shots:

@@ -10,6 +10,16 @@ PORT = 18083
 BASE = f"http://127.0.0.1:{PORT}"
 
 
+def screenshot_dir():
+    """Katalog zrzutów (ustalenie 16): domyślnie tymczasowy, test nie
+    pisze do repo. Odświeżenie docs/ui/ tylko jawnie:
+    UGV_SCREENSHOT_DIR=docs/ui python3 tests/<ten test>."""
+    env = os.environ.get("UGV_SCREENSHOT_DIR")
+    out = Path(env) if env else Path(tempfile.mkdtemp(prefix="ugv-ui-"))
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
 def api(path, body=None):
     req = urllib.request.Request(
         BASE + path,
@@ -66,7 +76,7 @@ def main():
                 api("/api/status"); break
             except Exception:
                 time.sleep(0.2)
-        out = ROOT / "docs/ui"; out.mkdir(parents=True, exist_ok=True)
+        out = screenshot_dir()
         with sync_playwright() as pw:
             browser = launch(pw)
             # --- telefon 390x844: domyślnie Jazda w DEMO ---
