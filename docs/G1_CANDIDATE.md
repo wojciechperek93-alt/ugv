@@ -61,3 +61,27 @@ bash tests/nav2_e2e/run_nav2_e2e.sh
 - G1.5 — sześć scenariuszy Nav2, dwa zaniki danych i STOP podczas obrotu.
   Wynik 8/8 sprzed zaostrzenia kryteriów nie wystarcza do zaliczenia.
 - G1.6 — wymagany niezależny przegląd zmian i rozliczenie P0/P1 w #26.
+
+## Powiązanie z rejestrem #26
+
+| ID | Dowód i granica weryfikacji |
+|---|---|
+| 01, 02, 20 | test_g1_freshness, test_codex02_stop_panelu, test_stop_contracts. Sprzętowy STOP wymaga pomiaru. |
+| 04, 05, 10 | test_codex04_osoba_zwierze, test_codex05_teleop_collision, test_codex10_operator_link, SIL. Brak oceny modelu w nocy. |
+| 06 | test_d134_supervised sprawdza FAULT przy terminie i braku postępu. SIL wymaga potwierdzenia konfiguracji przez status węzła przed startem. |
+| 07, 08, 09, 11 | test_fault_resume_diagnosis, test_codex08_reconnect_lock, test_codex09_mcu_ready, test_esp32_port_alias. Port i numer seryjny do sprawdzenia na SBC. |
+| 12, 14, 15, 16 | test_codex12_rpm_current_trip, test_freshness_wrap.cpp, test_safety_gates, test_codex16_ci_hygiene. Prądy i QoS rzeczywistego skanera pozostają do pomiaru. |
+| 17, 18, 19, 21, W1 | test_codex_17_18_bridge_sros2, test_codex19_no_amplification, test_codex21_eferu_templates, test_control_logic.cpp. Wymagany test z rzeczywistym watchdogiem i firmware płyt. |
+| 03, 13, 22–24 | G2+ ze sprzętem. Znaki miksera, RC hold-last, transport POWER, mapa posesji, hamowanie i czujniki pozostają niepotwierdzone. |
+
+Limity dla krótkich tras SIL wynoszą 120 s na cel oraz 60 s bez
+zbliżenia do celu. Mają wykryć długi postój przed końcem limitu scenariusza
+i umożliwić normalne przeplanowanie przy dwóch blokadach. Są to założenia
+testowe. Wartości produkcyjne domyślnie wynoszą zero. Przed jazdą trzeba
+dobrać je do długości odcinków i terenu oraz potwierdzić na starcie.
+Sprawdzić zawinięcie czasu także poza standardowym krokiem CI.
+
+```bash
+g++ -std=c++17 -fsanitize=address,undefined -no-pie tests/test_freshness_wrap.cpp -o /tmp/g1-wrap
+/tmp/g1-wrap
+```

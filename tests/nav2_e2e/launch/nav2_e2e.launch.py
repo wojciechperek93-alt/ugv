@@ -108,7 +108,8 @@ def _launch(context, *args, **kwargs):
                 "frame_id": "map",
                 "stop_topic": "/cmd_vel",
                 "nav_server_wait_s": 60.0,
-                "goal_timeout_s": 0.0,
+                "goal_timeout_s": 120.0,
+                "progress_window_s": 60.0,
                 # Bramki niewylaczalne w REAL; tu jawnie wlaczane.
                 "require_gates": True,
                 # G1.5: heartbeat operatora (Codex 10) i pokrycie

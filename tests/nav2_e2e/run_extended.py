@@ -608,6 +608,8 @@ class Recorder:
     def gates_ready(self):
         return (
             self.startup.ready(self.node.get_clock().now().nanoseconds) and
+            self.mission_status.get("goal_timeout_s") == 120.0 and
+            self.mission_status.get("progress_window_s") == 60.0 and
             self.pose is not None and self.scan_count > 0 and
             self.mission_status.get("state") == "idle" and
             self.safety_gate.get("ok") is True and
@@ -706,6 +708,8 @@ class Recorder:
         gates_ok = self.wait_until(self.gates_ready, 60.0,
                                    "bramki RC/AUTO/energii/geofence")
         facts["gates_ready_before_start"] = gates_ok
+        for key in ("goal_timeout_s", "progress_window_s"):
+            facts[key] = self.mission_status.get(key)
         print(f"[E2E] bramki gotowe: {gates_ok}; "
               f"safety={self.safety_gate}; bridge={self.bridge_status}; "
               f"battery={self.battery_percentage}; "
