@@ -158,6 +158,26 @@ def test_battery_percentage_unknown_or_stale():
     assert battery_percentage(30.0, "12S") is None   # poniżej wiarygodnego
     assert battery_percentage(0.0, "10S") is None    # brak płyty != 0%
 
+def test_nav_spin_rise_after_collision_monitor():
+    limit = ns["NavSpinRiseLimit"](0.125)  # 1.0 rad/s² in SIL
+    assert limit.apply(0., 0., -0.1, 0, "nav") == 0.
+    samples = [limit.apply(i * 0.05, 0., -0.1, 0, "nav")
+               for i in range(1, 21)]
+    first = next(v for v in samples if v)
+    assert 0.05 <= abs(first) <= 0.05625
+    assert math.isclose(samples[-1], -0.1)
+    assert limit.apply(1.05, 0., -0.06, 0, "nav") == -0.06
+    assert limit.apply(1.10, 0., 0., 1, "stop_panel") == 0.
+    assert limit.apply(5.00, 0., -0.1, 0, "nav") == 0.
+    assert limit.apply(5.05, 0., -0.1, 0, "nav") == 0.
+    assert limit.apply(5.10, 0.2, -0.1, 0, "nav") == -0.1
+    assert limit.apply(5.15, 0., -0.1, 0, "teleop") == -0.1
+    assert limit.apply(5.20, 0., 0.1, 0, "nav") == 0.
+    assert limit.apply(5.25, 0., 0.1, 0, "nav") == 0.
+    assert limit.apply(5.30, 0., 0., 0, "nav") == 0.
+    assert limit.apply(5.35, 0., 0.1, 0, "nav") == 0.
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
