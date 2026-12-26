@@ -108,11 +108,16 @@ def twist_to_cmd(linear_x, angular_z, max_speed, track_width,
     v_left = v - omega*track/2, v_right = v + omega*track/2;
     ESP32: speed = (L+R)/2, steer = (R-L)/2. Normalizacja przez
     efektywne maksimum AUTO (max_speed * patrol_limit), zeby zadana
-    predkosc byla predkoscia rzeczywista. Niezerowa komenda ponizej
-    martwej strefy firmware jest podnoszona do deadband+0.001
-    (kompensacja; minimalna predkosc AUTO = deadband * efektywne
-    maksimum, realna wartosc TBD kalibracja). Dokladne zero zostaje
-    zerem: gotowosc AUTO i STOP wymagaja zerowej ramki.
+    predkosc byla predkoscia rzeczywista. Skladowa ponizej martwej
+    strefy firmware jest zerowana (zatrzymanie tej osi), NIGDY
+    podnoszona: podbicie do deadband przekraczalo zadana predkosc
+    takze po ograniczniku Nav2 i zmienialo krzywizne toru (audyt
+    Codex, ustalenie 19 P0 / proba S2). Minimalna wykonalna
+    predkosc AUTO to deadband * efektywne maksimum (realna wartosc
+    TBD kalibracja progu ruszenia); zadanie ponizej niej jest
+    niewykonalne i konczy sie postojem, nie szybsza jazda.
+    Dokladne zero zostaje zerem: gotowosc AUTO i STOP wymagaja
+    zerowej ramki.
     """
     if not (math.isfinite(linear_x) and math.isfinite(angular_z)):
         return None
@@ -122,8 +127,8 @@ def twist_to_cmd(linear_x, angular_z, max_speed, track_width,
 
     def shape(value):
         value = max(-1.0, min(1.0, value))
-        if 0.0 < abs(value) < deadband:
-            value = math.copysign(deadband + 0.001, value)
+        if abs(value) < deadband:
+            return 0.0
         return value
 
     return (shape(throttle), shape(steer))

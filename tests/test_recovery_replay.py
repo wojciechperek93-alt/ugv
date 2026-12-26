@@ -68,8 +68,22 @@ def replay(segments, gate_ok=True, panel_stop=False):
     return frames, drives
 
 
+# BackUp -0.15 m/s: powyzej minimalnej wykonalnej predkosci AUTO
+# (martwa strefa 0.05 * maks. efektywne 2.2 = 0.11 m/s). Dawne
+# -0.045 dzialalo tylko dzieki podbijaniu komendy przez most,
+# usunietemu jako ustalenie 19 P0 audytu Codex (proba S2).
 RECOVERY = [(0.5, (0.0, 0.0)), (1.0, (0.5, 0.0)),
-            (1.0, None), (2.0, (-0.045, 0.0))]
+            (1.0, None), (2.0, (-0.15, 0.0))]
+
+
+def test_backup_below_feasible_minimum_stops():
+    # BackUp ponizej progu ruszenia nie jest wzmacniany: pojazd
+    # stoi (fail-safe), zamiast cofac szybciej, niz zadano.
+    _frames, drives = replay(
+        [(0.5, (0.0, 0.0)), (1.0, (0.5, 0.0)),
+         (1.0, None), (2.0, (-0.045, 0.0))])
+    assert max(drives) > 0.4
+    assert min(drives) == 0.0
 
 
 def test_backup_after_cmd_gap_reverses():
