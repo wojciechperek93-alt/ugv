@@ -87,13 +87,18 @@ def _status(node, **kw):
     node.send("/ugv/status", {**base, **kw})
 
 
-def _odom(node, speed):
+def _odom(node, speed, yaw_rate=0.0):
+    # None = pola brak w wiadomości (nieznana oś, NIE zero).
+    twist = SimpleNamespace()
+    if speed is not None:
+        twist.linear = SimpleNamespace(x=speed)
+    if yaw_rate is not None:
+        twist.angular = SimpleNamespace(z=yaw_rate)
     node.subs["/odom"](SimpleNamespace(
         pose=SimpleNamespace(pose=SimpleNamespace(
             position=SimpleNamespace(x=1.0, y=2.0),
             orientation=SimpleNamespace(x=0, y=0, z=0, w=1))),
-        twist=SimpleNamespace(twist=SimpleNamespace(
-            linear=SimpleNamespace(x=speed)))))
+        twist=SimpleNamespace(twist=twist)))
 
 
 def test_adapter_stop_confirmation_split():
@@ -121,6 +126,74 @@ def test_adapter_stop_confirmation_split():
     assert st["stop_physically_confirmed"], st
     assert ad.reset_stop()["ok"]
     print("adapter stop confirmation: OK")
+
+
+def test_adapter_stop_rotation_freshness_and_revocation():
+    # Codex 01 (P0) + 20: obrót w miejscu (vx=0, wz!=0) NIE potwierdza
+    # fizycznego STOP; obie osie muszą być znane i świeże; potwierdzenie
+    # jest bieżące, nie historyczne — ruch / brak danych / zmiana źródła
+    # je cofają.
+    node, ad, clock = _adapter()
+    ad.stop()
+    clock[0] += 0.1
+    _status(node)                       # most potwierdził polecenie STOP
+    node.send("/ugv/mission_status", {"state": "paused"})
+    _odom(node, 0.0, yaw_rate=1.0)      # obrót 1 rad/s przy vx=0
+    st = ad.status()
+    assert st["stop_command_confirmed"], st
+    assert not st["stop_confirmed"], st
+    assert not st["stop_physically_confirmed"], st
+    assert not ad.reset_stop()["ok"]    # reset przy obrocie zablokowany
+    assert ad.status()["stop_latch"]
+    _odom(node, 0.0, yaw_rate=-1.0)     # obrót w drugą stronę też nie
+    assert not ad.status()["stop_physically_confirmed"]
+    _odom(node, 0.0, yaw_rate=0.051)    # tuż nad progiem obrotu
+    assert not ad.status()["stop_physically_confirmed"]
+    # obie osie ~0 i świeże -> potwierdzenie
+    _odom(node, 0.0, yaw_rate=0.0)
+    st = ad.status()
+    assert st["stop_confirmed"] and st["stop_physically_confirmed"], st
+    # ruch PO potwierdzeniu cofa je (20), osobno obrót i jazda
+    _odom(node, 0.0, yaw_rate=1.0)
+    assert not ad.status()["stop_physically_confirmed"]
+    _odom(node, 0.0, yaw_rate=0.0)
+    assert ad.status()["stop_physically_confirmed"]
+    _odom(node, 0.5, yaw_rate=0.0)
+    assert not ad.status()["stop_physically_confirmed"]
+    # brak/nieprawidłowa oś = nieznana, nigdy zero (20)
+    for speed, yaw_rate in ((0.0, None), (None, 0.0),
+                            (0.0, float("nan")), (float("inf"), 0.0),
+                            (0.0, "0"), (True, 0.0)):
+        _odom(node, 0.0, yaw_rate=0.0)
+        assert ad.status()["stop_physically_confirmed"]
+        _odom(node, speed, yaw_rate=yaw_rate)
+        assert not ad.status()["stop_physically_confirmed"], \
+            (speed, yaw_rate)
+    # cisza odometrii: po wygaśnięciu świeżości potwierdzenie znika,
+    # także gdy status mostu jest świeży (świeżość obu osi wymagana)
+    _odom(node, 0.0, yaw_rate=0.0)
+    assert ad.status()["stop_physically_confirmed"]
+    clock[0] += 2.1                     # > ODOM_FRESH_S i STATUS_FRESH_S
+    assert not ad.status()["stop_physically_confirmed"]
+    _status(node)                       # świeży status, stara odometria
+    st = ad.status()
+    assert st["stop_command_confirmed"], st
+    assert not st["stop_physically_confirmed"], st
+    # świeża tylko jedna oś nie wystarcza
+    _odom(node, 0.0, yaw_rate=None)
+    assert not ad.status()["stop_physically_confirmed"]
+    _odom(node, None, yaw_rate=0.0)
+    assert not ad.status()["stop_physically_confirmed"]
+    _odom(node, 0.0, yaw_rate=0.0)
+    assert ad.status()["stop_physically_confirmed"]
+    # zmiana źródła na aktywne cofa potwierdzenie polecenia i fizyczne
+    _status(node, source="nav", state="ARMED", stop_reason=None)
+    st = ad.status()
+    assert not st["stop_command_confirmed"], st
+    assert not st["stop_physically_confirmed"], st
+    _status(node)
+    assert ad.status()["stop_physically_confirmed"]
+    print("adapter stop rotation/freshness/revocation: OK")
 
 
 def test_adapter_unknown_mission_blocks_reset():
