@@ -293,8 +293,21 @@ class StopLatches:
 # SBC zablokowane (fail-closed). Komenda zerowa i STOP nigdy nie są
 # blokowane. RC/manual (CH4) i E-stop działają w ESP32 poza mostem
 # i pozostają niezależne od tej bramki.
+# Codex 05: ramka niesie też zgodę kierunkową geometrii strefy STOP
+# Nav2 (clear_forward/clear_reverse/clear_rotate, liczona w
+# safety_gates ze świeżego skanu) — teleop nie omija już
+# collision_monitora; brak/zła zgoda = stop dla ruchu w tę stronę.
 AUTO_GATE_SOURCES = ("mission_gates", "safety_gates")
 AUTO_GATE_TIMEOUT_S = 2.0
+CLEARANCE_KEYS = ("forward", "reverse", "rotate")
+
+
+def _frame_clearance(data):
+    """Zgoda kierunkowa z ramki bramki; brak/nie-bool = False
+    (stary kontrakt bez geometrii nie otwiera ruchu — fail-closed)."""
+    if not isinstance(data, dict):
+        return {k: False for k in CLEARANCE_KEYS}
+    return {k: data.get("clear_" + k) is True for k in CLEARANCE_KEYS}
 
 
 def validate_auto_gate(data, now_stamp=None,
@@ -339,6 +352,7 @@ class AutoGateState:
         self.ok = False
         self.reason = "brak stanu bramki AUTO"
         self.receipt_t = None
+        self._clearance = {k: False for k in CLEARANCE_KEYS}
 
     def update(self, data, now, now_stamp=None):
         """True gdy ramka poprawna i przyjęta; zła ramka = zamknięta."""
@@ -353,11 +367,24 @@ class AutoGateState:
             self.ok = False
             self.reason = reason if not valid else "bramka: zly czas odbioru"
             self.receipt_t = None
+            self._clearance = {k: False for k in CLEARANCE_KEYS}
             return False
         self.ok = ok
         self.reason = reason
         self.receipt_t = float(now)
+        self._clearance = _frame_clearance(data)
         return True
+
+    def clearance(self, now):
+        """Świeża zgoda kierunkowa strefy STOP; nieświeża/zła ramka
+        = wszystkie kierunki zamknięte (fail-closed, Codex 05)."""
+        try:
+            age = self.age_s(now)
+            if age is None or not (0.0 <= age <= self.timeout_s):
+                return {k: False for k in CLEARANCE_KEYS}
+            return dict(self._clearance)
+        except Exception:
+            return {k: False for k in CLEARANCE_KEYS}
 
     def age_s(self, now):
         if self.receipt_t is None or isinstance(now, bool) \
@@ -389,19 +416,51 @@ def _is_zero_cmd(cmd):
         and math.isfinite(v) and float(v) == 0.0 for v in values)
 
 
+def _cmd_clear(cmd, clearance):
+    """Czy zgoda kierunkowa obejmuje komendę (throttle, steer):
+    throttle>0 przód, <0 tył, steer!=0 obrót (łuk wymaga obu).
+    Brak zgody / zła komenda = False; zero = True."""
+    if _is_zero_cmd(cmd):
+        return True
+    try:
+        throttle, steer = cmd
+    except (TypeError, ValueError):
+        return False
+    if not all(not isinstance(v, bool) and isinstance(v, (int, float))
+               and math.isfinite(v) for v in (throttle, steer)):
+        return False
+    if not isinstance(clearance, dict):
+        return False
+    if throttle > 0 and clearance.get("forward") is not True:
+        return False
+    if throttle < 0 and clearance.get("reverse") is not True:
+        return False
+    if steer != 0 and clearance.get("rotate") is not True:
+        return False
+    return True
+
+
 def gated_arbitrate(now, teleop, teleop_t, nav, nav_t,
                     teleop_timeout=0.5, cmd_timeout=0.4,
-                    teleop_stop=False, auto_gate_ok=False):
+                    teleop_stop=False, auto_gate_ok=False, clearance=None):
     """Arbitraż z bramką AUTO na wyjściu mostu: przy zamkniętej bramce
     KAŻDA niezerowa komenda SBC — z /cmd_vel (Nav2/misja/inne źródło)
     i z /cmd_vel_teleop (panel/teleop), bez wyjątku — daje STOP
     ("stop_auto_gate"), a nie ruch. Komenda zerowa z obu źródeł zawsze
     przechodzi, a zatrzask STOP po teleopie / jawny STOP nigdy nie są
-    blokowane. RC/manual i E-stop są w ESP32, poza tym arbitrażem."""
+    blokowane. RC/manual i E-stop są w ESP32, poza tym arbitrażem.
+
+    Codex 05: przy otwartej bramce AUTO niezerowa komenda wymaga też
+    zgody kierunkowej strefy STOP (clearance z safety_gates, ta sama
+    geometria co collision_monitor Nav2) — teleop ku bliskiej
+    przeszkodzie, obrót przy przeszkodzie w strefie i brak danych
+    geometrii dają STOP ("stop_collision"), nie ruch."""
     cmd, stop, source = arbitrate(now, teleop, teleop_t, nav, nav_t,
                                   teleop_timeout, cmd_timeout,
                                   teleop_stop=teleop_stop)
     if auto_gate_ok is True:
+        if source in ("teleop", "nav") and not _cmd_clear(cmd, clearance):
+            return (0.0, 0.0), 1, "stop_collision"
         return cmd, stop, source
     if source == "stop":
         # Luka komend przy zamkniętej bramce: przyczyną STOP jest
@@ -529,6 +588,12 @@ class ZeroAfterStopGate:
             self.need_zero = True
             if source == self.GAP_SOURCE:
                 pass  # zwykła luka przy ważnej bramce: bez zatrzasku
+            elif source == "stop_collision":
+                # STOP strefy kolizji (Codex 05) jak collision_monitor
+                # Nav2: bez zatrzasku zezwolenia — po zwolnieniu toru
+                # albo zmianie kierunku od przeszkody ruch wraca po
+                # zerowej ramce, bez resetu operatora (recovery Nav2).
+                pass
             elif source == "stop_auto_gate" and auto_gate_ok is False:
                 # Zamknięta bramka przed pierwszym zezwoleniem (start
                 # systemu): blokada bieżąca, bez zatrzasku. Utrata po
@@ -719,6 +784,7 @@ class UgvBridge(Node):
             "drive_available": bool(ready),
             "auto_gate_ok": bool(self.auto_gate.is_ok(time.monotonic())),
             "auto_gate_reason": self.auto_gate.reason,
+            "collision_clear": self.auto_gate.clearance(time.monotonic()),
             "auto_gate_age_s": (round(self.auto_gate.age_s(
                 time.monotonic()), 2)
                 if self.auto_gate.age_s(time.monotonic()) is not None
@@ -777,7 +843,8 @@ class UgvBridge(Node):
             self.cmd, self.cmd_time,
             self.get_parameter("teleop_timeout").value,
             self.get_parameter("cmd_timeout").value,
-            teleop_stop=self.teleop_stop, auto_gate_ok=gate_ok)
+            teleop_stop=self.teleop_stop, auto_gate_ok=gate_ok,
+            clearance=self.auto_gate.clearance(now))
         # Kontrakt ESP32: po zwykłej luce komend pierwsza niezerowa
         # komenda musi być poprzedzona świeżą zerową ramką stop=0
         # (ZeroAfterStopGate). Utrata bramki AUTO / jawny STOP

@@ -13,8 +13,53 @@ w węźle ROS przeliczane na monotonic wg wieku stempla pomiaru):
   odświeża lokalizacji, nawet jeśli wiadomość właśnie przyszła;
 - skan: pełny LaserScan (ranges, kąty, zakres, frame_id, stempel),
   sam znacznik czasu odbioru nie wystarcza.
+
+Geometria strefy STOP (Codex 05): ta sama co PolygonStop
+collision_monitora Nav2 (nav2_params.yaml) — prostokąt
+x -0,55..0,65, y -0,55..0,55 w base_footprint, min_points=4.
+Nav2 widzi ją tylko na torze /cmd_vel; teleop /cmd_vel_teleop omijał
+monitor, a bramka badała wyłącznie świeżość skanu. Dlatego zgoda
+kierunkowa (przód/tył/obrót) liczona jest tutaj ze świeżego skanu
+i egzekwowana w moście na każdej komendzie SBC. Wymiary strefy są
+TBD do pomiaru obrysu (ustalenie 23) — zmiana w nav2_params.yaml
+wymaga tej samej zmiany tutaj.
 """
 import math
+
+# PolygonStop z nav2_params.yaml (collision_monitor), base_footprint.
+STOP_POLYGON = ((0.65, 0.55), (0.65, -0.55), (-0.55, -0.55), (-0.55, 0.55))
+STOP_MIN_POINTS = 4  # min_points PolygonStop
+
+
+def _in_stop_polygon(x, y):
+    xs = [p[0] for p in STOP_POLYGON]; ys = [p[1] for p in STOP_POLYGON]
+    return min(xs) <= x <= max(xs) and min(ys) <= y <= max(ys)
+
+
+def stop_zone_blocked(points, vx, omega):
+    """True, gdy >=STOP_MIN_POINTS punktów skanu (base_footprint) leży
+    w strefie STOP na torze żądanego ruchu: vx>0 przód (x>=0), vx<0
+    tył (x<=0), omega!=0 obrót (cała strefa — obrys zamiata prostokąt).
+    Ruch łukowy wymaga wolnego przodu/tyłu i obrotu (jak STOP Nav2).
+    Komenda zerowa nie jest blokowana; zła komenda/punkty = blokada."""
+    if not (_finite_number(vx) and _finite_number(omega)):
+        return True
+    if vx == 0 and omega == 0:
+        return False
+    try:
+        pts = [(float(x), float(y)) for x, y in points]
+    except (TypeError, ValueError):
+        return True
+    if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in pts):
+        return True
+    inside = [(x, y) for x, y in pts if _in_stop_polygon(x, y)]
+    if omega != 0 and len(inside) >= STOP_MIN_POINTS:
+        return True
+    if vx > 0 and sum(1 for x, _ in inside if x >= 0) >= STOP_MIN_POINTS:
+        return True
+    if vx < 0 and sum(1 for x, _ in inside if x <= 0) >= STOP_MIN_POINTS:
+        return True
+    return False
 
 
 def _dist_point_segment(p, a, b):
@@ -124,6 +169,10 @@ class SafetyGates:
         self.clock_skew_s = max(0.0, float(clock_skew_s))
         self.position = None; self.position_t = None
         self.scan_t = None
+        # Geometria ostatniego ważnego skanu w base_footprint:
+        # punkty + pokrycie kątowe; None = brak danych = stop (Codex 05).
+        self.scan_points = None
+        self.scan_angles = None  # (angle_min, angle_max) w base_footprint
         self.battery_pct = None; self.battery_t = None
         self.position_jump = False
 
@@ -224,12 +273,18 @@ class SafetyGates:
         return all(_finite_number(v) and range_min <= v <= range_max
                    for v in values)
 
-    def update_scan(self, scan=None, now=None, stamp=_NO_STAMP, **fields):
+    def update_scan(self, scan=None, now=None, stamp=_NO_STAMP,
+                    scan_offset=None, **fields):
         """Przyjmij skan tylko po walidacji treści i stempla pomiaru.
 
         Sam czas odbioru (stary kontrakt update_scan(now)) jest
         odrzucany. Nieprawidłowa treść kasuje poprzedni skan
         (fail-closed od razu); stary stempel go nie odświeża.
+
+        scan_offset=(x, y, yaw): położenie ramki skanu w base_footprint
+        (węzeł: TF base_footprint <- frame skanu). Bez poprawnego
+        offsetu świeżość skanu działa jak dotąd, ale geometria jest
+        nieznana i motion_clear() zamyka ruch (fail-closed, Codex 05).
         """
         if _finite_number(scan) and now is None:
             now, scan = scan, None  # legacy: brak treści = brak skanu
@@ -242,13 +297,87 @@ class SafetyGates:
             return False  # węzeł: zerowy/brakujący stempel pomiaru
         if not self.validate_scan(scan, **fields):
             self.scan_t = None
+            self.scan_points = None; self.scan_angles = None
             return False
         if self._stamp_age(stamp, now, self.scan_max_age_s) is None:
             return False
         if self.scan_t is not None and float(stamp) < self.scan_t:
             return False
         self.scan_t = float(stamp)
+        self.scan_points, self.scan_angles = self._scan_geometry(
+            scan, fields, scan_offset)
         return True
+
+    def _scan_geometry(self, scan, fields, scan_offset):
+        """Punkty skanu w base_footprint + pokrycie kątowe albo
+        (None, None), gdy offsetu brak/jest zły (geometria nieznana)."""
+        try:
+            ox, oy, oyaw = scan_offset
+        except (TypeError, ValueError):
+            return None, None
+        if not all(_finite_number(v) for v in (ox, oy, oyaw)):
+            return None, None
+        ranges = list(self._scan_field(scan, "ranges", fields))
+        angle_min = float(self._scan_field(scan, "angle_min", fields))
+        angle_max = float(self._scan_field(scan, "angle_max", fields))
+        inc = float(self._scan_field(scan, "angle_increment", fields))
+        cos_y, sin_y = math.cos(oyaw), math.sin(oyaw)
+        points = []
+        for i, r in enumerate(ranges):
+            a = angle_min + i * inc
+            px, py = float(r) * math.cos(a), float(r) * math.sin(a)
+            points.append((ox + px * cos_y - py * sin_y,
+                           oy + px * sin_y + py * cos_y))
+        return points, (angle_min + oyaw, angle_max + oyaw)
+
+    @staticmethod
+    def _covers(angles, targets):
+        """Czy przedział kątowy skanu obejmuje wszystkie kąty docelowe
+        (z zawijaniem co 2pi; skan 360° obejmuje wszystko)."""
+        if angles is None:
+            return False
+        lo, hi = angles
+        if hi - lo >= 2 * math.pi - 1e-9:
+            return True
+        for t in targets:
+            if not any(lo - 1e-9 <= t + k * 2 * math.pi <= hi + 1e-9
+                       for k in (-1, 0, 1)):
+                return False
+        return True
+
+    def motion_clear(self, vx, omega, now):
+        """(ok, powód): czy świeży skan dowodzi wolnego toru ruchu
+        (vx, omega) wg strefy STOP Nav2. Brak/przeterminowanie skanu,
+        nieznana geometria (brak TF ramki skanu), brak pokrycia
+        kątowego kierunku albo przeszkoda w strefie = stop."""
+        if not (_finite_number(vx) and _finite_number(omega)):
+            return False, "zla_komenda_ruchu"
+        if vx == 0 and omega == 0:
+            return True, ""
+        if not self.scan_ok(now) or self.scan_points is None:
+            return False, "brak_geometrii_swiezego_skanu"
+        # Pokrycie: narożniki strefy STOP w kierunku ruchu; obrót
+        # wymaga dowodu dookoła (przód/boki/tył), nie tylko przodu.
+        front = math.atan2(0.55, 0.65); rear = math.atan2(0.55, 0.55)
+        if vx > 0 and not self._covers(self.scan_angles, (-front, front)):
+            return False, "skan_bez_pokrycia_przodu"
+        if vx < 0 and not self._covers(
+                self.scan_angles, (math.pi - rear, math.pi + rear)):
+            return False, "skan_bez_pokrycia_tylu"
+        if omega != 0 and not self._covers(
+                self.scan_angles,
+                (-front, front, math.pi / 2, -math.pi / 2,
+                 math.pi - rear, math.pi + rear)):
+            return False, "skan_bez_pokrycia_obrotu"
+        if stop_zone_blocked(self.scan_points, vx, omega):
+            return False, "przeszkoda_w_strefie_stop"
+        return True, ""
+
+    def clearance(self, now):
+        """Zgoda kierunkowa dla mostu: {forward, reverse, rotate}."""
+        return {"forward": self.motion_clear(1.0, 0.0, now)[0],
+                "reverse": self.motion_clear(-1.0, 0.0, now)[0],
+                "rotate": self.motion_clear(0.0, 1.0, now)[0]}
 
     # --- energia ---------------------------------------------------------
     def update_energy(self, percentage, now, stamp=_NO_STAMP):
