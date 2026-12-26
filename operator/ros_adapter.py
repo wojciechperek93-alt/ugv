@@ -173,6 +173,11 @@ class RosAdapter:
         # (brak pola / NaN / inf), nigdy zastępowana zerem.
         self._vel_ms, self._vel_ms_t = None, None
         self._vel_rads, self._vel_rads_t = None, None
+        # Kolejność odbioru odometrii (jak _status_seq dla statusu):
+        # próbka sprzed żądania STOP nie potwierdza postoju po STOP,
+        # także gdy jest jeszcze świeża (Codex, PR #28).
+        self._odom_seq = 0
+        self._vel_ms_seq, self._vel_rads_seq = 0, 0
         self.battery_pct, self.battery_t = None, 0.0
         self.mission_raw, self.mission_t = None, 0.0
         self.route = []                             # ostatnia trasa z panelu
@@ -188,6 +193,7 @@ class RosAdapter:
         self.stop_requested_t = 0.0
         self._status_seq = 0
         self._stop_request_seq = 0
+        self._stop_request_odom_seq = 0
         self.pubs = {}
         if self.node is None and HAS_ROS:
             if not rclpy.ok():
@@ -256,10 +262,14 @@ class RosAdapter:
         yaw_rate = _finite_number(_get(twist, "angular", "z"))
         with self.lock:
             now = self.clock()
+            self._odom_seq += 1
             self._vel_ms = speed
             self._vel_ms_t = now if speed is not None else None
+            self._vel_ms_seq = self._odom_seq if speed is not None else 0
             self._vel_rads = yaw_rate
             self._vel_rads_t = now if yaw_rate is not None else None
+            self._vel_rads_seq = self._odom_seq \
+                if yaw_rate is not None else 0
             if x is not None and y is not None:
                 qx = _get(ori, "x", default=0.0) or 0.0
                 qy = _get(ori, "y", default=0.0) or 0.0
@@ -438,14 +448,21 @@ class RosAdapter:
             self.clock() - self.last_t <= STATUS_FRESH_S
 
     def _speed_ok_locked(self):
-        """Obie osie ~0 na świeżych próbkach: True; znany ruch której-
-        kolwiek osi: False; brak/stara/nieprawidłowa próbka: None
-        (nieznana — nie potwierdza STOP)."""
+        """Obie osie ~0 na świeżych próbkach odebranych PO żądaniu
+        STOP: True; znany ruch którejkolwiek osi: False; brak/stara/
+        nieprawidłowa/przed-STOP próbka: None (nieznana — nie
+        potwierdza STOP). Postój sprzed STOP nie dowodzi postoju
+        po STOP, nawet gdy próbka jest jeszcze świeża (Codex, PR #28);
+        kolejność odbioru rozstrzyga sekwencja, jak dla statusu."""
         now = self.clock()
-        axes = ((self._vel_ms, self._vel_ms_t, STOP_LINEAR_EPS_MS),
-                (self._vel_rads, self._vel_rads_t, STOP_ANGULAR_EPS_RADS))
-        fresh = [(value, eps) for value, t, eps in axes
+        axes = ((self._vel_ms, self._vel_ms_t, self._vel_ms_seq,
+                 STOP_LINEAR_EPS_MS),
+                (self._vel_rads, self._vel_rads_t, self._vel_rads_seq,
+                 STOP_ANGULAR_EPS_RADS))
+        fresh = [(value, eps) for value, t, seq, eps in axes
                  if value is not None and t is not None
+                 and seq > self._stop_request_odom_seq
+                 and t >= self.stop_requested_t
                  and now - t <= ODOM_FRESH_S]
         if any(abs(value) > eps for value, eps in fresh):
             return False
@@ -484,8 +501,9 @@ class RosAdapter:
 
     def _confirms_stop_locked(self):
         """Potwierdzenie FIZYCZNEGO zatrzymania: polecenie potwierdzone
-        i ZNANE świeże prędkości obu osi ~0 (linear.x i angular.z).
-        Nieznana/stara oś nie potwierdza."""
+        i ZNANE świeże prędkości obu osi ~0 (linear.x i angular.z)
+        z odometrii odebranej po żądaniu STOP. Nieznana/stara/
+        sprzed-STOP oś nie potwierdza."""
         if not self._command_confirmed_locked():
             return False
         return self._speed_ok_locked() is True
@@ -734,6 +752,7 @@ class RosAdapter:
             self.stop_command_confirmed = False
             self.stop_requested_t = self.clock()
             self._stop_request_seq = self._status_seq
+            self._stop_request_odom_seq = self._odom_seq
         published = []
         zero = Twist()  # linear/angular = 0
         for name, msg in (

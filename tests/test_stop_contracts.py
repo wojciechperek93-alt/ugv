@@ -196,6 +196,38 @@ def test_adapter_stop_rotation_freshness_and_revocation():
     print("adapter stop rotation/freshness/revocation: OK")
 
 
+def test_adapter_stop_requires_odom_after_request():
+    # Codex (PR #28): odometria 100 ms PRZED żądaniem STOP + świeży
+    # status mostu, bez nowej odometrii, NIE potwierdza fizycznego
+    # zatrzymania — postój sprzed STOP nie dowodzi postoju po STOP.
+    # Wymagana odometria po żądaniu, obie osie, świeża.
+    node, ad, clock = _adapter()
+    _odom(node, 0.0, yaw_rate=0.0)      # obie osie ~0, przed STOP
+    clock[0] += 0.1                     # 100 ms później żądanie STOP
+    r = ad.stop()
+    assert not r["physically_confirmed"], r
+    clock[0] += 0.1
+    _status(node)                       # świeży status, brak nowej odom.
+    node.send("/ugv/mission_status", {"state": "paused"})
+    st = ad.status()
+    assert st["stop_command_confirmed"], st
+    assert not st["stop_confirmed"], st
+    assert not st["stop_physically_confirmed"], st
+    assert not ad.reset_stop()["ok"]    # reset też zablokowany
+    assert ad.status()["stop_latch"]
+    # po żądaniu, ale tylko jedna oś znana: nadal nie potwierdza
+    _odom(node, 0.0, yaw_rate=None)
+    assert not ad.status()["stop_physically_confirmed"]
+    _odom(node, None, yaw_rate=0.0)
+    assert not ad.status()["stop_physically_confirmed"]
+    # odometria po żądaniu, obie osie ~0 i świeże: potwierdza
+    _odom(node, 0.0, yaw_rate=0.0)
+    st = ad.status()
+    assert st["stop_confirmed"] and st["stop_physically_confirmed"], st
+    assert ad.reset_stop()["ok"]
+    print("adapter stop requires odom after request: OK")
+
+
 def test_adapter_unknown_mission_blocks_reset():
     node, ad, clock = _adapter()
     ad.stop()
