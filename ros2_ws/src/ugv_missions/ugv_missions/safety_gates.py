@@ -1,9 +1,11 @@
-"""Bramki bezpieczeństwa AUTO (M3/Q3): geofence, lokalizacja, skan, energia.
+"""Bramki bezpieczeństwa AUTO (M3/Q3): geofence, lokalizacja, skan, energia,
+pokrycie detekcji osoba/zwierzę (Codex 04).
 
 Czysta logika hosta. Brak konfiguracji obszaru / nieaktualna lokalizacja /
-brak świeżego, poprawnego skanu / nieznana lub niska energia = fail-closed
-dla AUTO. Nie zastępuje sprzętowego zabezpieczenia ani fizycznych
-pomiarów (TBD).
+brak świeżego, poprawnego skanu / nieznana lub niska energia / brak
+pokrycia detekcji (model niedostępny, brak świeżej klatki, status
+nieaktualny) = fail-closed dla AUTO. Nie zastępuje sprzętowego
+zabezpieczenia ani fizycznych pomiarów (TBD).
 
 Kontrakty wejść (wszystkie czasy w tej samej domenie zegara co `now`,
 w węźle ROS przeliczane na monotonic wg wieku stempla pomiaru):
@@ -12,7 +14,11 @@ w węźle ROS przeliczane na monotonic wg wieku stempla pomiaru):
 - TF/lokalizacja: pozycja + stempel pomiaru TF — stary stempel nie
   odświeża lokalizacji, nawet jeśli wiadomość właśnie przyszła;
 - skan: pełny LaserScan (ranges, kąty, zakres, frame_id, stempel),
-  sam znacznik czasu odbioru nie wystarcza.
+  sam znacznik czasu odbioru nie wystarcza;
+- detekcja: status /ugv/detection_status węzła detekcji ("ready" tylko
+  z załadowanym modelem; "mock"/"unavailable" to NIE pokrycie w REAL)
+  wraz z wiekiem ostatniej klatki — sam status bez świeżej klatki
+  nie otwiera bramki.
 """
 import math
 
@@ -45,6 +51,18 @@ def effective_require_gates(require_gates, use_sim_time):
     if not use_sim_time:
         return True
     return bool(require_gates)
+
+
+def effective_require_detection_coverage(require_detection, use_sim_time):
+    """Pokrycie detekcji osoba/zwierzę jest niewyłączalne w REAL (04).
+
+    Bez modelu (pusty model_path), kamery albo świeżego statusu detekcji
+    AUTO nie dostaje zgody na ruch. Parametr false jest honorowany
+    wyłącznie w symulacji (use_sim_time=true), jak require_gates.
+    """
+    if not use_sim_time:
+        return True
+    return bool(require_detection)
 
 
 class Geofence:
@@ -112,7 +130,10 @@ class SafetyGates:
     def __init__(self, geofence=None, reserve_pct=30.0,
                  localization_max_age_s=2.0, scan_max_age_s=1.0,
                  energy_max_age_s=10.0, max_position_jump_m=2.0,
-                 expected_scan_frame=None, clock_skew_s=0.5):
+                 expected_scan_frame=None, clock_skew_s=0.5,
+                 require_detection=False, allow_mock_detection=False,
+                 detection_status_max_age_s=5.0,
+                 detection_frame_max_age_s=5.0):
         self.geofence = geofence or Geofence()
         # Rezerwa w procentach (30 = 30%); wejście energii to ułamek 0..1.
         self.reserve_pct = float(reserve_pct)
@@ -122,6 +143,16 @@ class SafetyGates:
         self.max_position_jump_m = float(max_position_jump_m)
         self.expected_scan_frame = expected_scan_frame or None
         self.clock_skew_s = max(0.0, float(clock_skew_s))
+        # Pokrycie detekcji (04): domyślnie czysta logika nie wymaga
+        # (testy/symulacja jawnie włączają); węzeł w REAL wymusza True
+        # przez effective_require_detection_coverage.
+        self.require_detection = bool(require_detection)
+        # Mock to pokrycie wyłącznie w symulacji (jawny opt-in węzła).
+        self.allow_mock_detection = bool(allow_mock_detection)
+        self.detection_status_max_age_s = float(detection_status_max_age_s)
+        self.detection_frame_max_age_s = float(detection_frame_max_age_s)
+        self.detection_status = None; self.detection_status_t = None
+        self.detection_frame_age_s = None
         self.position = None; self.position_t = None
         self.scan_t = None
         self.battery_pct = None; self.battery_t = None
@@ -271,6 +302,49 @@ class SafetyGates:
         self.battery_t = float(stamp)
         return True
 
+    # --- pokrycie detekcji osoba/zwierzę (Codex 04) ----------------------
+    def update_detection_coverage(self, status, now, last_frame_age_s=None):
+        """Status węzła detekcji + wiek ostatniej klatki w chwili statusu.
+
+        "ready" znaczy załadowany model; "unavailable" (np. pusty
+        model_path), "mock" (poza symulacją), nieznany status, zły wiek
+        klatki albo zły czas zamykają bramkę (fail-closed). Zwraca
+        bieżącą ocenę pokrycia.
+        """
+        if not _finite_number(now):
+            self.detection_status = None; self.detection_status_t = None
+            self.detection_frame_age_s = None
+            return False
+        self.detection_status = str(status).strip().lower() \
+            if isinstance(status, str) else None
+        self.detection_status_t = float(now)
+        self.detection_frame_age_s = float(last_frame_age_s) \
+            if _finite_number(last_frame_age_s) \
+            and float(last_frame_age_s) >= 0 else None
+        return self.detection_ok(now)
+
+    def detection_ok(self, now):
+        if not self.require_detection:
+            return True
+        if not _finite_number(now) or self.detection_status_t is None:
+            return False
+        if self.detection_status == "ready":
+            pass
+        elif self.detection_status == "mock" \
+                and self.allow_mock_detection:
+            pass
+        else:
+            return False
+        status_age = float(now) - self.detection_status_t
+        if status_age < -self.clock_skew_s \
+                or status_age > self.detection_status_max_age_s:
+            return False
+        if self.detection_frame_age_s is None:
+            return False
+        # Klatka starzeje się od chwili statusu, nie od teraz.
+        frame_age = self.detection_frame_age_s + max(0.0, status_age)
+        return frame_age <= self.detection_frame_max_age_s
+
     # --- ocena -----------------------------------------------------------
     def localization_ok(self, now):
         return (self.position is not None
@@ -300,6 +374,8 @@ class SafetyGates:
             return False, "brak_swiezego_skanu"
         if not self.energy_ok(now):
             return False, "energia_ponizej_rezerwy_lub_nieznana"
+        if not self.detection_ok(now):
+            return False, "brak_pokrycia_detekcji_osoba_zwierze"
         if waypoints is not None and not self.geofence.route_ok(
                 waypoints, current=self.position):
             return False, "trasa_poza_obszarem"

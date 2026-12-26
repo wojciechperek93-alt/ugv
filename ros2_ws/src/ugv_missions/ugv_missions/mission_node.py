@@ -2,15 +2,23 @@
 
 Komendy operatora: /ugv/mission_cmd (std_msgs/String JSON
 {"action":"start|pause|resume|stop|cancel|waypoints|obstacle|
-obstacle_cleared","waypoints":[[x,y,yaw],...]}; plain-text też działa).
+obstacle_cleared|protective_cleared","waypoints":[[x,y,yaw],...]};
+plain-text też działa). protective_cleared = operator potwierdził,
+że strefa ochronna jest czysta po detekcji osoby/zwierzęcia.
 Łączność: /ugv/link_status (lost|ok). Przeszkoda też z /ugv/events
-(JSON {"type": "obstacle"} — np. przyszły radar mmWave).
+(JSON {"type": "obstacle"} — np. przyszły radar mmWave), a detekcja
+osoby/zwierzęcia ({"type": "osoba"|"zwierze"} z węzła detekcji)
+pauzuje misję tak samo jak przeszkoda (Codex 04). Pokrycie detekcji:
+status /ugv/detection_status — bez załadowanego modelu (pusty
+model_path), świeżej klatki albo świeżego statusu bramka AUTO jest
+zamknięta; w REAL niewyłączalne poza symulacją.
 Status: /ugv/mission_status (JSON), zdarzenia: /ugv/events (JSON
 {"type": kind, "msg": ...}: mission_started/mission_done/link_lost/
 obstacle/fault/mission_stop).
 
 Bezpieczeństwo (logika w mission_logic, testowana na hoście):
-- przeszkoda/utrata łączności => cancel celu Nav2 + STOP (zerowy Twist
+- przeszkoda/detekcja osoba-zwierzę/utrata łączności => cancel celu
+  Nav2 + STOP (zerowy Twist
   na stop_topic) i PAUSED; brak samoczynnego wznowienia — resume tylko
   komendą operatora i tylko gdy łączność wróciła / przeszkoda zniknęła;
 - ABORTED/REJECTED Nav2 => FAULT + STOP, bez automatycznych ponowień;
@@ -34,8 +42,11 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
 from .mission_logic import (LinkWatchdog, Mission, NavResult, State,
-                            goal_response_action, yaw_to_quaternion)
-from .safety_gates import Geofence, SafetyGates, effective_require_gates
+                            goal_response_action, protective_event_kind,
+                            yaw_to_quaternion)
+from .safety_gates import (Geofence, SafetyGates,
+                           effective_require_detection_coverage,
+                           effective_require_gates)
 
 _GOAL_STATUS = {
     GoalStatus.STATUS_SUCCEEDED: NavResult.SUCCEEDED,
@@ -58,6 +69,10 @@ class MissionNode(Node):
         # Bramki M3/Q3: w REAL niewyłączalne (require_gates=false jest
         # ignorowane poza symulacją use_sim_time=true), AUTO fail-closed.
         self.declare_parameter("require_gates", True)
+        # Pokrycie detekcji osoba/zwierzę (04): w REAL wymuszane True
+        # niezależnie od parametru; false honorowane tylko w symulacji
+        # (use_sim_time=true), mock-detektor też tylko w symulacji.
+        self.declare_parameter("require_detection_coverage", False)
         self.declare_parameter("scan_frame_id", "")  # pusty = dowolny niepusty
         self.declare_parameter("geofence_polygon", [0.0])  # płaska x,y,x,y...
         self.declare_parameter("geofence_margin_m", 0.5)
@@ -90,6 +105,14 @@ class MissionNode(Node):
             self.get_logger().warn(
                 "require_gates=false zignorowane w REAL "
                 "(bramki AUTO niewylaczalne poza symulacja)")
+        self._require_detection = effective_require_detection_coverage(
+            self.get_parameter("require_detection_coverage").value,
+            use_sim_time)
+        if self._require_detection and not bool(
+                self.get_parameter("require_detection_coverage").value):
+            self.get_logger().warn(
+                "require_detection_coverage=false zignorowane w REAL "
+                "(brak modelu/pokrycia detekcji = brak zgody na AUTO)")
         self.gates = SafetyGates(
             Geofence(polygon,
                      margin_m=float(self.get_parameter("geofence_margin_m").value),
@@ -97,7 +120,9 @@ class MissionNode(Node):
                          self.get_parameter("vehicle_radius_m").value)),
             reserve_pct=float(self.get_parameter("energy_reserve_pct").value),
             expected_scan_frame=str(
-                self.get_parameter("scan_frame_id").value) or None)
+                self.get_parameter("scan_frame_id").value) or None,
+            require_detection=self._require_detection,
+            allow_mock_detection=use_sim_time)
         try:
             self.mission = Mission(
                 wps, gates=self.gates,
@@ -124,6 +149,10 @@ class MissionNode(Node):
         self._cancel_pending = False
         self._cancel_confirmed = None
         self.create_subscription(String, "/ugv/events", self.on_event, 10)
+        # Pokrycie detekcji (04): status węzła detekcji zasila bramkę;
+        # brak wiadomości = status nieaktualny = bramka zamknięta.
+        self.create_subscription(String, "/ugv/detection_status",
+                                 self.on_detection_status, 10)
         self.create_subscription(
             LaserScan, str(self.get_parameter("scan_topic").value),
             self._on_scan, 10)
@@ -170,6 +199,14 @@ class MissionNode(Node):
             ok, reason = self.gates.check(time.monotonic())
         except Exception:
             ok, reason = False, "blad_oceny_bramki"
+        # Zatrzask detekcji/przeszkody zamyka też bramkę wyjściową
+        # mostu, nie tylko misję (inny tor /cmd_vel nie przejedzie).
+        mission = getattr(self, "mission", None)
+        if ok and mission is not None and mission.protective_present:
+            ok = False
+            reason = f"detekcja_{mission.protective_kind or 'osoba'}"
+        elif ok and mission is not None and mission.obstacle_present:
+            ok, reason = False, "przeszkoda_w_strefie"
         pub.publish(String(data=json.dumps({
             "ok": bool(ok), "reason": reason, "source": "mission_gates",
             "stamp": self.get_clock().now().nanoseconds / 1e9})))
@@ -244,10 +281,15 @@ class MissionNode(Node):
             m.obstacle()
         elif cmd == "obstacle_cleared":
             m.obstacle_cleared()
+        elif cmd == "protective_cleared":
+            # Tylko operator zdejmuje zatrzask detekcji (04); samo
+            # potwierdzenie nie wznawia misji.
+            m.protective_cleared()
         else:
             self.get_logger().warn(f"Nieznana komenda misji: {cmd!r}")
             return
         self._execute_actions()
+        self._publish_safety_gate()
         self.publish_status()
 
     def on_status(self, msg):
@@ -270,16 +312,50 @@ class MissionNode(Node):
         self.publish_status()
 
     def on_event(self, msg):
-        # Tylko przeszkoda z zewnątrz (np. radar); własne zdarzenia misji
-        # i detekcji osoba/pojazd/zwierze nie sterują misją.
+        # Przeszkoda z zewnątrz (np. radar) ORAZ detekcja osoby/
+        # zwierzęcia (04) pauzują misję; własne zdarzenia misji i
+        # pojazd nie sterują misją. Detekcja nie niesie odległości,
+        # więc każda jest traktowana jak w strefie ochronnej.
         try:
             ev = json.loads(msg.data)
         except (ValueError, TypeError):
             return
-        if isinstance(ev, dict) and ev.get("type") == "obstacle" \
-                and ev.get("source") != "mission":
+        if not isinstance(ev, dict) or ev.get("source") == "mission":
+            return
+        if ev.get("type") == "obstacle":
             self.mission.obstacle()
+        else:
+            kind = protective_event_kind(ev)
+            if kind is None:
+                return
+            self.get_logger().warn(
+                f"Detekcja {kind}: pauza misji (strefa ochronna)")
+            self.mission.protective_detection(kind)
+        self._execute_actions()
+        self._publish_safety_gate()
+        self.publish_status()
+
+    def on_detection_status(self, msg):
+        # Pokrycie detekcji (04): ready+świeża klatka otwiera bramkę,
+        # unavailable/mock/brak klatki zamyka; utrata w trakcie jazdy
+        # zatrzymuje misję od razu, nie dopiero w ticku.
+        try:
+            data = json.loads(msg.data)
+        except (ValueError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            self.gates.update_detection_coverage(
+                data.get("detection"), time.monotonic(),
+                last_frame_age_s=data.get("last_frame_age_s"))
+        else:
+            self.gates.update_detection_coverage(
+                None, time.monotonic(), last_frame_age_s=None)
+        self._publish_safety_gate()
+        if not self.mission.tick_gates():
+            self.get_logger().warn(
+                f"Bramka AUTO: {self.mission.blocked_reason}")
             self._execute_actions()
+            self._publish_safety_gate()
             self.publish_status()
 
     # --- wykonanie akcji logiki ------------------------------------------
@@ -494,6 +570,10 @@ class MissionNode(Node):
             "waypoints_total": len(m.waypoints),
             "current": m.current, "blocked_reason": m.blocked_reason,
             "link_ok": m.link_ok, "obstacle_present": m.obstacle_present,
+            "protective_present": m.protective_present,
+            "protective_kind": m.protective_kind,
+            "detection_coverage": self.gates.detection_status,
+            "detection_required": self.gates.require_detection,
             "goal_active": self._goal_handle is not None
                            or self._pending_goal is not None,
             "cancel_pending": self._cancel_pending,

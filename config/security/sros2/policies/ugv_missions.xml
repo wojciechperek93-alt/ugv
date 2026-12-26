@@ -19,6 +19,7 @@
             <topic>/ugv/status</topic>
             <topic>/ugv/link_status</topic>
             <topic>/ugv/events</topic>
+            <topic>/ugv/detection_status</topic>
             <topic>/scan</topic>
             <topic>/battery_state</topic>
             <topic>/odom_filtered</topic>
