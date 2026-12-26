@@ -18,13 +18,30 @@ docs.ros.org (ros-base + narzędzia). Pakiety systemowe:
     cd ~/ugv && ./install.sh --ros2   # buduje ros2_ws w miejscu
     source install/setup.bash
 
-## 3. ESP32 jako /dev/ugv_esp32 (udev)
-Sprawdź VID/PID: `lsusb` (TBD — wpisać do
-`ugv_bringup/systemd/99-ugv-esp32.rules`), potem:
+## 3. ESP32 jako /dev/ugv-esp32 (udev)
+Kanoniczny alias to `/dev/ugv-esp32` (ta sama nazwa w
+`config/ugv.yaml` i `ugv_bridge/config/bridge.yaml`; pilnuje tego
+`tests/test_esp32_port_alias.py`). Reguła
+`ugv_bringup/systemd/99-ugv-esp32.rules` dopasowuje nie tylko
+generyczne VID/PID Espressif (303a:1001, wspólne dla płytek
+ESP32-S3/C3), ale też numer seryjny konkretnej płytki UGV — inaczej
+alias mógłby wskazać obce ESP32. Numer seryjny jest w regule jako
+placeholder `TBD_SERIAL_ESP32_UGV` i trzeba go wpisać przed
+instalacją; do tego czasu symlink celowo nie powstaje
+(fail-closed). Odczyt numeru z podłączoną płytką (urządzenie
+`ttyACMx` potwierdź w `lsusb`/`dmesg`):
+
+    udevadm info --attribute-walk --name=/dev/ttyACM0 \
+      | grep -E 'idVendor|idProduct|serial'
+
+Wpisz odczytany `serial` w miejsce placeholdera w
+`src/ugv_bringup/systemd/99-ugv-esp32.rules` (jeśli płytka nie
+wystawia serial, użyj topologii portu `KERNELS==...` z tego samego
+attribute-walk — nie zgaduj wartości), potem:
 
     sudo cp src/ugv_bringup/systemd/99-ugv-esp32.rules /etc/udev/rules.d/
     sudo udevadm control --reload && sudo udevadm trigger
-    ls -l /dev/ugv_esp32
+    ls -l /dev/ugv-esp32   # ma wskazywać ttyACMx płytki UGV
 
 ## 4. Start ręczny
 

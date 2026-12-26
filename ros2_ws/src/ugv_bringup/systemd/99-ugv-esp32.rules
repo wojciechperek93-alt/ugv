@@ -1,2 +1,19 @@
-# Symlink /dev/ugv_esp32 dla ESP32 (VID/PID do potwierdzenia: lsusb, TBD)
-SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", SYMLINK+="ugv_esp32", TAG+="systemd"
+# Kanoniczny symlink /dev/ugv-esp32 dla ESP32 UGV (config/ugv.yaml
+# i bridge.yaml musza uzywac tej samej nazwy; pilnuje tego
+# tests/test_esp32_port_alias.py).
+#
+# VID/PID 303a:1001 to generyczny interfejs USB Espressif (kazda
+# plytka ESP32-S3/C3), wiec sama regula VID/PID przypisalaby alias
+# do dowolnego podlaczonego ESP32. Dlatego regula wymaga tez numeru
+# seryjnego konkretnej plytki UGV.
+#
+# TBD: wpisz prawdziwy numer seryjny plytki UGV w miejsce
+# TBD_SERIAL_ESP32_UGV ponizej. Odczyt na SBC z podlaczona plytka:
+#   udevadm info --attribute-walk --name=/dev/ttyACM0 \
+#     | grep -E 'idVendor|idProduct|serial'
+# (urzadzenie ttyACMx z lsusb/dmesg; jesli plytka nie wystawia
+# serial, zamien ATTRS{serial} na topologie portu, np.
+# KERNELS=="1-1.2" z tego samego attribute-walk -- nie zgaduj.)
+# Do czasu wpisania numeru symlink celowo NIE powstaje
+# (fail-closed): most nie otworzy obcego urzadzenia.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", ATTRS{serial}=="TBD_SERIAL_ESP32_UGV", SYMLINK+="ugv-esp32", TAG+="systemd"
