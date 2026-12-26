@@ -1,6 +1,6 @@
 ugv_bridge:
   ros__parameters:
-    port: /dev/ugv_esp32        # symlink udev, patrz ugv_bringup/systemd
+    port: /dev/ugv-esp32        # kanoniczny symlink udev (config/ugv.yaml), patrz ugv_bringup/systemd
     baud: 115200
     wheel_radius: 0.0825        # TBD pomiar pod obciążeniem
     track_width: 0.55           # TBD pomiar
