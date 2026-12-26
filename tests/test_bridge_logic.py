@@ -14,6 +14,7 @@ valid_telemetry = ns["valid_telemetry"]
 
 GOOD = {"state": "ARMED", "armed": 1, "auto": 1, "rc_ok": 1, "fault": 0,
         "estop": 0, "fs_guard": 0, "fb_f": 1, "fb_r": 1,
+        "auto_ready": 1, "mode_hold": 0,
         "rpm_fl": 0, "rpm_fr": 1.5, "rpm_rl": 0, "rpm_rr": 0,
         "vbat_f": 42.0, "vbat_r": 42.0}
 
@@ -49,9 +50,12 @@ def test_clamp():
 
 def test_valid_telemetry():
     assert valid_telemetry(GOOD)
-    assert valid_telemetry({**GOOD, "state": "DISARMED", "armed": 0})
-    assert valid_telemetry({**GOOD, "state": "FAULT", "armed": 0, "fault": 1})
-    assert valid_telemetry({**GOOD, "state": "ESTOP", "armed": 0, "estop": 1})
+    assert valid_telemetry({**GOOD, "state": "DISARMED", "armed": 0,
+                            "auto_ready": 0})
+    assert valid_telemetry({**GOOD, "state": "FAULT", "armed": 0, "fault": 1,
+                            "auto_ready": 0})
+    assert valid_telemetry({**GOOD, "state": "ESTOP", "armed": 0, "estop": 1,
+                            "auto_ready": 0})
     assert not valid_telemetry({**GOOD, "rpm_fl": "x"})
     assert not valid_telemetry({**GOOD, "rpm_fl": None})
     assert not valid_telemetry({**GOOD, "vbat_f": float("nan")})
@@ -113,7 +117,7 @@ def test_stop_reason():
     assert auto_ready(GOOD, 0.1, "nav")
     assert stop_reason({**GOOD, "auto": 0}, 0.1, "nav") is not None
     assert stop_reason(None, 999, "nav") is not None
-    assert stop_reason({**GOOD, "estop": 1, "armed": 0,
+    assert stop_reason({**GOOD, "estop": 1, "armed": 0, "auto_ready": 0,
                         "state": "ESTOP"}, 0.1, "nav") == "E-STOP"
     assert stop_reason(GOOD, 0.1, "stop_teleop_latch") is not None
     assert not auto_ready(GOOD, 0.1, "stop")

@@ -39,7 +39,7 @@ except ImportError:
 TELEMETRY_STATES = ("ESTOP", "FAULT", "ARMED", "DISARMED")
 # Pola 0/1 wysyłane przez firmware jako int; bool/float/str = zła ramka.
 TELEMETRY_FLAGS = ("armed", "auto", "rc_ok", "fault", "estop", "fs_guard",
-                   "fb_f", "fb_r")
+                   "fb_f", "fb_r", "auto_ready", "mode_hold")
 
 
 def valid_telemetry(tel):
@@ -88,6 +88,17 @@ def valid_telemetry(tel):
         return False
     if tel["auto"] and not tel["rc_ok"]:
         return False  # auto = rc_ok && CH4
+    # Codex 09: autoReady/modeHold firmware. auto_ready=1 wymaga
+    # uzbrojonego AUTO z RC (smStep kasuje je przy fault/estop/braku RC);
+    # mode_hold=1 istnieje tylko przy armed (firmware kasuje po disarm).
+    # Ramka starego firmware bez tych pól odpada wyżej na TELEMETRY_FLAGS.
+    if tel["auto_ready"] and not (tel["armed"] and tel["auto"]
+                                   and tel["rc_ok"] and not tel["fault"]
+                                   and not tel["estop"]
+                                   and not tel["fs_guard"]):
+        return False
+    if tel["mode_hold"] and not tel["armed"]:
+        return False
     return True
 
 
@@ -180,8 +191,14 @@ def stop_reason(tel, tel_age, source):
         return "brak RC"
     if not tel["armed"] or tel["state"] != "ARMED":
         return "rozbrojony (CH5)"
+    if tel["mode_hold"]:
+        return ("zmiana trybu AUTO/MANUAL (mode_hold) - czekaj na "
+                "neutralny drążek i zerową komendę SBC")
     if not tel["auto"]:
         return "tryb MANUAL (CH4) - AUTO zablokowane bramką RC"
+    if not tel["auto_ready"]:
+        return ("ESP32 niegotowy AUTO (auto_ready=0) - wymagana świeża "
+                "zerowa ramka po żądaniu AUTO")
     if not (tel["fb_f"] and tel["fb_r"]):
         return "brak feedbacku płyty EFeru"
     if source == "stop_teleop_latch":
@@ -197,9 +214,10 @@ def stop_reason(tel, tel_age, source):
 
 
 def auto_ready(tel, tel_age, source):
-    """Gotowość AUTO wg bramek mostu (telemetria ESP32 nie niesie zatrzasku
-    autoReady firmware — ten nadal wymaga świeżej zerowej ramki po
-    żądaniu AUTO i jest egzekwowany przez ESP32)."""
+    """Gotowość AUTO: bramki mostu ORAZ auto_ready/mode_hold z telemetrii
+    ESP32 (Codex 09). Most nie deklaruje gotowości lokalnie — brak pól
+    (stare firmware), auto_ready=0, mode_hold=1 albo nieświeża ramka
+    zamykają gotowość (fail-closed)."""
     return stop_reason(tel, tel_age, source) is None
 
 
@@ -715,6 +733,8 @@ class UgvBridge(Node):
             "fault": bool(fresh_valid and tel["fault"]),
             "estop": bool(fresh_valid and tel["estop"]),
             "fs_guard": bool(fresh_valid and tel["fs_guard"]),
+            "mcu_auto_ready": bool(fresh_valid and tel["auto_ready"]),
+            "mode_hold": bool(fresh_valid and tel["mode_hold"]),
             "auto_ready": bool(ready),
             "drive_available": bool(ready),
             "auto_gate_ok": bool(self.auto_gate.is_ok(time.monotonic())),
