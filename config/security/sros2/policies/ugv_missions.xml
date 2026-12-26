@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SROS2 enclave /ugv_missions (węzeł ugv_mission z missions.launch.py):
-     klient akcji Nav2 NavigateToPose; stop = zerowy /cmd_vel + stop_cmd. -->
+     klient akcji Nav2 NavigateToPose; stop = zerowy /cmd_vel + stop_cmd.
+     Jedyny wydawca zgody AUTO /ugv/safety_gate (Codex 18): most ją
+     tylko subskrybuje, żadna inna rola nie ma do tematu dostępu. -->
 <policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <enclaves>
     <enclave path="/ugv_missions">
@@ -10,6 +12,7 @@
             <topic>/ugv/mission_status</topic>
             <topic>/ugv/events</topic>
             <topic>/ugv/stop_cmd</topic>
+            <topic>/ugv/safety_gate</topic>
             <topic>/cmd_vel</topic>
             <topic>/rosout</topic>
             <topic>/parameter_events</topic>
@@ -19,6 +22,7 @@
             <topic>/ugv/status</topic>
             <topic>/ugv/link_status</topic>
             <topic>/ugv/events</topic>
+            <topic>/ugv/detection_status</topic>
             <topic>/scan</topic>
             <topic>/battery_state</topic>
             <topic>/odom_filtered</topic>

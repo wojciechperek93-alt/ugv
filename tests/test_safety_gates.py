@@ -94,7 +94,9 @@ def main():
 
     # --- skan: walidacja treści i stempla ---
     bad_scans=[scan(ranges=[]), scan(ranges=[float("nan")]*11),
-               scan(ranges=[float("inf")]*11), scan(ranges=[0.01]*11),
+               scan(ranges=[float("-inf")]*11), scan(ranges=[0.0]*11),
+               scan(ranges=[-1.0]*11), scan(ranges=[True]*11),
+               scan(ranges=[0.01]*11),
                scan(ranges=[99.0]*11), scan(ranges=[2.0]*5),
                scan(angle_increment=0), scan(angle_increment=-0.1),
                scan(angle_min=0.5,angle_max=-0.5), scan(range_min=-1),
@@ -116,6 +118,80 @@ def main():
     assert g.update_scan(scan(frame_id="camera"),now,stamp=now) is False
     assert g.update_scan(scan(),now,stamp=now) is True
 
+    # --- Codex 15: +Inf = brak odbicia (wolne daleko) ---
+    inf=float("inf")
+    # cały skan bez odbić (otwarta przestrzeń) otwiera bramkę
+    g=gates(now)
+    assert g.update_scan(scan(ranges=[inf]*11),now,stamp=now) is True
+    assert g.check(now)[0] is True
+    # mieszany: przeszkody + brak odbicia w reszcie sektora
+    g=gates(now)
+    assert g.update_scan(scan(ranges=[2.0,inf,inf,3.0]+[inf]*7),
+                         now,stamp=now) is True
+    assert g.scan_ok(now) is True
+    # jedna zła próbka wśród +Inf nadal zamyka (fail-closed)
+    for bad_v in (float("nan"),float("-inf"),0.0,-0.5,0.01,99.0,True,"2"):
+        g=gates(now)
+        assert g.update_scan(scan(ranges=[inf]*5+[bad_v]+[inf]*5),
+                             now,stamp=now) is False, bad_v
+        assert g.check(now)[0] is False, bad_v
+    # zero zamyka też przy range_min == 0 (nie jest "wolne")
+    g=gates(now)
+    assert g.update_scan(scan(ranges=[0.0]*11,range_min=0.0),
+                         now,stamp=now) is False
+    assert g.check(now)[0] is False
+
+    # --- Codex 15: utrata sektora wykrywana ---
+    # sektor zniknął z ranges przy tym samym nagłówku kątów
+    g=gates(now)
+    assert g.update_scan(scan(ranges=[2.0]*6),now,stamp=now) is False
+    assert g.check(now)[0] is False
+    # sektor raportuje NaN zamiast pomiaru
+    g=gates(now)
+    assert g.update_scan(scan(ranges=[2.0]*6+[float("nan")]*5),
+                         now,stamp=now) is False
+    assert g.check(now)[0] is False
+    # nagłówek zawężony do połowy zakresu (spójna liczba próbek)
+    g=gates(now)
+    assert g.update_scan(scan(ranges=[2.0]*6,angle_max=0.0),
+                         now,stamp=now) is False
+    assert g.check(now)[0] is False  # poprzedni pełny skan nie trzyma bramki
+    # ten sam zakres, ale grubszy krok (mniej próbek na sektor)
+    g=gates(now)
+    assert g.update_scan(scan(ranges=[2.0]*6,angle_increment=0.2),
+                         now,stamp=now) is False
+    assert g.check(now)[0] is False
+    # zakres przesunięty (sektor z przodu zamieniony na inny)
+    g=gates(now)
+    assert g.update_scan(scan(angle_min=-0.1,angle_max=0.9),
+                         now,stamp=now) is False
+    assert g.check(now)[0] is False
+    # zmiana frame_id w trakcie pracy
+    g=gates(now)
+    assert g.update_scan(scan(frame_id="inny_laser"),now,stamp=now) is False
+    assert g.check(now)[0] is False
+    # jitter sterownika w tolerancji nie zamyka: +-1 próbka na krawędzi
+    g=gates(now)
+    assert g.update_scan(scan(ranges=[2.0]*10,angle_max=0.4),
+                         now,stamp=now) is True
+    assert g.scan_ok(now) is True
+    # po utracie sektora powrót pełnego skanu znów otwiera bramkę
+    g=gates(now)
+    assert g.update_scan(scan(ranges=[2.0]*6,angle_max=0.0),
+                         now,stamp=now) is False
+    assert g.update_scan(scan(ranges=[inf]*11),now,stamp=now) is True
+    assert g.check(now)[0] is True
+
+    # --- Codex 15: QoS subskrypcji LaserScan = sensor (best-effort) ---
+    # Host bez rclpy: kontrola źródła węzła (jak bridge_logic wyżej).
+    node_src=(ROOT/"ros2_ws/src/ugv_missions/ugv_missions"
+              "/mission_node.py").read_text()
+    assert "from rclpy.qos import qos_profile_sensor_data" in node_src
+    sub=node_src[node_src.index("LaserScan, str(self.get_parameter"):]
+    sub=sub[:sub.index("self._on_battery")]
+    assert "qos_profile_sensor_data" in sub, sub
+    assert ", 10)" not in sub, sub  # depth=10 = reliable, nie łączy się z BE
+
     # --- require_gates niewyłączalne w REAL ---
     assert effective_require_gates(False,use_sim_time=False) is True
     assert effective_require_gates(True,use_sim_time=False) is True
@@ -127,13 +203,15 @@ def main():
     # --- niezależna bramka wyjściowa AUTO w moście ---
     ns=bridge_logic()
     gated=ns["gated_arbitrate"]; AutoGateState=ns["AutoGateState"]
+    # Codex 05: otwarta bramka AUTO wymaga też zgody geometrii strefy STOP
+    CLEAR={"forward":True,"reverse":True,"rotate":True}
     # obejście misji innym źródłem AUTO (/cmd_vel) przy zamkniętej bramce
     cmd,stop,src=gated(now,None,0,(0.5,0.0),now-0.1,auto_gate_ok=False)
     assert cmd==(0.0,0.0) and stop==1 and src=="stop_auto_gate"
     # brak stanu bramki (domyślnie) też blokuje
     assert gated(now,None,0,(0.5,0.0),now-0.1)[1]==1
     # otwarta bramka przepuszcza AUTO
-    cmd,stop,src=gated(now,None,0,(0.5,0.0),now-0.1,auto_gate_ok=True)
+    cmd,stop,src=gated(now,None,0,(0.5,0.0),now-0.1,auto_gate_ok=True,clearance=CLEAR)
     assert cmd==(0.5,0.0) and stop==0 and src=="nav"
     # bramka obejmuje WSZYSTKIE niezerowe komendy SBC w AUTO, także
     # /cmd_vel_teleop (P1 audytu CYBER: brak wyjątku dla teleopa)
@@ -147,7 +225,7 @@ def main():
     assert gated(now,(0.3,0.0),now-0.1,None,0)[1]==1
     # otwarta bramka przepuszcza teleop
     cmd,stop,src=gated(now,(0.3,0.0),now-0.1,(0.5,0.0),now-0.1,
-                       auto_gate_ok=True)
+                       auto_gate_ok=True,clearance=CLEAR)
     assert cmd==(0.3,0.0) and stop==0 and src=="teleop"
     # komenda zerowa zawsze przechodzi, z obu źródeł, także przy
     # zamkniętej bramce (zero teleopa nie wpuszcza przy tym Nav2)

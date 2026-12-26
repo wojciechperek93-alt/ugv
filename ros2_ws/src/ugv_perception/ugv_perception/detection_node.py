@@ -20,7 +20,8 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
-from .detection_logic import (EventThrottler, MockDetector, YoloDetector,
+from .detection_logic import (DetectionHealth, EventThrottler,
+                              MockDetector, YoloDetector,
                               decode_image_buffer, detections_to_events)
 from .evidence import attach_evidence, save_evidence_frame
 
@@ -50,13 +51,15 @@ class DetectionNode(Node):
         self.events_published = 0
         self.last_frame_at = None
         self.last_error = None
+        # P0-B: trzy czasy niezaleznie, fail-closed.
+        self.health = DetectionHealth()
         self.detector, self.status, self.reason = self._make_detector()
         self.pub_events = self.create_publisher(String, "/ugv/events", 10)
         self.pub_status = self.create_publisher(
             String, "/ugv/detection_status", 10)
         self.create_subscription(Image, self.image_topic, self.on_image,
                                  qos_profile_sensor_data)
-        self.create_timer(2.0, self.publish_status)
+        self.create_timer(1.0, self.publish_status)
         self.get_logger().info(
             f"Detekcja: {self.status} ({self.reason}), topic {self.image_topic}")
         self.publish_status()
@@ -84,21 +87,60 @@ class DetectionNode(Node):
         except Exception as exc:
             return None, "unavailable", f"YOLO niedostępne: {exc}"
 
+    def _capture_age_s(self, msg):
+        """Wiek wykonania zdjecia: czas ROS minus header.stamp.
+
+        Brak/zerowy stamp = None (nieznany = bramka zamknieta).
+        Mock (symulacja) nie ma kamery: wiek 0 jawnie.
+        """
+        if isinstance(self.detector, MockDetector):
+            return 0.0, time.monotonic()
+        stamp = getattr(getattr(msg, "header", None), "stamp", None)
+        sec = getattr(stamp, "sec", None)
+        nanosec = getattr(stamp, "nanosec", None)
+        if sec is None or nanosec is None:
+            return None, None
+        stamp_s = float(sec) + float(nanosec) / 1e9
+        if stamp_s <= 0:
+            return None, None
+        now_ros = self.get_clock().now().nanoseconds / 1e9
+        return now_ros - stamp_s, stamp_s
+
     def on_image(self, msg):
         self.frames_received += 1
-        self.last_frame_at = time.monotonic()
+        receive_t = time.monotonic()
+        self.last_frame_at = receive_t
+        capture_age, capture_stamp = self._capture_age_s(msg)
+        self.health.record_frame(capture_stamp, capture_age, receive_t)
         if self.detector is None:
             return  # unavailable: liczymy klatki, nie udajemy detekcji
         try:
             if isinstance(self.detector, MockDetector):
                 detections = self.detector.detect(None)
             else:
-                frame = decode_image_buffer(
-                    msg.data, msg.width, msg.height, msg.encoding, msg.step)
+                try:
+                    frame = decode_image_buffer(
+                        msg.data, msg.width, msg.height, msg.encoding,
+                        msg.step)
+                except Exception as exc:
+                    self.health.record_error("decode", time.monotonic())
+                    self.last_error = f"dekodowanie: {exc}"
+                    self.get_logger().warn(
+                        f"Dekodowanie klatki nieudane: {exc}")
+                    self.publish_status()
+                    return
                 detections = self.detector.detect(frame)
         except Exception as exc:
+            self.health.record_error("model", time.monotonic())
             self.last_error = str(exc)
             self.get_logger().warn(f"Detekcja klatki nieudana: {exc}")
+            self.publish_status()
+            return
+        # Sukces tylko na swiezym obrazie; historyczna klatka nie
+        # dowodzi sprawnosci (record_inference_success to egzekwuje).
+        if not self.health.record_inference_success(time.monotonic()):
+            self.last_error = "inferencja na nieaktualnym obrazie"
+            self.publish_status()
             return
         now = time.monotonic()
         for event in detections_to_events(
@@ -132,13 +174,24 @@ class DetectionNode(Node):
             self.events_published += 1
 
     def publish_status(self):
-        age = None if self.last_frame_at is None else \
-            round(time.monotonic() - self.last_frame_at, 1)
+        snap = self.health.snapshot(time.monotonic())
+        status = self.status
+        reason = self.reason
+        if status in ("ready", "mock") and not snap["healthy"]:
+            # Model zaladowany, ale ochrona niesprawna (stary obraz /
+            # bledy / brak inferencji): nie raportuj ready.
+            status = "unavailable"
+            reason = "detekcja niesprawna: " + ",".join(snap["reasons"])
         self.pub_status.publish(String(data=json.dumps({
-            "detection": self.status, "reason": self.reason,
+            "detection": status, "reason": reason,
             "image_topic": self.image_topic,
             "frames_received": self.frames_received,
-            "last_frame_age_s": age,
+            "last_frame_age_s": snap["receive_age_s"],
+            "capture_age_s": snap["capture_age_s"],
+            "inference_age_s": snap["inference_age_s"],
+            "consecutive_errors": snap["consecutive_errors"],
+            "last_error_kind": snap["last_error_kind"],
+            "healthy": snap["healthy"],
             "events_published": self.events_published,
             "last_error": self.last_error}, ensure_ascii=False)))
 

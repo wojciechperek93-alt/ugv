@@ -15,7 +15,17 @@
 - Rotacja logów: `docs/logrotate-ugv.conf` (skopiować do /etc/logrotate.d/ugv) + retencja zdarzeń `UGV_EVENTS_RETENTION_DAYS`.
 
 ## CI
-`docs/ci-workflow.yml` obejmuje wszystkie testy hosta + C++ + PlatformIO C3/S3. Uruchomienie w GitHub **NIEWYKONANO** (brak uprawnienia workflows integracji) — przenieś plik do `.github/workflows/ci.yml` w UI repo albo uruchom manualnie `./install.sh --dev-tests`.
+Workflow `.github/workflows/ci.yml` jest aktywny i działa na push/PR
+(testy hosta + C++ + PlatformIO C3/S3). `docs/ci-workflow.yml` to jego
+kopia źródłowa: integracja GitHub nie ma uprawnienia workflows, więc
+zmianę workflow wgrywa właściciel w UI repo, kopiując ten plik 1:1 do
+`.github/workflows/ci.yml`. Job `browser` (Playwright/Chromium, testy
+`tests/test_*browser*.py`) i kontrola czystego drzewa po testach są
+przygotowane w kopii źródłowej (ustalenie 16) i zaczną działać po tym
+ręcznym wgraniu; do tego czasu testy przeglądarkowe są w CI pomijane
+(SKIP != PASS). Zrzuty testów UI idą domyślnie do katalogu
+tymczasowego; odświeżenie `docs/ui/` tylko jawnie przez
+`UGV_SCREENSHOT_DIR=docs/ui`. Manualnie bez CI: `./install.sh --dev-tests`.
 
 ## Scenariusze awarii (status odzyskiwania, bramki wznowienia)
 | Awaria | Zachowanie | Wznowienie |

@@ -1,10 +1,59 @@
 // Szablon parametrów EFeru — wariant USART3 (kabel sideboard: prawy krótki)
-// Przenieś do config.h swojej wersji EFeru i zweryfikuj nazwy opcji
-// z dokumentacją tej wersji. Wersja/commit EFeru: TBD (zapisać!)
-#define CONTROL_SERIAL_USART3
+//
+// Przypięta rewizja upstream: EFeru/hoverboard-firmware-hack-FOC
+//   commit 4f141cbc97b297e194fd58e56444bd0322f902ac
+//   (skrót 4f141cb; plik Inc/config.h, sekcja VARIANT_USART).
+// Szablony zweryfikowano wobec tej rewizji. Inna rewizja = ponownie
+// porównać nazwy i składnię makr z jej Inc/config.h przed budową.
+// Rewizja PCB płyt, wariant płyty (BOARD_VARIANT), przypisanie
+// przewodów/pinów kabla sideboard i tolerancja napięciowa wejść:
+// TBD — ustalić pomiarem na egzemplarzu, nie zgadywać z tego pliku.
+//
+// JAK UŻYĆ: to lista ustawień do edycji istniejącego Inc/config.h
+// z przypiętej rewizji, NIE plik do wklejenia ani do #include.
+// Edytuj istniejące linie; nie dopisuj drugich #define o tej samej
+// nazwie (redefinicja). Wybierz dokładnie jeden wariant budowy
+// VARIANT_USART (platformio.ini / make VARIANT=VARIANT_USART /
+// odkomentowanie w sekcji VARIANT SELECTION) i żaden inny.
+//
+// W sekcji VARIANT_USART ma być dokładnie:
+//   CONTROL_SERIAL_USART3 z wartością 0 (priorytet wejścia
+//   głównego; puste makro NIE kompiluje się — upstream używa go
+//   w #if i w porównaniu inIdx == CONTROL_SERIAL_USART3),
+//   FEEDBACK_SERIAL_USART3 bez wartości (flaga #ifdef),
+//   a wariant USART2 zakomentowany w całości.
+#define CONTROL_SERIAL_USART3  0
 #define FEEDBACK_SERIAL_USART3
-// #define ENABLE_ODOMETRY        // MUSI być wyłączone (ramka 18 B)
-// #define SPD_MODE               // rozważyć; zweryfikować skalowanie na klockach
-// Timeout UART: 0,5-1 s (nazwa opcji wg wersji upstream: TBD)
-// Limity prądu silnika/baterii: TBD po pomiarach (start ostrożnie)
-// Limit RPM: ~1000; kalibracja napięcia baterii: 10S teraz, 12S po weryfikacji
+// #define CONTROL_SERIAL_USART2  0
+// #define FEEDBACK_SERIAL_USART2
+// #define SIDEBOARD_SERIAL_USART3  0
+// #define DUAL_INPUTS
+// #define TANK_STEERING
+#define PRI_INPUT1             3, -1000, 0, 1000, 0
+#define PRI_INPUT2             3, -1000, 0, 1000, 0
+// FLASH_WRITE_KEY: zostaw wartość z gałęzi bez DUAL_INPUTS
+// w przypiętej rewizji (nie definiuj drugi raz).
+//
+// W pozostałych sekcjach Inc/config.h EDYTUJ istniejące linie:
+// - ENABLE_ODOMETRY: MUSI zostać zakomentowane (ramka feedbacku
+//   18 B; z odometrią 22 B i parser ESP32 jej nie rozumie).
+//   // #define ENABLE_ODOMETRY
+// - Tryb regulacji: edytuj istniejącą linię CTRL_MOD_REQ
+//   (domyślnie VLT_MODE). SPD_MODE to stała o wartości 2, NIE
+//   flaga do odkomentowania — "#define SPD_MODE" redefiniuje ją.
+//   Wybór VLT_MODE/SPD_MODE i skalowanie komendy: TBD, zweryfikować
+//   na klockach. Docelowo ma być np.: #define CTRL_MOD_REQ SPD_MODE
+//   (jako edycja istniejącej linii, nie dodatkowy #define).
+// - Timeout UART: istniejąca linia SERIAL_TIMEOUT w sekcji
+//   UART SETTINGS (upstream 160, tj. ok. 0,8 s przy kroku 5 ms —
+//   w wymaganym zakresie 0,5-1 s; zmiana wartości: TBD po teście
+//   zatrzymania po zaniku komend, edytować tam, nie definiować tu).
+// - Prędkość: USART3_BAUD, domyślnie 115200 w tej samej sekcji
+//   (kontrakt ESP32: 115200 8N1); zweryfikować, nie redefiniować.
+// - Limity: istniejące linie I_MOT_MAX / I_DC_MAX / N_MOT_MAX —
+//   wartości TBD po pomiarach pakietu i okablowania (wartości
+//   upstream nie są zatwierdzone dla UGV).
+// - Bateria: istniejące linie BAT_CELLS oraz kalibracji
+//   BAT_CALIB_REAL_VOLTAGE / BAT_CALIB_ADC — TBD per płyta
+//   i pakiet (10S teraz, 12S dopiero po weryfikacji płyty).
+// - BOARD_VARIANT i piny: TBD wg rewizji PCB egzemplarza.

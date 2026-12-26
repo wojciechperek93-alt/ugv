@@ -42,6 +42,7 @@ def replay(segments, gate_ok=True, panel_stop=False):
     mock.arm()
     mock.set_auto(True, 0.0)
     zero_gate = ZeroAfterStopGate()
+    zero_gate.operator_reset()  # D3: decyzja startu operatora już zapadła
     t, nav, nav_t = 0.0, None, -9.0
     frames, drives = [], []
     for duration, twist in segments:
@@ -52,8 +53,12 @@ def replay(segments, gate_ok=True, panel_stop=False):
             if panel_stop:
                 cmd, stop, source = (0.0, 0.0), 1, "stop_panel"
             else:
+                # Codex 05: replay zakłada wolną strefę STOP (zgoda
+                # geometrii); blokada kolizji ma własny test regresji.
                 cmd, stop, source = gated_arbitrate(
-                    t, None, 0.0, nav, nav_t, auto_gate_ok=gate_ok)
+                    t, None, 0.0, nav, nav_t, auto_gate_ok=gate_ok,
+                    clearance={"forward": True, "reverse": True,
+                               "rotate": True})
             cmd, stop, source = zero_gate.apply(
                 cmd, stop, source, auto_gate_ok=gate_ok)
             line = json.dumps(
@@ -68,8 +73,22 @@ def replay(segments, gate_ok=True, panel_stop=False):
     return frames, drives
 
 
+# BackUp -0.15 m/s: powyzej minimalnej wykonalnej predkosci AUTO
+# (martwa strefa 0.05 * maks. efektywne 2.2 = 0.11 m/s). Dawne
+# -0.045 dzialalo tylko dzieki podbijaniu komendy przez most,
+# usunietemu jako ustalenie 19 P0 audytu Codex (proba S2).
 RECOVERY = [(0.5, (0.0, 0.0)), (1.0, (0.5, 0.0)),
-            (1.0, None), (2.0, (-0.045, 0.0))]
+            (1.0, None), (2.0, (-0.15, 0.0))]
+
+
+def test_backup_below_feasible_minimum_stops():
+    # BackUp ponizej progu ruszenia nie jest wzmacniany: pojazd
+    # stoi (fail-safe), zamiast cofac szybciej, niz zadano.
+    _frames, drives = replay(
+        [(0.5, (0.0, 0.0)), (1.0, (0.5, 0.0)),
+         (1.0, None), (2.0, (-0.045, 0.0))])
+    assert max(drives) > 0.4
+    assert min(drives) == 0.0
 
 
 def test_backup_after_cmd_gap_reverses():
@@ -105,6 +124,7 @@ def test_closed_auto_gate_never_drives():
 
 def test_zero_gate_single_cycle_and_rearm_on_next_stop():
     gate = ZeroAfterStopGate()
+    gate.operator_reset()  # D3: po decyzji startu operatora
     # Start: pierwsza niezerowa komenda poprzedzona zerem.
     assert gate.apply((-0.051, 0.0), 0, "nav")[2] == "zero_after_stop"
     assert gate.apply((-0.051, 0.0), 0, "nav") == ((-0.051, 0.0), 0, "nav")
@@ -129,7 +149,7 @@ def test_mission_latch_reset_is_operator_only():
     assert not latches.active
 
 
-def replay_gate_schedule(steps):
+def replay_gate_schedule(steps, operator_started=True):
     """steps: [(gate_ok, twist|None, operator_reset)] co 0,05 s.
 
     Aktywny strumień /cmd_vel odświeżany w każdym kroku z twistem.
@@ -138,6 +158,8 @@ def replay_gate_schedule(steps):
     mock.arm()
     mock.set_auto(True, 0.0)
     zero_gate = ZeroAfterStopGate()
+    if operator_started:
+        zero_gate.operator_reset()  # D3: start operatora już nastąpił
     frames = []
     t = 0.0
     for gate_ok, twist, reset in steps:
@@ -146,7 +168,9 @@ def replay_gate_schedule(steps):
         nav = twist_to_cmd(twist[0], twist[1], 5.5, 0.55) \
             if twist is not None else None
         cmd, stop, source = gated_arbitrate(
-            t, None, 0.0, nav, t, auto_gate_ok=gate_ok)
+            t, None, 0.0, nav, t, auto_gate_ok=gate_ok,
+            clearance={"forward": True, "reverse": True,
+                       "rotate": True})  # wolna strefa STOP (Codex 05)
         cmd, stop, source = zero_gate.apply(
             cmd, stop, source, auto_gate_ok=gate_ok)
         line = json.dumps(
@@ -207,6 +231,7 @@ def test_stale_gate_state_latches_permission():
 
 def test_explicit_stop_latches_until_operator_reset():
     gate = ZeroAfterStopGate()
+    gate.operator_reset()  # D3: po decyzji startu operatora
     assert gate.apply((0.0, 0.0), 0, "nav") == ((0.0, 0.0), 0, "nav")
     assert gate.apply((0.2, 0.0), 0, "nav")[0] == (0.2, 0.0)
     # Jawny STOP panel/mission, potem aktywny strumień bez resetu.
@@ -224,6 +249,7 @@ def test_explicit_stop_latches_until_operator_reset():
 
 def test_teleop_latch_released_only_by_fresh_teleop():
     gate = ZeroAfterStopGate()
+    gate.operator_reset()  # D3: po decyzji startu operatora
     gate.apply((0.0, 0.0), 0, "nav")
     assert gate.apply((0.0, 0.0), 1, "stop_teleop_latch")[1] == 1
     # Nav2 sam nie wznawia po zatrzasku teleopa.
@@ -281,14 +307,17 @@ def test_reset_while_gate_closed_does_not_enable_resume():
 
 
 def test_closed_gate_before_first_grant_no_latch():
-    # Start systemu: zamknięta bramka przed pierwszym zezwoleniem
-    # blokuje bieżąco, ale nie zatrzaskuje — pierwsze otwarcie
-    # bramki nie wymaga resetu operatora.
+    # D3 (zmiana kontraktu): świeży most startuje z zatrzaskiem
+    # restartu — samo otwarcie bramki AUTO nie wznawia ruchu,
+    # potrzebna jawna decyzja operatora (start misji/reset panelu),
+    # potem zerowa ramka i dopiero ruch.
     steps = [(False, (0.0, 0.0), False), (False, None, False),
              (False, (0.5, 0.0), False), (True, (0.0, 0.0), False),
-             (True, (0.5, 0.0), False), (True, (0.5, 0.0), False)]
-    frames = replay_gate_schedule(steps)
-    assert all(f[4] == 0.0 for f in frames[:4])
+             (True, (0.5, 0.0), False), (True, (0.5, 0.0), True),
+             (True, (0.5, 0.0), False)]
+    frames = replay_gate_schedule(steps, operator_started=False)
+    assert all(f[4] == 0.0 for f in frames[:6])
+    assert frames[5][3] == "zero_after_stop"
     assert frames[-1][4] > 0.4
 
 
@@ -297,6 +326,7 @@ def test_teleop_latch_upgraded_by_gate_loss_not_released_by_teleop():
     # bramki podczas postoju — silniejszy zatrzask wygrywa, świeży
     # teleop go nie zwalnia.
     gate = ZeroAfterStopGate()
+    gate.operator_reset()  # D3: po decyzji startu operatora
     gate.apply((0.0, 0.0), 0, "nav", auto_gate_ok=True)
     gate.apply((0.0, 0.0), 1, "stop_teleop_latch", auto_gate_ok=True)
     assert gate.latch_source == "stop_teleop_latch"
@@ -314,6 +344,7 @@ def test_stronger_latch_not_downgraded_by_teleop():
     # Odwrotna kolejność: najpierw utrata bramki, potem zatrzask
     # teleopa przy otwartej bramce — latch_source bez zmian.
     gate = ZeroAfterStopGate()
+    gate.operator_reset()  # D3: po decyzji startu operatora
     gate.apply((0.0, 0.0), 0, "nav", auto_gate_ok=True)
     gate.apply((0.2, 0.0), 1, "stop_auto_gate", auto_gate_ok=False)
     assert gate.latch_source == "stop_auto_gate"
@@ -329,6 +360,7 @@ def test_panel_stop_overlapping_gate_loss_latches():
     # zamkniętej bramce zatrzask wraca; ruch dopiero po powrocie
     # bramki i kolejnym jawnym resecie.
     gate = ZeroAfterStopGate()
+    gate.operator_reset()  # D3: po decyzji startu operatora
     gate.apply((0.0, 0.0), 0, "nav", auto_gate_ok=True)
     gate.apply((0.0, 0.0), 1, "stop_panel", auto_gate_ok=True)
     gate.apply((0.0, 0.0), 1, "stop_panel", auto_gate_ok=False)

@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SROS2 enclave /ugv_bridge (węzeł ugv_bridge): jedyny odbiorca komend
-     ruchu do ESP32; publikuje status/odometrię, NIE publikuje TF. -->
+     ruchu do ESP32; publikuje status/odometrię, NIE publikuje TF.
+     Zgodę AUTO /ugv/safety_gate tylko subskrybuje (Codex 18) —
+     publikuje ją wyłącznie węzeł misji, most nie może jej wystawić. -->
 <policy version="0.2.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <enclaves>
     <enclave path="/ugv_bridge">
@@ -19,6 +21,8 @@
             <topic>/cmd_vel</topic>
             <topic>/cmd_vel_teleop</topic>
             <topic>/ugv/stop_cmd</topic>
+            <topic>/ugv/safety_gate</topic>
+            <topic>/ugv/operator_heartbeat</topic>
             <topic>/tf</topic>
             <topic>/tf_static</topic>
             <topic>/clock</topic>

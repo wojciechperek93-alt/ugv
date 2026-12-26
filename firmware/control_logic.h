@@ -98,6 +98,28 @@ static inline bool parseSbcFrame(const char *s, float &throttle, float &steer,
   return haveT && haveS && matchLit(p, "}") && *p == '\0';
 }
 
+// --- Świeżość kanału odporna na zawinięcie uint32 ms (~49,7 dnia) ---
+// Sam wiek modulo 2^32 po pełnym okresie znów wygląda świeżo, więc
+// przekroczenie limitu ZATRZASKUJE nieświeżość: kanał wraca tylko na
+// NOWĄ próbkę (mark), nigdy przez samo zawinięcie zegara. Warunek:
+// fresh() odpytywane w każdej iteracji pętli (firmware tak robi;
+// watchdog 2 s i tak resetuje przy dłuższym zacięciu). Znacznik
+// z przyszłości (wyścig snapshotu) też zatrzaskuje — fail-closed,
+// następna prawdziwa próbka odblokowuje. mark(0) to ważna próbka,
+// nie sentinel braku danych.
+struct Freshness {
+  uint32_t lastMs = 0;
+  bool seen = false;
+  bool stale = true;
+  void mark(uint32_t nowMs) { lastMs = nowMs; seen = true; stale = false; }
+  bool fresh(uint32_t nowMs, uint32_t limitMs) {
+    if (!seen || stale) return false;
+    int32_t age = (int32_t)(nowMs - lastMs);
+    if (age < 0 || (uint32_t)age >= limitMs) { stale = true; return false; }
+    return true;
+  }
+};
+
 // Zatrzask zdarzenia STOP: parseSbc() może przetworzyć kilka ramek
 // w jednym przebiegu (stop:1, potem stop:0 z niezerową komendą) przed
 // wywołaniem smStep(). Zdarzenie STOP musi przetrwać do obsłużenia
@@ -108,11 +130,26 @@ struct StopLatch {
   bool consume() { bool p = pending; pending = false; return p; }
 };
 
+// --- Watchdog zadania pętli (W1): decyzja fail-closed ---
+// Wyniki esp_task_wdt_* jako int (ESP_OK = 0), bez zależności od IDF,
+// żeby tę samą decyzję testować na hoście. -1 = kroku nie próbowano.
+// Konfiguracja jest przyjęta, gdy init się udał ALBO (TWDT już działał
+// z sdkconfig i init zwrócił INVALID_STATE) reconfigure się udał.
+// Zadanie jest pilnowane, gdy add się udał ALBO status potwierdza
+// wcześniejszą subskrypcję. Każdy inny wynik = watchdog niesprawny.
+static inline bool wdtReady(int initErr, int reconfigureErr,
+                            int addErr, int statusErr) {
+  bool configured = (initErr == 0) || (reconfigureErr == 0);
+  bool subscribed = (addErr == 0) || (statusErr == 0);
+  return configured && subscribed;
+}
+
 // --- Maszyna stanów (czysta, testowana na hoście) ---
 struct SmInputs {
   bool rcOk, neutral, fbF, fbR, fsGuard, mushroom;  // mushroom: grzybek wciśnięty
   bool ch3High, ch3Fresh, ch4High, ch4Fresh, ch5High, ch5Down;
   bool sbcFresh, sbcZero, sbcStop;
+  bool wdtOk = false;  // W1: watchdog pętli sprawny; brak = fail-closed
   uint32_t sbcSeq;  // rośnie przy każdej ważnej ramce SBC
 };
 struct SmState {
@@ -132,17 +169,19 @@ static inline void smStep(SmState &st, const SmInputs &in) {
   if (st.armed && !in.ch3Fresh) st.fault = true;
   if (st.armed && st.autoReady && in.ch4High && !in.sbcFresh) st.fault = true;
   if (st.armed && st.autoReady && !in.ch4Fresh) st.fault = true;
-  if (!in.rcOk || st.swEstop || st.mushLatch || st.fault) st.armed = false;
+  if (!in.rcOk || st.swEstop || st.mushLatch || st.fault || !in.wdtOk)
+    st.armed = false;
   if (in.ch5Down) {
     if (!in.ch3High) st.swEstop = false;
     if (!in.mushroom) st.mushLatch = false;
     st.fault = false;
     if (in.rcOk && in.neutral) st.armReady = true;
   }
-  if (!in.rcOk || st.swEstop || st.mushLatch || st.fault) st.armReady = false;
+  if (!in.rcOk || st.swEstop || st.mushLatch || st.fault || !in.wdtOk)
+    st.armReady = false;
   if (armEdge(st.prevCh5High, in.ch5High)) {
-    if (in.rcOk && st.armReady && in.neutral && in.fbF && in.fbR &&
-        in.ch3Fresh && !st.swEstop && !st.mushLatch && !st.fault)
+    if (in.rcOk && in.wdtOk && st.armReady && in.neutral && in.fbF &&
+        in.fbR && in.ch3Fresh && !st.swEstop && !st.mushLatch && !st.fault)
       st.armed = true;
     st.armReady = false;
   }
@@ -150,7 +189,7 @@ static inline void smStep(SmState &st, const SmInputs &in) {
   if (!in.ch5High) st.armed = false;
   // AUTO: gotowość tylko ze świeżej zerowej ramki odebranej PO żądaniu
   // AUTO (nie z zapamiętanej komendy), stop kasuje gotowość.
-  bool autoReq = st.armed && in.ch4High;
+  bool autoReq = st.armed && in.wdtOk && in.ch4High;
   if (autoReq && !st.autoReqActive) { st.autoReqActive = true; st.autoReqSeq = in.sbcSeq; }
   if (!autoReq) { st.autoReqActive = false; st.autoReady = false; }
   // STOP kasuje gotowość I punkt odniesienia sekwencji: ponowna gotowość

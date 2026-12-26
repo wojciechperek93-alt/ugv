@@ -14,7 +14,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "operator"))
 import server as op_server  # noqa: E402
-from ros_adapter import RosAdapter, HAS_ROS  # noqa: E402
+from ros_adapter import RosAdapter, HAS_ROS, String, Twist  # noqa: E402
 
 PORT = 18099
 B = f"http://127.0.0.1:{PORT}"
@@ -45,8 +45,10 @@ class FakePub:
 class FakeNode:
     def __init__(self):
         self.pubs, self.subs = {}, {}
+        self.pub_meta = {}  # topic -> (typ wiadomości, QoS/depth)
 
     def create_publisher(self, _type, topic, _qos):
+        self.pub_meta[topic] = (_type, _qos)
         return self.pubs.setdefault(topic, FakePub())
 
     def create_subscription(self, _type, topic, callback, _qos):
@@ -63,6 +65,7 @@ class FakeNode:
 def odom_msg(x, y, yaw, speed):
     import math
     return SimpleNamespace(
+        header=SimpleNamespace(frame_id="odom", stamp=time.time()),
         pose=SimpleNamespace(pose=SimpleNamespace(
             position=SimpleNamespace(x=x, y=y, z=0.0),
             orientation=SimpleNamespace(x=0.0, y=0.0, z=math.sin(yaw / 2),
@@ -79,7 +82,15 @@ def test_real_fake_adapter(tmp):
     assert set(node.subs) == {"/ugv/status", "/odom", "/battery_state",
                               "/ugv/mission_status", "/ugv/events", "/ugv/detection_status"}, node.subs
     assert set(node.pubs) == {"/cmd_vel_teleop", "/ugv/mission_cmd",
-                              "/ugv/stop_cmd"}, node.pubs
+                              "/ugv/stop_cmd",
+                              "/ugv/operator_heartbeat"}, node.pubs
+    # typ i QoS każdego publishera (heartbeat: String, depth 10)
+    assert node.pub_meta == {
+        "/cmd_vel_teleop": (Twist, 10),
+        "/ugv/mission_cmd": (String, 10),
+        "/ugv/stop_cmd": (String, 10),
+        "/ugv/operator_heartbeat": (String, 10),
+    }, node.pub_meta
     app = op_server.App(real=True, adapter=adapter, token="sekret-test",
                         data_path=Path(tmp) / "real-data.json",
                         events_path=Path(tmp) / "real-events.db")

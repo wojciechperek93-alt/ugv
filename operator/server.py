@@ -1240,6 +1240,14 @@ def make_handler(app):
             if auth is None:
                 return
             if path == "/api/status":
+                # Codex 10: heartbeat tylko z tego żądania przeglądarki
+                # operatora/admina (nie viewer, nie pętla tła) — utrata
+                # WAN zatrzymuje heartbeat i misja pauzuje AUTO.
+                if app.real and auth["role"] in ("operator", "admin"):
+                    try:
+                        app.adapter.note_operator_activity()
+                    except Exception:
+                        pass  # brak heartbeat = fail-closed po stronie mostu
                 st = app.status()
                 st["security"] = app.security_status(auth["role"])
                 self.send_json(st)

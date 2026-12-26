@@ -7,4 +7,13 @@ ugv_mission:
     frame_id: map
     stop_topic: /cmd_vel                 # zerowy Twist przy cancel/STOP
     nav_server_wait_s: 60.0              # czekanie na serwer Nav2 po starcie
-    goal_timeout_s: 0.0                  # 0 = wyłączony; TBD wg terenu
+    goal_timeout_s: 0.0                  # D4: 0 = wyłączony; wartość terenowa TBD przed odbiorem
+    progress_window_s: 0.0               # D4: okno braku postępu; 0 = wyłączone, TBD przed odbiorem
+    progress_min_m: 0.05                 # D4: min. zbliżenie do celu = postęp
+    # Pokrycie detekcji osoba/zwierzę (Codex 04): bez modelu (pusty
+    # model_path w detection.yaml), świeżej klatki albo świeżego statusu
+    # /ugv/detection_status bramka AUTO zamknięta. W REAL niewyłączalne
+    # (false honorowane tylko w symulacji use_sim_time=true).
+    require_detection_coverage: true
+    require_operator_link: true          # Codex 10/D2: AUTO tylko ze
+                                         # świeżym heartbeat panelu

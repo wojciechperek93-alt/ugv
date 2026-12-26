@@ -14,6 +14,16 @@ PORT = 18083
 BASE = f"http://127.0.0.1:{PORT}"
 
 
+def screenshot_dir():
+    """Katalog zrzutów (ustalenie 16): domyślnie tymczasowy, test nie
+    pisze do repo. Odświeżenie docs/ui/ tylko jawnie:
+    UGV_SCREENSHOT_DIR=docs/ui python3 tests/<ten test>."""
+    env = os.environ.get("UGV_SCREENSHOT_DIR")
+    out = Path(env) if env else Path(tempfile.mkdtemp(prefix="ugv-ui-"))
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
 def launch(pw):
     try:
         return pw.chromium.launch()
@@ -45,12 +55,23 @@ def start_server(env_extra):
     raise RuntimeError("serwer demo nie wstał")
 
 
+def wait_js(page, expr, timeout_s=15):
+    """Czekaj na warunek JS przez evaluate (polling). wait_for_function
+    z predykatem-stringiem jest blokowane przez CSP panelu
+    (script-src bez unsafe-eval) — test padał na main, zanim job
+    browser w CI mógłby być zielony (ustalenie 16)."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if page.evaluate(expr):
+            return
+        page.wait_for_timeout(200)
+    raise AssertionError(f"warunek JS niespełniony w {timeout_s}s: {expr}")
+
+
 def cam_widths(page):
-    page.wait_for_function(
-        """() => [...document.querySelectorAll('img[data-demo-cam]')]
-          .length === 2 && [...document.querySelectorAll(
-            'img[data-demo-cam]')].every(i => i.naturalWidth > 0)""",
-        timeout=15000)
+    wait_js(page, "[...document.querySelectorAll('img[data-demo-cam]')]"
+                  ".length === 2 && [...document.querySelectorAll("
+                  "'img[data-demo-cam]')].every(i => i.naturalWidth > 0)")
     return page.evaluate(
         "[...document.querySelectorAll('img[data-demo-cam]')]"
         ".map(i => i.naturalWidth)")
@@ -66,15 +87,13 @@ def scenario(page, label):
         "[...document.querySelectorAll('img.cam')].map(i => i.src)")
     assert all(s.startswith("blob:") for s in srcs), (label, srcs)
     page.click("#btn-demo-person")
-    page.wait_for_function(
-        """() => { const i = document.querySelector(
-             '#alert-banner img.evidence');
-           return i && i.naturalWidth > 0; }""", timeout=15000)
+    wait_js(page, "(() => { const i = document.querySelector("
+                  "'#alert-banner img.evidence');"
+                  " return !!(i && i.naturalWidth > 0); })()")
     page.click("#group-Alarmy")
-    page.wait_for_function(
-        """() => { const i = document.querySelector(
-             '#ev img.evidence');
-           return i && i.naturalWidth > 0; }""", timeout=15000)
+    wait_js(page, "(() => { const i = document.querySelector("
+                  "'#ev img.evidence');"
+                  " return !!(i && i.naturalWidth > 0); })()")
     print(f"OK {label}: kamery {widths}, alert+historia z klatką")
 
 
@@ -92,8 +111,7 @@ def main():
             page = browser.new_page(viewport={"width": 1600,
                                               "height": 900})
             scenario(page, "DEMO bez tokena")
-            out = ROOT / "docs/ui"
-            out.mkdir(parents=True, exist_ok=True)
+            out = screenshot_dir()
             page.click("#group-Pulpit")
             cam_widths(page)
             page.screenshot(path=str(out / "demo-kamery-poprawka.png"))

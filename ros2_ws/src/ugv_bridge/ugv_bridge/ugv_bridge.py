@@ -20,6 +20,8 @@ import json
 import math
 import threading
 import time
+import uuid
+import uuid
 
 import rclpy
 from geometry_msgs.msg import Twist
@@ -39,7 +41,7 @@ except ImportError:
 TELEMETRY_STATES = ("ESTOP", "FAULT", "ARMED", "DISARMED")
 # Pola 0/1 wysyłane przez firmware jako int; bool/float/str = zła ramka.
 TELEMETRY_FLAGS = ("armed", "auto", "rc_ok", "fault", "estop", "fs_guard",
-                   "fb_f", "fb_r")
+                   "fb_f", "fb_r", "auto_ready", "mode_hold")
 
 
 def valid_telemetry(tel):
@@ -88,7 +90,40 @@ def valid_telemetry(tel):
         return False
     if tel["auto"] and not tel["rc_ok"]:
         return False  # auto = rc_ok && CH4
+    # Codex 09: autoReady/modeHold firmware. auto_ready=1 wymaga
+    # uzbrojonego AUTO z RC (smStep kasuje je przy fault/estop/braku RC);
+    # mode_hold=1 istnieje tylko przy armed (firmware kasuje po disarm).
+    # Ramka starego firmware bez tych pól odpada wyżej na TELEMETRY_FLAGS.
+    if tel["auto_ready"] and not (tel["armed"] and tel["auto"]
+                                   and tel["rc_ok"] and not tel["fault"]
+                                   and not tel["estop"]
+                                   and not tel["fs_guard"]):
+        return False
+    if tel["mode_hold"] and not tel["armed"]:
+        return False
     return True
+
+
+def status_telemetry_fields(tel, fresh_valid):
+    """Pola statusu z telemetrii: 4 RPM kół + prąd (Codex 12).
+
+    Firmware nadaje rpm_fl/fr/rl/rr, ale RPM płyty bez świeżego
+    feedbacku (fb_f/fb_r=0) to stara wartość — pokazujemy null, nie
+    liczbę. Prądu firmware NIE nadaje i nie ma czujnika prądu szyny:
+    current_a=None, current_available=False (jawnie niedostępny,
+    nigdy zgadywany z napięcia/RPM). Bilans Wh wymaga czujnika.
+    """
+    rpm = {"fl": None, "fr": None, "rl": None, "rr": None}
+    if fresh_valid and isinstance(tel, dict) and valid_telemetry(tel):
+        for wheel, key, fb in (("fl", "rpm_fl", "fb_f"),
+                               ("fr", "rpm_fr", "fb_f"),
+                               ("rl", "rpm_rl", "fb_r"),
+                               ("rr", "rpm_rr", "fb_r")):
+            if tel.get(fb):
+                rpm[wheel] = tel[key]
+    return {"wheel_rpm": rpm, "current_a": None,
+            "current_available": False,
+            "current_source": "unavailable_no_sensor"}
 
 
 # Kontrakt firmware ESP32 (ugv_hoverboard_esp32.ino): komenda SBC
@@ -108,11 +143,16 @@ def twist_to_cmd(linear_x, angular_z, max_speed, track_width,
     v_left = v - omega*track/2, v_right = v + omega*track/2;
     ESP32: speed = (L+R)/2, steer = (R-L)/2. Normalizacja przez
     efektywne maksimum AUTO (max_speed * patrol_limit), zeby zadana
-    predkosc byla predkoscia rzeczywista. Niezerowa komenda ponizej
-    martwej strefy firmware jest podnoszona do deadband+0.001
-    (kompensacja; minimalna predkosc AUTO = deadband * efektywne
-    maksimum, realna wartosc TBD kalibracja). Dokladne zero zostaje
-    zerem: gotowosc AUTO i STOP wymagaja zerowej ramki.
+    predkosc byla predkoscia rzeczywista. Skladowa ponizej martwej
+    strefy firmware jest zerowana (zatrzymanie tej osi), NIGDY
+    podnoszona: podbicie do deadband przekraczalo zadana predkosc
+    takze po ograniczniku Nav2 i zmienialo krzywizne toru (audyt
+    Codex, ustalenie 19 P0 / proba S2). Minimalna wykonalna
+    predkosc AUTO to deadband * efektywne maksimum (realna wartosc
+    TBD kalibracja progu ruszenia); zadanie ponizej niej jest
+    niewykonalne i konczy sie postojem, nie szybsza jazda.
+    Dokladne zero zostaje zerem: gotowosc AUTO i STOP wymagaja
+    zerowej ramki.
     """
     if not (math.isfinite(linear_x) and math.isfinite(angular_z)):
         return None
@@ -122,8 +162,8 @@ def twist_to_cmd(linear_x, angular_z, max_speed, track_width,
 
     def shape(value):
         value = max(-1.0, min(1.0, value))
-        if 0.0 < abs(value) < deadband:
-            value = math.copysign(deadband + 0.001, value)
+        if abs(value) < deadband:
+            return 0.0
         return value
 
     return (shape(throttle), shape(steer))
@@ -180,8 +220,14 @@ def stop_reason(tel, tel_age, source):
         return "brak RC"
     if not tel["armed"] or tel["state"] != "ARMED":
         return "rozbrojony (CH5)"
+    if tel["mode_hold"]:
+        return ("zmiana trybu AUTO/MANUAL (mode_hold) - czekaj na "
+                "neutralny drążek i zerową komendę SBC")
     if not tel["auto"]:
         return "tryb MANUAL (CH4) - AUTO zablokowane bramką RC"
+    if not tel["auto_ready"]:
+        return ("ESP32 niegotowy AUTO (auto_ready=0) - wymagana świeża "
+                "zerowa ramka po żądaniu AUTO")
     if not (tel["fb_f"] and tel["fb_r"]):
         return "brak feedbacku płyty EFeru"
     if source == "stop_teleop_latch":
@@ -197,10 +243,112 @@ def stop_reason(tel, tel_age, source):
 
 
 def auto_ready(tel, tel_age, source):
-    """Gotowość AUTO wg bramek mostu (telemetria ESP32 nie niesie zatrzasku
-    autoReady firmware — ten nadal wymaga świeżej zerowej ramki po
-    żądaniu AUTO i jest egzekwowany przez ESP32)."""
+    """Gotowość AUTO: bramki mostu ORAZ auto_ready/mode_hold z telemetrii
+    ESP32 (Codex 09). Most nie deklaruje gotowości lokalnie — brak pól
+    (stare firmware), auto_ready=0, mode_hold=1 albo nieświeża ramka
+    zamykają gotowość (fail-closed)."""
     return stop_reason(tel, tel_age, source) is None
+
+
+# --- Codex 10: łączność operatora (WAN/panel) osobno od USB ESP32 ---
+# Panel publikuje heartbeat tylko na podstawie rzeczywistych żądań
+# przeglądarki operatora (GET /api/status co ~1 s); utrata WAN zatrzymuje
+# heartbeat mimo sprawnego USB/LAN i procesu panelu na SBC. Most mierzy
+# wiek heartbeat i publikuje rozróżniony link_status; misja po timeoutcie
+# pauzuje AUTO (D2). Ręczne RC jest niezależne i może kontynuować.
+OPERATOR_HEARTBEAT_TIMEOUT_S = 10.0
+
+
+def parse_operator_heartbeat(raw):
+    """Ścisła ramka /ugv/operator_heartbeat albo None.
+
+    {"source":"operator_panel","session_id":str,"seq":int,"ts":liczba};
+    wiek liczy most od odbioru (zegar panelu nie jest dowodem świeżości).
+    """
+    if not isinstance(raw, str):
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("source") != "operator_panel":
+        return None
+    session = data.get("session_id")
+    if not isinstance(session, str) or not 8 <= len(session) <= 64 \
+            or not all(c.isalnum() or c in "-_" for c in session):
+        return None
+    seq = data.get("seq")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        return None
+    ts = data.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) \
+            or not math.isfinite(ts):
+        return None
+    return {"session_id": session, "seq": seq, "ts": float(ts)}
+
+
+class OperatorLink:
+    """Świeżość heartbeat panelu z ochroną przed replay/starą sesją.
+
+    Ta sama sesja: seq musi rosnąć. Nowa sesja (restart panelu) jest
+    przyjmowana, ale powrót do wcześniej widzianej sesji jest odrzucany —
+    odtworzona stara ramka nie udaje żywego operatora.
+    """
+
+    def __init__(self, timeout_s=OPERATOR_HEARTBEAT_TIMEOUT_S):
+        self.timeout_s = float(timeout_s) if isinstance(
+            timeout_s, (int, float)) and not isinstance(timeout_s, bool) \
+            and math.isfinite(timeout_s) and timeout_s > 0 \
+            else OPERATOR_HEARTBEAT_TIMEOUT_S
+        self._last_t = None
+        self._session = None
+        self._seq = -1
+        self._seen_sessions = []
+
+    def feed(self, raw, now):
+        beat = parse_operator_heartbeat(raw)
+        if beat is None:
+            return False
+        if beat["session_id"] == self._session:
+            if beat["seq"] <= self._seq:
+                return False  # replay / ramka spoza kolejności
+        elif beat["session_id"] in self._seen_sessions:
+            return False  # stara sesja po restarcie panelu
+        else:
+            self._seen_sessions.append(beat["session_id"])
+            del self._seen_sessions[:-32]
+            self._session = beat["session_id"]
+        self._seq = beat["seq"]
+        self._last_t = now
+        return True
+
+    def age_s(self, now):
+        return None if self._last_t is None else max(0.0, now - self._last_t)
+
+    def ok(self, now):
+        age = self.age_s(now)
+        return age is not None and age <= self.timeout_s
+
+
+def link_status_payload(esp_ok, operator_ok, operator_age_s=None,
+                        timeout_s=OPERATOR_HEARTBEAT_TIMEOUT_S):
+    """Rozróżniony status łącza: ESP/USB vs operator/WAN (Codex 10)."""
+    esp_ok, operator_ok = bool(esp_ok), bool(operator_ok)
+    if esp_ok and operator_ok:
+        reason = "ok"
+    elif not esp_ok and not operator_ok:
+        reason = "esp_and_operator_lost"
+    elif not esp_ok:
+        reason = "esp_lost"
+    else:
+        reason = "operator_lost"
+    return {"ok": esp_ok and operator_ok, "esp_ok": esp_ok,
+            "operator_ok": operator_ok, "reason": reason,
+            "operator_heartbeat_age_s": (
+                round(operator_age_s, 2)
+                if isinstance(operator_age_s, (int, float))
+                and math.isfinite(operator_age_s) else None),
+            "operator_heartbeat_timeout_s": float(timeout_s)}
 
 
 # Profile pakietu: (napięcie puste, pełne, wiarygodne min, wiarygodne max).
@@ -293,8 +441,21 @@ class StopLatches:
 # SBC zablokowane (fail-closed). Komenda zerowa i STOP nigdy nie są
 # blokowane. RC/manual (CH4) i E-stop działają w ESP32 poza mostem
 # i pozostają niezależne od tej bramki.
+# Codex 05: ramka niesie też zgodę kierunkową geometrii strefy STOP
+# Nav2 (clear_forward/clear_reverse/clear_rotate, liczona w
+# safety_gates ze świeżego skanu) — teleop nie omija już
+# collision_monitora; brak/zła zgoda = stop dla ruchu w tę stronę.
 AUTO_GATE_SOURCES = ("mission_gates", "safety_gates")
 AUTO_GATE_TIMEOUT_S = 2.0
+CLEARANCE_KEYS = ("forward", "reverse", "rotate")
+
+
+def _frame_clearance(data):
+    """Zgoda kierunkowa z ramki bramki; brak/nie-bool = False
+    (stary kontrakt bez geometrii nie otwiera ruchu — fail-closed)."""
+    if not isinstance(data, dict):
+        return {k: False for k in CLEARANCE_KEYS}
+    return {k: data.get("clear_" + k) is True for k in CLEARANCE_KEYS}
 
 
 def validate_auto_gate(data, now_stamp=None,
@@ -339,6 +500,7 @@ class AutoGateState:
         self.ok = False
         self.reason = "brak stanu bramki AUTO"
         self.receipt_t = None
+        self._clearance = {k: False for k in CLEARANCE_KEYS}
 
     def update(self, data, now, now_stamp=None):
         """True gdy ramka poprawna i przyjęta; zła ramka = zamknięta."""
@@ -353,11 +515,24 @@ class AutoGateState:
             self.ok = False
             self.reason = reason if not valid else "bramka: zly czas odbioru"
             self.receipt_t = None
+            self._clearance = {k: False for k in CLEARANCE_KEYS}
             return False
         self.ok = ok
         self.reason = reason
         self.receipt_t = float(now)
+        self._clearance = _frame_clearance(data)
         return True
+
+    def clearance(self, now):
+        """Świeża zgoda kierunkowa strefy STOP; nieświeża/zła ramka
+        = wszystkie kierunki zamknięte (fail-closed, Codex 05)."""
+        try:
+            age = self.age_s(now)
+            if age is None or not (0.0 <= age <= self.timeout_s):
+                return {k: False for k in CLEARANCE_KEYS}
+            return dict(self._clearance)
+        except Exception:
+            return {k: False for k in CLEARANCE_KEYS}
 
     def age_s(self, now):
         if self.receipt_t is None or isinstance(now, bool) \
@@ -389,19 +564,51 @@ def _is_zero_cmd(cmd):
         and math.isfinite(v) and float(v) == 0.0 for v in values)
 
 
+def _cmd_clear(cmd, clearance):
+    """Czy zgoda kierunkowa obejmuje komendę (throttle, steer):
+    throttle>0 przód, <0 tył, steer!=0 obrót (łuk wymaga obu).
+    Brak zgody / zła komenda = False; zero = True."""
+    if _is_zero_cmd(cmd):
+        return True
+    try:
+        throttle, steer = cmd
+    except (TypeError, ValueError):
+        return False
+    if not all(not isinstance(v, bool) and isinstance(v, (int, float))
+               and math.isfinite(v) for v in (throttle, steer)):
+        return False
+    if not isinstance(clearance, dict):
+        return False
+    if throttle > 0 and clearance.get("forward") is not True:
+        return False
+    if throttle < 0 and clearance.get("reverse") is not True:
+        return False
+    if steer != 0 and clearance.get("rotate") is not True:
+        return False
+    return True
+
+
 def gated_arbitrate(now, teleop, teleop_t, nav, nav_t,
                     teleop_timeout=0.5, cmd_timeout=0.4,
-                    teleop_stop=False, auto_gate_ok=False):
+                    teleop_stop=False, auto_gate_ok=False, clearance=None):
     """Arbitraż z bramką AUTO na wyjściu mostu: przy zamkniętej bramce
     KAŻDA niezerowa komenda SBC — z /cmd_vel (Nav2/misja/inne źródło)
     i z /cmd_vel_teleop (panel/teleop), bez wyjątku — daje STOP
     ("stop_auto_gate"), a nie ruch. Komenda zerowa z obu źródeł zawsze
     przechodzi, a zatrzask STOP po teleopie / jawny STOP nigdy nie są
-    blokowane. RC/manual i E-stop są w ESP32, poza tym arbitrażem."""
+    blokowane. RC/manual i E-stop są w ESP32, poza tym arbitrażem.
+
+    Codex 05: przy otwartej bramce AUTO niezerowa komenda wymaga też
+    zgody kierunkowej strefy STOP (clearance z safety_gates, ta sama
+    geometria co collision_monitor Nav2) — teleop ku bliskiej
+    przeszkodzie, obrót przy przeszkodzie w strefie i brak danych
+    geometrii dają STOP ("stop_collision"), nie ruch."""
     cmd, stop, source = arbitrate(now, teleop, teleop_t, nav, nav_t,
                                   teleop_timeout, cmd_timeout,
                                   teleop_stop=teleop_stop)
     if auto_gate_ok is True:
+        if source in ("teleop", "nav") and not _cmd_clear(cmd, clearance):
+            return (0.0, 0.0), 1, "stop_collision"
         return cmd, stop, source
     if source == "stop":
         # Luka komend przy zamkniętej bramce: przyczyną STOP jest
@@ -451,7 +658,7 @@ class ZeroAfterStopGate:
     zatrzaskuje także podczas postoju (komenda zerowa) i luki
     /cmd_vel, nie tylko podczas ruchu. Przed pierwszym uzyskaniem
     zezwolenia (start systemu) zamknięta bramka nie zatrzaskuje:
-    pierwsze otwarcie bramki nie wymaga resetu. Nakładające się
+    pierwsze otwarcie bramki wymaga resetu operatora (D3: zatrzask restartu). Nakładające się
     przyczyny STOP zachowują silniejszy zatrzask: zatrzask teleopa
     (zwalniany świeżym teleopem) nigdy nie nadpisuje utraty bramki
     ani jawnego STOP. Reset operatora przy nadal zamkniętej bramce
@@ -469,10 +676,16 @@ class ZeroAfterStopGate:
     _LATCH_RANK = {"stop_teleop_latch": 1}
 
     def __init__(self):
-        # Start mostu: gotowość AUTO też wymaga zerowej ramki.
+        # D3: świeży proces mostu startuje z zatrzaskiem zezwolenia.
+        # Restart mostu kasuje zatrzaski STOP/zezwolenia poprzedniego
+        # procesu, więc bez tego aktywny strumień /cmd_vel starej misji
+        # ruszyłby po samej zerowej ramce. Pierwszy ruch SBC dopiero po
+        # jawnej decyzji operatora (reset /ugv/stop_cmd: start/resume
+        # misji albo reset panelu) i zerowej ramce. RC MANUAL w ESP32
+        # działa niezależnie od mostu i nie jest tu blokowane.
         self.need_zero = True
-        self.permission_latch = False
-        self.latch_source = None
+        self.permission_latch = True
+        self.latch_source = "stop_bridge_restart"
         # Czy zezwolenie bramki AUTO kiedykolwiek obowiązywało.
         # Utrata przed pierwszym uzyskaniem (start) nie zatrzaskuje.
         self.permission_granted = False
@@ -529,6 +742,12 @@ class ZeroAfterStopGate:
             self.need_zero = True
             if source == self.GAP_SOURCE:
                 pass  # zwykła luka przy ważnej bramce: bez zatrzasku
+            elif source == "stop_collision":
+                # STOP strefy kolizji (Codex 05) jak collision_monitor
+                # Nav2: bez zatrzasku zezwolenia — po zwolnieniu toru
+                # albo zmianie kierunku od przeszkody ruch wraca po
+                # zerowej ramce, bez resetu operatora (recovery Nav2).
+                pass
             elif source == "stop_auto_gate" and auto_gate_ok is False:
                 # Zamknięta bramka przed pierwszym zezwoleniem (start
                 # systemu): blokada bieżąca, bez zatrzasku. Utrata po
@@ -550,6 +769,132 @@ class ZeroAfterStopGate:
         return cmd, stop, source
 
 
+class SerialLink:
+    """Właściciel portu szeregowego mostu: reconnect bez blokowania zapisu.
+
+    Ustalenie Codex 08: wcześniej reconnect spał 1 s pod tym samym zamkiem,
+    który brał zapis komendy 20 Hz — zapis blokował się dłużej niż failsafe
+    SBC ESP32 (500 ms), a przy kolejnych nieudanych próbach reconnectu
+    zamek mógł głodzić zapis przez kilka backoffów z rzędu.
+
+    Zasady:
+    - zamek chroni wyłącznie referencję portu i stan łącza; nigdy nie jest
+      trzymany podczas sleep/backoffu, otwierania ani zamykania portu,
+      a zapis pod zamkiem ogranicza write_timeout portu (0,2 s);
+    - przy niedostępnym porcie zapis kończy się od razu (fail-fast)
+      i ramka jest PORZUCANA — nic nie jest kolejkowane, więc po powrocie
+      łącza nie wychodzi żadna stara komenda; brak świeżych ramek to STOP
+      po stronie ESP32 (failsafe SBC), nie ruch z bufora;
+    - reconnect robi wyłącznie wątek odczytu (jeden właściciel otwierania
+      i zamykania portu); błąd zapisu/odczytu tylko oznacza łącze jako
+      niedostępne i zgłasza potrzebę reconnectu;
+    - `generation` rośnie przy każdej utracie i odzyskaniu łącza, żeby
+      cykl komend wykrył flap także między swoimi cyklami i wymusił
+      zerową ramkę przed ruchem (UgvBridge._observe_link).
+    """
+
+    def __init__(self, opener, backoff_s=1.0, sleep=None):
+        # Importy lokalne: testy hostowe wykonują czystą logikę mostu
+        # ze źródła w namespace bez importów modułu (bez ROS/pyserial).
+        import threading
+        import time as _time
+        self._opener = opener
+        self._backoff_s = backoff_s
+        self._sleep = sleep if sleep is not None else _time.sleep
+        self._lock = threading.Lock()
+        self._ser = None
+        self._retired = []  # porty do zamknięcia przez wątek reconnectu
+        self.down = True
+        self.need_reconnect = True
+        self.generation = 0
+        self.last_error = None
+
+    def open_initial(self):
+        """Pierwsze otwarcie przy starcie węzła; błąd = błąd startu."""
+        ser = self._opener()
+        with self._lock:
+            self._ser = ser
+            self.down = False
+            self.need_reconnect = False
+            self.generation += 1
+        return ser
+
+    def _mark_down_locked(self, ser, exc):
+        """Oznacz łącze niedostępne (zamek trzymany). Port trafia do
+        wycofanych i zamyka go wątek reconnectu — zapis nie zamyka portu
+        równolegle z odczytem."""
+        if self._ser is ser:
+            self._ser = None
+            self._retired.append(ser)
+        if not self.down:
+            self.down = True
+            self.generation += 1
+        self.need_reconnect = True
+        self.last_error = exc
+
+    def write(self, data):
+        """Zapisz ramkę; True tylko gdy port ją przyjął. Niedostępny port
+        albo błąd zapisu = False od razu (fail-fast), ramka porzucona."""
+        with self._lock:
+            ser = self._ser
+            if ser is None:
+                self.need_reconnect = True
+                return False
+            try:
+                ser.write(data)
+            except Exception as exc:
+                self._mark_down_locked(ser, exc)
+                return False
+            return True
+
+    def readline(self, size=4096):
+        """Odczyt telemetrii poza zamkiem (timeout portu ogranicza czas).
+        Błąd oznacza łącze niedostępne i propaguje do wątku odczytu."""
+        with self._lock:
+            ser = self._ser
+        if ser is None:
+            raise OSError("port szeregowy niedostępny")
+        try:
+            return ser.readline(size)
+        except Exception as exc:
+            with self._lock:
+                self._mark_down_locked(ser, exc)
+            raise
+
+    def reconnect(self):
+        """Jedna próba odzyskania portu (wyłącznie wątek odczytu).
+        Zamykanie, otwieranie i backoff poza zamkiem: zapis w tym czasie
+        kończy się fail-fast zamiast czekać. True = port odzyskany."""
+        with self._lock:
+            retired, self._retired = self._retired, []
+            if self._ser is not None:
+                retired.append(self._ser)
+                self._ser = None
+            if not self.down:
+                self.down = True
+                self.generation += 1
+            self.need_reconnect = True
+        for ser in retired:
+            try:
+                ser.close()
+            except Exception:
+                pass
+        try:
+            ser = self._opener()
+        except Exception as exc:
+            with self._lock:
+                self.last_error = exc
+            self._sleep(self._backoff_s)  # poza zamkiem: zapis fail-fast
+            return False
+        with self._lock:
+            self._ser = ser
+            self.down = False
+            self.need_reconnect = False
+            self.generation += 1
+            self.last_error = None
+        return True
+
+
 class UgvBridge(Node):
     def __init__(self):
         super().__init__("ugv_bridge")
@@ -568,6 +913,10 @@ class UgvBridge(Node):
         # brak/nieświeży stan = niezerowe komendy SBC (/cmd_vel
         # i /cmd_vel_teleop) zablokowane; zero/STOP zawsze przechodzą.
         self.declare_parameter("auto_gate_timeout_s", AUTO_GATE_TIMEOUT_S)
+        # Codex 10: brak heartbeat panelu dłużej niż ten czas = utrata
+        # operatora/WAN (misja pauzuje AUTO; RC ręczne bez zmian).
+        self.declare_parameter("operator_heartbeat_timeout_s",
+                               OPERATOR_HEARTBEAT_TIMEOUT_S)
         for w in ("fl", "fr", "rl", "rr"):
             self.declare_parameter(f"sign_{w}", 1)  # kalibracja znaku RPM koła
         
@@ -580,15 +929,19 @@ class UgvBridge(Node):
         if not all(math.isfinite(v) and v > 0
                    for v in (self.max_speed, self.track, self.wheel_r)):
             raise ValueError("max_speed/track_width/wheel_radius muszą być > 0")
-        self.ser = serial.Serial(
-            self.get_parameter("port").value,
-            self.get_parameter("baud").value,
-            timeout=0.1, write_timeout=0.2,
-        )
+        # Port należy do SerialLink: reconnect (backoff poza zamkiem
+        # zapisu) robi wątek odczytu, zapis przy awarii fail-fast.
+        port = self.get_parameter("port").value
+        baud = self.get_parameter("baud").value
+        self.link = SerialLink(lambda: serial.Serial(
+            port, baud, timeout=0.1, write_timeout=0.2))
+        self.link.open_initial()
+        self._link_generation_seen = self.link.generation
 
         self.cmd = None; self.cmd_time = 0.0
         self.teleop = None; self.teleop_time = 0.0
         self.teleop_stop = False  # jawny STOP z teleopa (np. NaN)
+        self.boot_id = uuid.uuid4().hex  # D3: sesja procesu mostu
         self.stop_latches = StopLatches()  # zatrzaski /ugv/stop_cmd per źródło
         self.zero_gate = ZeroAfterStopGate()  # zerowa ramka po stop=1
         gate_timeout = self.get_parameter("auto_gate_timeout_s").value
@@ -596,6 +949,8 @@ class UgvBridge(Node):
             gate_timeout if isinstance(gate_timeout, (int, float))
             and math.isfinite(gate_timeout) and gate_timeout > 0
             else AUTO_GATE_TIMEOUT_S)
+        self.operator_link = OperatorLink(
+            self.get_parameter("operator_heartbeat_timeout_s").value)
         self.last_tel = None; self.last_tel_time = 0.0
         self.source = "stop"
         self.x = self.y = self.yaw = 0.0
@@ -608,6 +963,8 @@ class UgvBridge(Node):
                                  self.on_stop_cmd, 10)
         self.create_subscription(String, "/ugv/safety_gate",
                                  self.on_auto_gate, 10)
+        self.create_subscription(String, "/ugv/operator_heartbeat",
+                                 self.on_operator_heartbeat, 10)
         self.status_pub = self.create_publisher(String, "/ugv/status", 10)
         self.link_pub = self.create_publisher(String, "/ugv/link_status", 10)
         self._link_state = None
@@ -618,7 +975,6 @@ class UgvBridge(Node):
         self.bat_pub = self.create_publisher(BatteryState, "/battery_state", 10)
         self.create_timer(0.05, self.send_cmd)  # 20 Hz, failsafe ESP32 = 500 ms
 
-        self.ser_lock = threading.Lock()
         # TF odom->base_footprint publikuje WYŁĄCZNIE EKF
         # (robot_localization, ekf.yaml publish_tf=true). Most publikuje
         # tylko /odom (child base_footprint) — jeden właściciel TF.
@@ -695,6 +1051,12 @@ class UgvBridge(Node):
         self.teleop = None; self.teleop_time = 0.0
         self.teleop_stop = False
 
+    def on_operator_heartbeat(self, msg):
+        if not self.operator_link.feed(msg.data, time.monotonic()):
+            self.get_logger().warn(
+                "/ugv/operator_heartbeat: odrzucona ramka "
+                "(zła/replay/stara sesja)", throttle_duration_sec=5.0)
+
     def publish_status(self):
         age = time.monotonic() - self.last_tel_time if self.last_tel else 999
         tel = self.last_tel
@@ -704,6 +1066,7 @@ class UgvBridge(Node):
         # Przy nieświeżej/niepełnej telemetrii nie pokazujemy starych
         # flag jako bieżących: wszystko False, stan jawnie nieznany.
         status = {
+            "bridge_boot_id": self.boot_id,
             "state": tel["state"] if fresh_valid else
                      ("STALE_TELEMETRY" if tel else "NO_TELEMETRY"),
             "source": self.source, "stop_reason": reason,
@@ -715,25 +1078,43 @@ class UgvBridge(Node):
             "fault": bool(fresh_valid and tel["fault"]),
             "estop": bool(fresh_valid and tel["estop"]),
             "fs_guard": bool(fresh_valid and tel["fs_guard"]),
+            "mcu_auto_ready": bool(fresh_valid and tel["auto_ready"]),
+            "mode_hold": bool(fresh_valid and tel["mode_hold"]),
             "auto_ready": bool(ready),
             "drive_available": bool(ready),
             "auto_gate_ok": bool(self.auto_gate.is_ok(time.monotonic())),
             "auto_gate_reason": self.auto_gate.reason,
+            "collision_clear": self.auto_gate.clearance(time.monotonic()),
             "auto_gate_age_s": (round(self.auto_gate.age_s(
                 time.monotonic()), 2)
                 if self.auto_gate.age_s(time.monotonic()) is not None
                 else None),
+            "esp_link_ok": bool(fresh_valid),
+            "operator_link_ok": bool(
+                self.operator_link.ok(time.monotonic())),
+            "operator_heartbeat_age_s": (
+                round(self.operator_link.age_s(time.monotonic()), 2)
+                if self.operator_link.age_s(time.monotonic()) is not None
+                else None),
+            "operator_heartbeat_timeout_s": self.operator_link.timeout_s,
             "battery_profile": str(
                 self.get_parameter("battery_profile").value),
+            **status_telemetry_fields(tel, fresh_valid),
         }
+        # Watchdog łączności (Codex 10): ESP/USB i operator/WAN osobno.
+        # Publikowany cyklicznie z publish_status (0,5 s); mission_node
+        # przy ok=false (dowolna strona) anuluje cel, pauzuje AUTO
+        # i zatrzaskuje STOP, z rozróżnioną przyczyną.
+        payload = link_status_payload(
+            fresh_valid, self.operator_link.ok(time.monotonic()),
+            operator_age_s=self.operator_link.age_s(time.monotonic()),
+            timeout_s=self.operator_link.timeout_s)
+        status["link_ok"] = payload["ok"]
+        status["link_reason"] = payload["reason"]
+        self._link_state = payload["reason"]
         msg = String(); msg.data = json.dumps(status)
         self.status_pub.publish(msg)
-        # Watchdog łączności: świeża ważna telemetria ESP32 = ok, inaczej
-        # lost. Publikowany cyklicznie z publish_status (0,5 s), nie ręcznie;
-        # mission_node na "lost" anuluje cel i zatrzaskuje STOP.
-        link = "ok" if fresh_valid else "lost"
-        self._link_state = link
-        lmsg = String(); lmsg.data = link
+        lmsg = String(); lmsg.data = json.dumps(payload)
         self.link_pub.publish(lmsg)
         diag = DiagnosticArray()
         diag.header.stamp = self.get_clock().now().to_msg()
@@ -745,7 +1126,22 @@ class UgvBridge(Node):
         diag.status = [st]
         self.diag_pub.publish(diag)
 
+    def _observe_link(self):
+        """Utrata/powrót łącza szeregowego wykryta w cyklu komend:
+        komendy sprzed awarii i zebrane podczas niej nie wznawiają napędu
+        po reconnect, a pierwsza dostarczona ramka po powrocie to STOP/
+        zero (kontrakt autoReady ESP32), nie ruch. Zatrzask STOP teleopa
+        zostaje (fail-closed); brak świeżych ramek trzyma STOP failsafe
+        SBC po stronie ESP32."""
+        if self.link.generation == self._link_generation_seen:
+            return
+        self._link_generation_seen = self.link.generation
+        self.cmd = None; self.cmd_time = 0.0
+        self.teleop = None; self.teleop_time = 0.0
+        self.zero_gate.need_zero = True
+
     def send_cmd(self):
+        self._observe_link()
         now = time.monotonic()
         # Zatrzask STOP po teleopie zdejmuje dopiero jawne przejście:
         # nowa wiadomość teleop (on_teleop) albo koniec sesji Nav2
@@ -777,7 +1173,8 @@ class UgvBridge(Node):
             self.cmd, self.cmd_time,
             self.get_parameter("teleop_timeout").value,
             self.get_parameter("cmd_timeout").value,
-            teleop_stop=self.teleop_stop, auto_gate_ok=gate_ok)
+            teleop_stop=self.teleop_stop, auto_gate_ok=gate_ok,
+            clearance=self.auto_gate.clearance(now))
         # Kontrakt ESP32: po zwykłej luce komend pierwsza niezerowa
         # komenda musi być poprzedzona świeżą zerową ramką stop=0
         # (ZeroAfterStopGate). Utrata bramki AUTO / jawny STOP
@@ -787,44 +1184,34 @@ class UgvBridge(Node):
             (throttle, steer), stop, self.source, auto_gate_ok=gate_ok)
         line = json.dumps({"throttle": throttle, "steer": steer,
                            "stop": stop}, separators=(",", ":")) + "\n"
-        try:
-            with self.ser_lock:
-                self.ser.write(line.encode())
-        except Exception as exc:  # port zniknął (restart ESP32)
-            # Jeden właściciel portu (wątek odczytu): zapis tylko zgłasza
-            # potrzebę reconnectu, nie zamyka portu równolegle z read.
-            self.get_logger().warn(f"Serial write: {exc}", throttle_duration_sec=5.0)
-            self.need_reconnect = True
+        if not self.link.write(line.encode()):
+            # Port zniknął (restart ESP32) albo reconnect w toku: ramka
+            # porzucona, cykl nie czeka na backoff (Codex 08). Jeden
+            # właściciel portu (wątek odczytu) reconnectuje; brak
+            # świeżych ramek = STOP failsafe SBC po stronie ESP32.
+            self.get_logger().warn(
+                f"Serial write: port niedostępny ({self.link.last_error}), "
+                "ramka porzucona", throttle_duration_sec=5.0)
 
     def reconnect(self):
         # ESP32 po restarcie wraca jako ten sam /dev/ttyACMx — otwórz port
-        # od nowa, inaczej most jest martwy do restartu węzła.
-        with self.ser_lock:
-            self._reconnect_locked()
-
-    def _reconnect_locked(self):
-        try:
-            self.ser.close()
-        except Exception:
-            pass
-        try:
-            self.ser = serial.Serial(
-                self.get_parameter("port").value,
-                self.get_parameter("baud").value, timeout=0.1,
-                write_timeout=0.2)
+        # od nowa, inaczej most jest martwy do restartu węzła. Zamykanie,
+        # otwieranie i backoff 1 s poza zamkiem zapisu (SerialLink):
+        # zapis komendy w tym czasie kończy się fail-fast.
+        if self.link.reconnect():
             self.get_logger().info("Serial: połączono ponownie")
-        except Exception as exc:
-            self.get_logger().warn(f"Serial reconnect: {exc}",
-                                   throttle_duration_sec=5.0)
-            time.sleep(1.0)
+            return True
+        self.get_logger().warn(f"Serial reconnect: {self.link.last_error}",
+                               throttle_duration_sec=5.0)
+        return False
 
     def read_telemetry(self):
         while rclpy.ok():
-            if getattr(self, "need_reconnect", False):
-                self.need_reconnect = False
-                self.reconnect()
+            if self.link.need_reconnect:
+                if not self.reconnect():
+                    continue  # backoff przespany poza zamkiem zapisu
             try:
-                raw = self.ser.readline(4096).decode(errors="ignore").strip()
+                raw = self.link.readline(4096).decode(errors="ignore").strip()
                 if not raw.startswith("{"):
                     continue
                 tel = json.loads(raw)
@@ -833,8 +1220,14 @@ class UgvBridge(Node):
                 self.get_logger().warn(f"Telemetria: zła ramka ({exc})",
                                        throttle_duration_sec=5.0)
                 continue
-            except Exception:
-                self.reconnect()  # bez tego: ciasna pętla 100% CPU na martwym porcie
+            except Exception as exc:
+                # Awaria portu: SerialLink oznaczył łącze niedostępne,
+                # następna iteracja reconnectuje. Krótka pauza przeciw
+                # ciasnej pętli 100% CPU przy porcie, który otwiera się,
+                # ale od razu pada na odczycie; zapis fail-fast.
+                self.get_logger().warn(f"Serial read: {exc}",
+                                       throttle_duration_sec=5.0)
+                time.sleep(0.05)
                 continue
             if not valid_telemetry(tel):
                 self.get_logger().warn("Telemetria: zły schemat/wartości",
@@ -912,6 +1305,7 @@ class UgvBridge(Node):
             # Nieznany profil / niewiarygodne napięcie = brak procentu.
             msg.percentage = pct if pct is not None else float("nan")
             msg.present = msg.voltage > 1.0
+        msg.current = float("nan")  # brak czujnika prądu (Codex 12)
         self.bat_pub.publish(msg)
 
 def main():

@@ -10,6 +10,7 @@
             <topic>/cmd_vel_teleop</topic>
             <topic>/ugv/stop_cmd</topic>
             <topic>/ugv/mission_cmd</topic>
+            <topic>/ugv/operator_heartbeat</topic>
             <topic>/rosout</topic>
             <topic>/parameter_events</topic>
           </topics>

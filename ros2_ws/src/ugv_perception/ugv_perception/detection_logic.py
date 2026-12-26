@@ -209,3 +209,99 @@ def decode_image_buffer(data, width, height, encoding, step=None):
     else:  # bgr8/bgra8/8uc3: pierwsze 3 kanały to już BGR
         img = img[:, :, :3]
     return np.ascontiguousarray(img)
+
+
+class DetectionHealth:
+    """Aktualnosc detekcji fail-closed (Codex P0-B).
+
+    Trzy czasy niezaleznie, kazdy musi byc swiezy:
+    - wykonanie zdjecia: capture_age_s w chwili odbioru (czas ROS
+      minus header.stamp; brak stempla = nieznany = zamknieta),
+    - odbior klatki: receive_t (zegar monotoniczny wezla),
+    - ostatnia poprawna inferencja: inference_t (monotoniczny).
+    Bledy dekodowania/modelu pod rzad zamykaja bramke po progu;
+    sukces zeruje licznik, ale nie wznawia jazdy (to decyzja misji).
+    Zamrozenie obrazu wykrywa wiek capture (stamp nie postepuje).
+    """
+
+    def __init__(self, capture_max_age_s=2.0, receive_max_age_s=2.0,
+                 inference_max_age_s=2.0, max_consecutive_errors=3,
+                 clock_skew_s=0.5):
+        self.capture_max_age_s = float(capture_max_age_s)
+        self.receive_max_age_s = float(receive_max_age_s)
+        self.inference_max_age_s = float(inference_max_age_s)
+        self.max_consecutive_errors = int(max_consecutive_errors)
+        self.clock_skew_s = float(clock_skew_s)
+        self._capture_stamp = None
+        self._capture_age_at_receive = None
+        self._receive_t = None
+        self._inference_t = None
+        self.consecutive_errors = 0
+        self.last_error_kind = None
+
+    @staticmethod
+    def _num(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+
+    def record_frame(self, capture_stamp, capture_age_s, receive_t):
+        self._capture_stamp = self._num(capture_stamp)
+        age = self._num(capture_age_s)
+        # stamp z przyszlosci poza tolerancja = zly zegar, nie swiezosc
+        self._capture_age_at_receive = age if (
+            age is not None and age >= -self.clock_skew_s) else None
+        self._receive_t = self._num(receive_t)
+
+    def record_inference_success(self, t):
+        # sukces liczy sie tylko na swiezym obrazie; inferencja na
+        # historycznej klatce nie dowodzi sprawnej ochrony
+        if self._capture_age_at_receive is None or \
+                self._capture_age_at_receive > self.capture_max_age_s:
+            self.record_error("stale_frame", t)
+            return False
+        self._inference_t = self._num(t)
+        self.consecutive_errors = 0
+        self.last_error_kind = None
+        return True
+
+    def record_error(self, kind, t):
+        self.consecutive_errors += 1
+        self.last_error_kind = str(kind)
+
+    def snapshot(self, now):
+        now = self._num(now)
+        def age(t):
+            return None if (now is None or t is None) else now - t
+        receive_age = age(self._receive_t)
+        inference_age = age(self._inference_t)
+        capture_age = None
+        if self._capture_age_at_receive is not None \
+                and receive_age is not None:
+            capture_age = max(0.0, self._capture_age_at_receive) \
+                + max(0.0, receive_age)
+        reasons = []
+        if capture_age is None or capture_age > self.capture_max_age_s:
+            reasons.append("capture_stale")
+        if receive_age is None or receive_age < -self.clock_skew_s \
+                or receive_age > self.receive_max_age_s:
+            reasons.append("receive_stale")
+        if inference_age is None or inference_age < -self.clock_skew_s \
+                or inference_age > self.inference_max_age_s:
+            reasons.append("inference_stale")
+        if self.consecutive_errors >= self.max_consecutive_errors:
+            reasons.append("errors")
+        return {
+            "healthy": not reasons,
+            "reasons": reasons,
+            "capture_age_s": None if capture_age is None
+                else round(capture_age, 3),
+            "receive_age_s": None if receive_age is None
+                else round(receive_age, 3),
+            "inference_age_s": None if inference_age is None
+                else round(inference_age, 3),
+            "consecutive_errors": self.consecutive_errors,
+            "last_error_kind": self.last_error_kind,
+        }

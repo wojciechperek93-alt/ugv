@@ -14,6 +14,7 @@ valid_telemetry = ns["valid_telemetry"]
 
 GOOD = {"state": "ARMED", "armed": 1, "auto": 1, "rc_ok": 1, "fault": 0,
         "estop": 0, "fs_guard": 0, "fb_f": 1, "fb_r": 1,
+        "auto_ready": 1, "mode_hold": 0,
         "rpm_fl": 0, "rpm_fr": 1.5, "rpm_rl": 0, "rpm_rr": 0,
         "vbat_f": 42.0, "vbat_r": 42.0}
 
@@ -25,22 +26,23 @@ def test_forward():
 def test_turn_in_place():
     t, s = twist_to_cmd(0.0, 1.0, 5.5, 0.55)
     assert t == 0.0 and abs(s - 0.55 / 4.4) < 1e-9
-def test_small_commands_deadband_compensation():
-    # Regresja E2E #7: male komendy RPP ginely w martwej strefie 0.05.
-    for v in (0.05, 0.1, 0.2):
+def test_small_commands_not_amplified():
+    # Audyt Codex 19 P0 / S2: dawna kompensacja martwej strefy
+    # podnosila male komendy RPP do 0.051, przekraczajac zadana
+    # predkosc po ograniczniku. Teraz skladowa ponizej martwej
+    # strefy (v < 0.11 m/s przy maks. efektywnym 2.2) jest zerowana.
+    for v in (0.05, 0.1):
         t, _ = twist_to_cmd(v, 0.0, 5.5, 0.55)
-        assert t >= 0.05, (v, t)
-    t, _ = twist_to_cmd(0.05, 0.0, 5.5, 0.55)
-    assert abs(t - 0.051) < 1e-9  # kompensacja, nie zero
+        assert t == 0.0, (v, t)
+    t, _ = twist_to_cmd(0.2, 0.0, 5.5, 0.55)  # wykonalna: bez zmiany
+    assert abs(t - 0.2 / 2.2) < 1e-9
     _, s = twist_to_cmd(0.0, 0.8, 5.5, 0.55)  # rotate_to_heading
     assert s >= 0.05 and abs(s - 0.8 * 0.55 / 4.4) < 1e-9
 def test_zero_crossing():
     assert twist_to_cmd(0.0, 0.0, 5.5, 0.55) == (0.0, 0.0)
-    t_pos, _ = twist_to_cmd(0.01, 0.0, 5.5, 0.55)
-    t_neg, _ = twist_to_cmd(-0.01, 0.0, 5.5, 0.55)
-    assert abs(t_pos - 0.051) < 1e-9 and abs(t_neg + 0.051) < 1e-9
-    _, s_neg = twist_to_cmd(0.0, -0.1, 5.5, 0.55)
-    assert abs(s_neg + 0.051) < 1e-9
+    assert twist_to_cmd(0.01, 0.0, 5.5, 0.55) == (0.0, 0.0)
+    assert twist_to_cmd(-0.01, 0.0, 5.5, 0.55) == (0.0, 0.0)
+    assert twist_to_cmd(0.0, -0.1, 5.5, 0.55) == (0.0, 0.0)
 def test_nan_rejected():
     assert twist_to_cmd(float("nan"), 0.0, 5.5, 0.55) is None
     assert twist_to_cmd(0.0, float("inf"), 5.5, 0.55) is None
@@ -49,9 +51,12 @@ def test_clamp():
 
 def test_valid_telemetry():
     assert valid_telemetry(GOOD)
-    assert valid_telemetry({**GOOD, "state": "DISARMED", "armed": 0})
-    assert valid_telemetry({**GOOD, "state": "FAULT", "armed": 0, "fault": 1})
-    assert valid_telemetry({**GOOD, "state": "ESTOP", "armed": 0, "estop": 1})
+    assert valid_telemetry({**GOOD, "state": "DISARMED", "armed": 0,
+                            "auto_ready": 0})
+    assert valid_telemetry({**GOOD, "state": "FAULT", "armed": 0, "fault": 1,
+                            "auto_ready": 0})
+    assert valid_telemetry({**GOOD, "state": "ESTOP", "armed": 0, "estop": 1,
+                            "auto_ready": 0})
     assert not valid_telemetry({**GOOD, "rpm_fl": "x"})
     assert not valid_telemetry({**GOOD, "rpm_fl": None})
     assert not valid_telemetry({**GOOD, "vbat_f": float("nan")})
@@ -113,7 +118,7 @@ def test_stop_reason():
     assert auto_ready(GOOD, 0.1, "nav")
     assert stop_reason({**GOOD, "auto": 0}, 0.1, "nav") is not None
     assert stop_reason(None, 999, "nav") is not None
-    assert stop_reason({**GOOD, "estop": 1, "armed": 0,
+    assert stop_reason({**GOOD, "estop": 1, "armed": 0, "auto_ready": 0,
                         "state": "ESTOP"}, 0.1, "nav") == "E-STOP"
     assert stop_reason(GOOD, 0.1, "stop_teleop_latch") is not None
     assert not auto_ready(GOOD, 0.1, "stop")

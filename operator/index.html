@@ -19,6 +19,10 @@ border:1px solid var(--border);font-weight:600}
 #stop{background:var(--stop);color:#fff;border:3px solid #fff;border-radius:12px;
 padding:14px 30px;font-size:22px;font-weight:800;margin-left:auto;cursor:pointer;
 min-height:60px;min-width:150px}
+/* Zakres STOP panelu (Codex 02): programowy stop przez sieć, NIE E-STOP. */
+#stop-scope{margin:10px 14px 0;padding:10px 14px;border-radius:10px;
+border:2px solid var(--warn);background:var(--panel2);color:var(--text);
+font-size:15px;font-weight:600}
 .hbtn{background:var(--panel2);color:var(--text);border:1px solid var(--border);
 border-radius:10px;padding:10px 14px;cursor:pointer;min-height:48px;font-size:16px}
 #alert-banner{display:none;position:sticky;top:84px;z-index:20;margin:10px 14px 0;
@@ -92,7 +96,8 @@ background:var(--panel2);color:var(--text);cursor:pointer}
 @media (max-width:700px){
  header{gap:6px;padding:8px}header b{font-size:17px}
  #stop{position:fixed;right:10px;bottom:12px;z-index:40;margin:0;min-width:140px;
-  box-shadow:0 4px 18px rgba(0,0,0,.5)}
+  padding:12px 14px;font-size:19px;box-shadow:0 4px 18px rgba(0,0,0,.5)}
+ #stop-scope{margin:8px 8px 0;font-size:14px}
  nav{padding:8px}
  nav button{flex:1 1 18%;min-height:56px;padding:10px 4px;font-size:15px}
  #reset-stop{position:fixed;left:10px;bottom:12px;z-index:40;min-height:60px;
@@ -125,23 +130,27 @@ background:var(--panel2);color:var(--text);cursor:pointer}
  aria-label="Dźwięk alertów">Dźwięk: wył.</button>
 <button id="reset-stop" disabled
  aria-label="Reset zatrzasku STOP (nie uzbraja i nie rusza pojazdu)">Reset STOP</button>
-<button id="stop" aria-label="STOP awaryjny — zawsze dostępny">⛔ STOP</button>
+<button id="stop" title="STOP panelu: zatrzymuje AUTO/teleop przez sieć. Nie jest E-STOP, nie zatrzymuje jazdy RC w MANUAL, bez łączności nie działa."
+ aria-label="STOP panelu — zatrzymuje AUTO i teleop przez sieć; nie jest E-STOP, nie zatrzymuje jazdy RC w MANUAL i nie działa bez łączności">⛔ STOP panelu</button>
 </header>
+<div id="stop-scope" role="note">⚠ STOP panelu ≠ E-STOP: działa tylko przez
+sieć na AUTO/teleop. Jazdy RC w MANUAL nie zatrzymuje, a bez łączności nie
+działa wcale — w zagrożeniu użyj CH3 albo grzybka E-STOP.</div>
 <div id="alert-banner" role="alert" aria-live="assertive"></div>
 <div id="msg" role="status" aria-live="polite"></div>
 <nav id="tabs" role="tablist" aria-label="Widoki panelu"></nav>
 <section id="trip-demo" hidden
- aria-label="Przejazd DEMO — mini komputer pokładowy, wartości informacyjne">
- <div class="trip-head"><span class="trip-title">Przejazd DEMO</span>
+ aria-label="Komputer podróży — DEMO sesyjne albo trwały przebieg REAL">
+ <div class="trip-head"><span class="trip-title" id="trip-title">Przejazd DEMO</span>
  <span id="trip-state">sesja tej karty</span></div>
  <div class="trip-grid">
   <div class="trip-cell"><span class="trip-label">Prędkość</span>
    <span class="trip-value" id="trip-speed">—</span><span
    class="trip-unit">km/h</span></div>
-  <div class="trip-cell"><span class="trip-label">Max sesji</span>
+  <div class="trip-cell"><span class="trip-label" id="trip-max-label">Max sesji</span>
    <span class="trip-value" id="trip-max">—</span><span
    class="trip-unit">km/h</span></div>
-  <div class="trip-cell"><span class="trip-label">Szac. dystans sesji DEMO</span>
+  <div class="trip-cell"><span class="trip-label" id="trip-dist-label">Szac. dystans sesji DEMO</span>
    <span class="trip-value" id="trip-dist">—</span><span
    class="trip-unit">m</span></div>
  </div>
@@ -171,7 +180,7 @@ const groupOf=t=>(GROUPS.find(g=>g[1].some(v=>v[0]===t))||GROUPS[0])[0];
 const PRESERVE=new Set(["Pulpit","Status","Mapa","Kamery","Sterowanie","Misje","Harmonogramy","Zasilanie","Diagnostyka","Ustawienia"]);
 let tab="Pulpit",renderedTab=null,lastMsg="",userNav=false,driveCam=1;
 let statusFreshAt=0,statusSeq=0,stopBusy=false,resetBusy=false,stopEpoch=0,resetPromise=null;
-const STATE_PL={ARMED:"Uzbrojony",DISARMED:"Rozbrojony",ESTOP:"STOP awaryjny",
+const STATE_PL={ARMED:"Uzbrojony",DISARMED:"Rozbrojony",ESTOP:"ESTOP (grzybek/CH3)",
  FAULT:"Awaria (FAULT)",UNAVAILABLE:"Niedostępny"};
 const MODE_PL={MANUAL:"Tryb ręczny",AUTO:"Tryb automatyczny"};
 const PRIO_PL={critical:"KRYTYCZNY",alert:"ALERT",warn:"ostrzeżenie",info:"informacja"};
@@ -413,19 +422,44 @@ function updateResetBtn(){
  const ok=!!ST.stop_latch&&stoppedKnown()&&freshStatus()&&!stopBusy&&!resetBusy;
  const b=$("#reset-stop");if(b)b.disabled=!ok;
  const b2=$("#btn-reset-stop");if(b2)b2.disabled=!ok}
-// --- Przejazd DEMO (#17): lokalne podsumowanie sesji karty ---
-// Źródło: wyłącznie speed_ms z już pobieranego /api/status (bez nowych
-// żądań). Stan tylko w pamięci: reload = nowa sesja, brak zapisu
-// trwałego. Dystans to szacunek (całka trapezowa |prędkości|), nigdy
-// przebieg rzeczywisty; luka >2,5 s i próbki nieważne nie dopisują
-// dystansu za przerwę.
-const tripDemo={active:false,stale:false,currentKmh:null,maxKmh:0,
- distanceM:0,lastAbsMs:null,lastAt:null,watchdog:null};
+// --- Komputer podróży: DEMO sesyjne (#17) + trwały REAL (Codex 12) ---
+// Źródło: speed_ms z /api/status. DEMO: tylko pamięć karty, reload =
+// nowa sesja, NIGDY nie zapisuje przebiegu. REAL: dystans/max trwale
+// w localStorage tej przeglądarki z oznaczeniem źródła REAL — to
+// przebieg panelu (całka trapezowa |prędkości|), nie licznik pojazdu;
+// luka >2,5 s i próbki nieważne nie dopisują dystansu za przerwę.
+/* codex12-trip:start */
+const TRIP_REAL_KEY="ugv_trip_real_v1";
+function tripRealLoad(storage){
+ try{const d=JSON.parse(storage.getItem(TRIP_REAL_KEY)||"null");
+  if(d&&d.source==="REAL"&&Number.isFinite(d.distanceM)&&d.distanceM>=0
+   &&Number.isFinite(d.maxKmh)&&d.maxKmh>=0)
+   return{source:"REAL",distanceM:d.distanceM,maxKmh:d.maxKmh}}
+ catch(e){}
+ return{source:"REAL",distanceM:0,maxKmh:0}}
+function tripRealSave(storage,st){
+ try{storage.setItem(TRIP_REAL_KEY,JSON.stringify(
+  {source:"REAL",distanceM:st.distanceM,maxKmh:st.maxKmh,
+   updatedAt:Date.now()}))}catch(e){}}
+function tripIntegrate(st,prevAbsMs,absMs,dtS){
+ const out={source:st.source,distanceM:st.distanceM,
+  maxKmh:Math.max(st.maxKmh,absMs*3.6)};
+ if(prevAbsMs!==null&&dtS>0&&dtS<=2.5)
+  out.distanceM=st.distanceM+(prevAbsMs+absMs)/2*dtS;
+ return out}
+/* codex12-trip:end */
+const tripDemo={active:false,stale:false,source:null,currentKmh:null,
+ maxKmh:0,distanceM:0,lastAbsMs:null,lastAt:null,watchdog:null};
 const tripFmt=v=>v.toLocaleString("pl-PL",
  {minimumFractionDigits:1,maximumFractionDigits:1});
 function renderTripDemo(){
  const box=$("#trip-demo");if(!box)return;
  box.hidden=!tripDemo.active;if(!tripDemo.active)return;
+ const real=tripDemo.source==="REAL";
+ $("#trip-title").textContent=real?"Przejazd REAL":"Przejazd DEMO";
+ $("#trip-max-label").textContent=real?"Max (trwały)":"Max sesji";
+ $("#trip-dist-label").textContent=real
+  ?"Przebieg REAL (trwały, ta przeglądarka)":"Szac. dystans sesji DEMO";
  const speed=$("#trip-speed"),max=$("#trip-max"),dist=$("#trip-dist");
  speed.textContent=tripDemo.stale||tripDemo.currentKmh===null
   ?"—":tripFmt(tripDemo.currentKmh);
@@ -436,11 +470,12 @@ function renderTripDemo(){
  max.dataset.value=String(tripDemo.maxKmh);
  dist.dataset.value=String(tripDemo.distanceM);
  $("#trip-state").textContent=tripDemo.stale
-  ?"brak danych — ostatnie wyniki sesji":"sesja tej karty"}
-function clearTripDemo(){
+  ?"brak danych — ostatnie wyniki"
+  :(real?"źródło REAL, zapis trwały":"sesja tej karty")}
+function clearTripDemo(){ // widżet znika; zapisany przebieg REAL zostaje
  clearTimeout(tripDemo.watchdog);tripDemo.watchdog=null;
- tripDemo.active=false;tripDemo.stale=false;tripDemo.currentKmh=null;
- tripDemo.maxKmh=0;tripDemo.distanceM=0;
+ tripDemo.active=false;tripDemo.stale=false;tripDemo.source=null;
+ tripDemo.currentKmh=null;tripDemo.maxKmh=0;tripDemo.distanceM=0;
  tripDemo.lastAbsMs=null;tripDemo.lastAt=null;renderTripDemo()}
 function staleTripDemo(){ // przerwa: stop integracji, max/dystans zostają
  clearTimeout(tripDemo.watchdog);tripDemo.watchdog=null;
@@ -455,23 +490,27 @@ function armTripWatchdog(){ // lokalny: zawieszony fetch też = brak danych
 function updateTripDemo(data){
  const src=data.source_label||
   (data.demo?"DEMO":data.available?"REAL":"NIEZNANY");
- if(src!=="DEMO"){clearTripDemo();return} // REAL/NIEZNANY: bez widżetu
+ if(src!=="DEMO"&&src!=="REAL"){clearTripDemo();return}
+ if(tripDemo.source!==src){ // zmiana źródła: DEMO od zera, REAL z zapisu
+  clearTripDemo();tripDemo.source=src;
+  if(src==="REAL"){const saved=tripRealLoad(localStorage);
+   tripDemo.distanceM=saved.distanceM;tripDemo.maxKmh=saved.maxKmh}}
  const raw=data.speed_ms; // tylko prawdziwa skończona liczba JSON;
  // tekst ("0x10", "2.5", "")/null/bool != zero i nie jest konwertowany
  const valid=typeof raw==="number"&&Number.isFinite(raw)&&
   Number.isFinite(Math.abs(raw)*3.6);
  if(!valid){staleTripDemo();return}
  const absMs=Math.abs(raw),now=performance.now();
- let dist=tripDemo.distanceM;
- if(tripDemo.active&&tripDemo.lastAbsMs!==null&&tripDemo.lastAt!==null){
-  const dt=(now-tripDemo.lastAt)/1000;
-  if(dt>0&&dt<=2.5)dist+=(tripDemo.lastAbsMs+absMs)/2*dt}
- if(!Number.isFinite(dist)){staleTripDemo();return}
- tripDemo.distanceM=dist;
+ const dt=tripDemo.lastAt===null?0:(now-tripDemo.lastAt)/1000;
+ const next=tripIntegrate(
+  {source:src,distanceM:tripDemo.distanceM,maxKmh:tripDemo.maxKmh},
+  tripDemo.active?tripDemo.lastAbsMs:null,absMs,dt);
+ if(!Number.isFinite(next.distanceM)){staleTripDemo();return}
+ tripDemo.distanceM=next.distanceM;tripDemo.maxKmh=next.maxKmh;
  tripDemo.active=true;tripDemo.stale=false;
  tripDemo.currentKmh=absMs*3.6;
- tripDemo.maxKmh=Math.max(tripDemo.maxKmh,tripDemo.currentKmh);
  tripDemo.lastAbsMs=absMs;tripDemo.lastAt=now;armTripWatchdog();
+ if(src==="REAL")tripRealSave(localStorage,tripDemo); // DEMO nie zapisuje
  renderTripDemo()}
 async function refresh(){
  const seq=++statusSeq;
@@ -496,7 +535,7 @@ async function refresh(){
   (ST.battery_pct!=null?"%":"");
  $("#reason").hidden=!(ST.stop_latch||ST.stop_reason);
  $("#reason").textContent=ST.stop_latch
-  ?("STOP operatora"+(ST.stop_physically_confirmed?" (fizycznie potwierdzony)":ST.stop_command_confirmed?" (polecenie potwierdzone, czekam na fizyczny stop)":" (oczekiwanie na potwierdzenie)"))
+  ?("STOP panelu"+(ST.stop_physically_confirmed?" (fizycznie potwierdzony)":ST.stop_command_confirmed?" (polecenie potwierdzone, czekam na fizyczny stop)":" (oczekiwanie na potwierdzenie)"))
   :(ST.stop_reason||"");
  flushQueue();
  if(!userNav&&innerWidth<=700&&(ST.demo||ST.source_label==="DEMO")
@@ -544,6 +583,8 @@ function telemetryHtml(){
  return `Stan: <b>${esc(STATE_PL[ST.state]||ST.state||"—")}</b> · `+
   `${esc(MODE_PL[ST.mode]||ST.mode||"")}<br>`+
   `RC: ${ST.rc_ok?"aktywne":"BRAK"} · uzbrojony: ${ST.armed?"tak":"nie"}<br>`+
+  `Łącze ESP/USB: ${ST.esp_link_ok===true?"OK":ST.esp_link_ok===false?"BRAK":"nieznane"} · `+
+  `panel/WAN: ${ST.operator_link_ok===true?"OK":ST.operator_link_ok===false?"BRAK (AUTO wstrzymane)":"nieznane"}<br>`+
   `Bateria: ${esc(num(ST.battery_pct,"brak danych"))}${ST.battery_pct!=null?"%":""} · `+
   `prędkość: ${esc(num(ST.speed_ms,"brak danych"))}${ST.speed_ms!=null?" m/s":""}<br>`+
   `Pozycja: x=${esc(num(ST.x))} y=${esc(num(ST.y))} yaw=${esc(num(ST.yaw))}`+
@@ -674,7 +715,8 @@ function render(force=false){
   </div></div>
   <p class="hint">Teleop działa tylko przy aktywnym RC. Przełączenie zakładki,
   ukrycie strony, utrata połączenia albo błąd wysyłki zatrzymują teleop.
-  STOP i reset STOP zawsze widoczne.</p>`;
+  STOP panelu i reset STOP zawsze widoczne (STOP panelu ≠ E-STOP:
+  nie zatrzymuje jazdy RC w MANUAL).</p>`;
  else if(tab=="Misje"){const wps=(ST.mission||{}).waypoints||[];
   v.innerHTML=card("Misja patrolowa",
   `<p id="mission-state">${missionText()}</p>
@@ -1012,14 +1054,20 @@ $("#stop").onclick=async()=>{if(stopBusy)return;stopBusy=true;stopEpoch++;
   catch(e){retryErr=e}
   const freshOk=!retryErr&&await refresh();
   if(freshOk&&freshStatus()&&ST.stop_latch)
-   showMsg("⛔ STOP nadrzędny wobec resetu — zatrzask "+
-    "aktywny, potwierdzony świeżym statusem.","warn");
-  else showMsg("⛔ STOP wysłany po resecie, ale BRAK potwierdzenia "+
-   "zatrzasku w świeżym statusie — sprawdź połączenie.","err")}
- else if(firstErr)showError(firstErr,"⛔ STOP NIE potwierdzony przez serwer: ");
- else if(r&&r.confirmed)showMsg("⛔ STOP zatrzasknięty i potwierdzony przez status.","warn");
- else showMsg("⛔ STOP opublikowany i zatrzasknięty w panelu — oczekiwanie "+
-  "na potwierdzenie /ugv/status.","warn");
+   showMsg("⛔ STOP panelu nadrzędny wobec resetu — zatrzask "+
+    "aktywny, potwierdzony świeżym statusem. To nie E-STOP: "+
+    "jazda RC w MANUAL nadal możliwa.","warn");
+  else showMsg("⛔ STOP panelu wysłany po resecie, ale BRAK potwierdzenia "+
+   "zatrzasku w świeżym statusie — sprawdź połączenie. To nie E-STOP: "+
+   "jazda RC w MANUAL nadal możliwa.","err")}
+ else if(firstErr)showError(firstErr,"⛔ STOP panelu NIE potwierdzony przez "+
+  "serwer (bez łączności panel nie zatrzyma pojazdu — użyj CH3/grzybka "+
+  "E-STOP; MANUAL RC jedzie dalej): ");
+ else if(r&&r.confirmed)showMsg("⛔ STOP panelu zatrzasknięty i potwierdzony "+
+  "przez status. To nie E-STOP: jazda RC w MANUAL nadal możliwa.","warn");
+ else showMsg("⛔ STOP panelu opublikowany i zatrzasknięty w panelu — "+
+  "oczekiwanie na potwierdzenie /ugv/status. To nie E-STOP: jazda RC "+
+  "w MANUAL nadal możliwa.","warn");
  stopBusy=false;updateResetBtn();
  if(!pendingReset)refresh()}; // po wyścigu status już odświeżony wyżej
 queueWrite(queueRead());
