@@ -476,7 +476,7 @@ def evaluate_scenario(scenario_id, facts):
                  "brak zerowego cmd_vel/napedu na koncu scenariusza")
     elif scenario_id == "g1_turn_stop":
         for key in ("turn_interrupted", "stop_confirmed", "held_after_stop",
-                    "fresh_ramp", "turn_after_restart"):
+                    "fresh_ramp", "fresh_drive_ramp", "turn_after_restart"):
             _require(reasons, facts.get(key) is True, "missing proof: " + key)
         _require(reasons, facts.get("action_canceled_count", 0) >= 1,
                  "missing canceled action before restart")

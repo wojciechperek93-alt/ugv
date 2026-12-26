@@ -135,6 +135,7 @@ class SyntheticVehicle(Node):
 
         self.create_timer(0.05, self._tick)    # 20 Hz TF/odom/naped
         self._scan_due = True  # 10 Hz, same pose and stamp as TF
+        self.drive_sample_monotonic_s = None
         self.create_timer(0.1, self._drive_state)
         self.create_timer(0.5, self._status)   # tylko tryb direct
         if self.drive_mode == "esp32_pty":
@@ -310,6 +311,7 @@ class SyntheticVehicle(Node):
         now = time.monotonic()
         dt = min(0.1, max(0.0, now - self._last_tick))
         self._last_tick = now
+        self.drive_sample_monotonic_s = now
         if self.drive_mode == "esp32_pty":
             self._poll_bridge_frames(now)
             self.vx, self.wz = self.mock.step(now, dt)
@@ -393,6 +395,7 @@ class SyntheticVehicle(Node):
 
     def _drive_state(self):
         state = {
+            "sample_monotonic_s": self.drive_sample_monotonic_s,
             "drive_mode": self.drive_mode,
             "x": self.x, "y": self.y, "yaw": self.yaw,
             "v": self.vx, "omega": self.wz,
