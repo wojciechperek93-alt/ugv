@@ -55,7 +55,7 @@ def write_report(scenario_id, artifacts, facts, trace):
               encoding="utf-8") as fh:
         json.dump(report, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
-    fields = ["t", "x", "y", "yaw", "cmd_v", "cmd_w",
+    fields = ["t", "nav_v", "nav_w", "nav_age", "smoothed_age", "cmd_age", "x", "y", "yaw", "cmd_v", "cmd_w",
               "cmd_smoothed_v", "cmd_smoothed_w", "collision_action",
               "mission_state", "waypoint_index", "drive_v", "drive_w",
               # Telemetria decyzji bramki/ramek/stanu mocka (diagnoza
@@ -212,6 +212,8 @@ class Recorder:
         self.trace = []
         self._last_trace_t = -1.0
         self.cmd = (0.0, 0.0)
+        self.nav = (None, None)
+        self.nav_t = None
         self.cmd_t = None
         self.cmd_samples = []
         self.smoothed = (0.0, 0.0)
@@ -260,6 +262,7 @@ class Recorder:
         node = self.node
         node.create_subscription(Odometry, "/odom_filtered",
                                  self._on_odom, 10)
+        node.create_subscription(Twist, "/cmd_vel_nav", self._on_nav, 10)
         node.create_subscription(Twist, "/cmd_vel", self._on_cmd, 10)
         node.create_subscription(Twist, "/cmd_vel_smoothed",
                                  self._on_smoothed, 10)
@@ -330,6 +333,12 @@ class Recorder:
             self.trace.append({
                 "t": round(t, 3), "x": p.position.x, "y": p.position.y,
                 "yaw": yaw, "cmd_v": self.cmd[0], "cmd_w": self.cmd[1],
+                # Latest asynchronous samples, ages in receiver seconds.
+                "nav_v": self.nav[0], "nav_w": self.nav[1],
+                "nav_age": t - self.nav_t if self.nav_t is not None else None,
+                "smoothed_age": (t - self.smoothed_samples[-1][0]
+                                 if self.smoothed_samples else None),
+                "cmd_age": t - self.cmd_t if self.cmd_t is not None else None,
                 "cmd_smoothed_v": self.smoothed[0],
                 "cmd_smoothed_w": self.smoothed[1],
                 "collision_action": self.collision_action,
@@ -354,6 +363,10 @@ class Recorder:
                 "detection_mode": self.telemetry_state.get(
                     "detection_mode"),
             })
+
+    def _on_nav(self, msg):
+        self.nav = (float(msg.linear.x), float(msg.angular.z))
+        self.nav_t = self.now()
 
     def _on_cmd(self, msg):
         self.cmd = (float(msg.linear.x), float(msg.angular.z))
