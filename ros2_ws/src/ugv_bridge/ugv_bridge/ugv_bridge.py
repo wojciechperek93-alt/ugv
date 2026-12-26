@@ -91,6 +91,28 @@ def valid_telemetry(tel):
     return True
 
 
+def status_telemetry_fields(tel, fresh_valid):
+    """Pola statusu z telemetrii: 4 RPM kół + prąd (Codex 12).
+
+    Firmware nadaje rpm_fl/fr/rl/rr, ale RPM płyty bez świeżego
+    feedbacku (fb_f/fb_r=0) to stara wartość — pokazujemy null, nie
+    liczbę. Prądu firmware NIE nadaje i nie ma czujnika prądu szyny:
+    current_a=None, current_available=False (jawnie niedostępny,
+    nigdy zgadywany z napięcia/RPM). Bilans Wh wymaga czujnika.
+    """
+    rpm = {"fl": None, "fr": None, "rl": None, "rr": None}
+    if fresh_valid and isinstance(tel, dict) and valid_telemetry(tel):
+        for wheel, key, fb in (("fl", "rpm_fl", "fb_f"),
+                               ("fr", "rpm_fr", "fb_f"),
+                               ("rl", "rpm_rl", "fb_r"),
+                               ("rr", "rpm_rr", "fb_r")):
+            if tel.get(fb):
+                rpm[wheel] = tel[key]
+    return {"wheel_rpm": rpm, "current_a": None,
+            "current_available": False,
+            "current_source": "unavailable_no_sensor"}
+
+
 # Kontrakt firmware ESP32 (ugv_hoverboard_esp32.ino): komenda SBC
 # -1..1, martwa strefa 0.05, w AUTO mnozona przez PATROL_LIMIT 0.40.
 # max_speed to predkosc fizyczna przy komendzie 1.0 PRZED limitem
@@ -725,6 +747,7 @@ class UgvBridge(Node):
                 else None),
             "battery_profile": str(
                 self.get_parameter("battery_profile").value),
+            **status_telemetry_fields(tel, fresh_valid),
         }
         msg = String(); msg.data = json.dumps(status)
         self.status_pub.publish(msg)
@@ -912,6 +935,7 @@ class UgvBridge(Node):
             # Nieznany profil / niewiarygodne napięcie = brak procentu.
             msg.percentage = pct if pct is not None else float("nan")
             msg.present = msg.voltage > 1.0
+        msg.current = float("nan")  # brak czujnika prądu (Codex 12)
         self.bat_pub.publish(msg)
 
 def main():

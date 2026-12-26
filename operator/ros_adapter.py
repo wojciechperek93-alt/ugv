@@ -539,6 +539,21 @@ class RosAdapter:
                     self.stop_latch and self.stop_confirmed),
                 "battery_pct": (round(battery, 1)
                                 if battery is not None else None),
+                # 4 RPM z mostu tylko ze świeżego statusu; zła/brak
+                # wartości = None per koło, nigdy zero (Codex 12).
+                "wheel_rpm": {
+                    w: (float(v) if fresh and isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and math.isfinite(v) else None)
+                    for w, v in ((raw.get("wheel_rpm") or {}).items()
+                                 if isinstance(raw.get("wheel_rpm"), dict)
+                                 else [])
+                } | {w: None for w in ("fl", "fr", "rl", "rr")
+                     if not isinstance(raw.get("wheel_rpm"), dict)
+                     or w not in raw["wheel_rpm"]},
+                # Brak czujnika prądu: jawnie niedostępny (Codex 12).
+                "current_a": None, "current_available": False,
+                "current_source": "unavailable_no_sensor",
                 "speed_ms": (round(odom["speed_ms"], 2) if odom else
                              raw.get("speed_ms")),
                 # Pozycja tylko w frame mapy (TF) albo jawnie nieznana;
