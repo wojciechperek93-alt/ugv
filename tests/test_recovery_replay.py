@@ -52,8 +52,12 @@ def replay(segments, gate_ok=True, panel_stop=False):
             if panel_stop:
                 cmd, stop, source = (0.0, 0.0), 1, "stop_panel"
             else:
+                # Codex 05: replay zakłada wolną strefę STOP (zgoda
+                # geometrii); blokada kolizji ma własny test regresji.
                 cmd, stop, source = gated_arbitrate(
-                    t, None, 0.0, nav, nav_t, auto_gate_ok=gate_ok)
+                    t, None, 0.0, nav, nav_t, auto_gate_ok=gate_ok,
+                    clearance={"forward": True, "reverse": True,
+                               "rotate": True})
             cmd, stop, source = zero_gate.apply(
                 cmd, stop, source, auto_gate_ok=gate_ok)
             line = json.dumps(
@@ -146,7 +150,9 @@ def replay_gate_schedule(steps):
         nav = twist_to_cmd(twist[0], twist[1], 5.5, 0.55) \
             if twist is not None else None
         cmd, stop, source = gated_arbitrate(
-            t, None, 0.0, nav, t, auto_gate_ok=gate_ok)
+            t, None, 0.0, nav, t, auto_gate_ok=gate_ok,
+            clearance={"forward": True, "reverse": True,
+                       "rotate": True})  # wolna strefa STOP (Codex 05)
         cmd, stop, source = zero_gate.apply(
             cmd, stop, source, auto_gate_ok=gate_ok)
         line = json.dumps(

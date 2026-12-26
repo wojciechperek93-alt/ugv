@@ -127,13 +127,15 @@ def main():
     # --- niezależna bramka wyjściowa AUTO w moście ---
     ns=bridge_logic()
     gated=ns["gated_arbitrate"]; AutoGateState=ns["AutoGateState"]
+    # Codex 05: otwarta bramka AUTO wymaga też zgody geometrii strefy STOP
+    CLEAR={"forward":True,"reverse":True,"rotate":True}
     # obejście misji innym źródłem AUTO (/cmd_vel) przy zamkniętej bramce
     cmd,stop,src=gated(now,None,0,(0.5,0.0),now-0.1,auto_gate_ok=False)
     assert cmd==(0.0,0.0) and stop==1 and src=="stop_auto_gate"
     # brak stanu bramki (domyślnie) też blokuje
     assert gated(now,None,0,(0.5,0.0),now-0.1)[1]==1
     # otwarta bramka przepuszcza AUTO
-    cmd,stop,src=gated(now,None,0,(0.5,0.0),now-0.1,auto_gate_ok=True)
+    cmd,stop,src=gated(now,None,0,(0.5,0.0),now-0.1,auto_gate_ok=True,clearance=CLEAR)
     assert cmd==(0.5,0.0) and stop==0 and src=="nav"
     # bramka obejmuje WSZYSTKIE niezerowe komendy SBC w AUTO, także
     # /cmd_vel_teleop (P1 audytu CYBER: brak wyjątku dla teleopa)
@@ -147,7 +149,7 @@ def main():
     assert gated(now,(0.3,0.0),now-0.1,None,0)[1]==1
     # otwarta bramka przepuszcza teleop
     cmd,stop,src=gated(now,(0.3,0.0),now-0.1,(0.5,0.0),now-0.1,
-                       auto_gate_ok=True)
+                       auto_gate_ok=True,clearance=CLEAR)
     assert cmd==(0.3,0.0) and stop==0 and src=="teleop"
     # komenda zerowa zawsze przechodzi, z obu źródeł, także przy
     # zamkniętej bramce (zero teleopa nie wpuszcza przy tym Nav2)

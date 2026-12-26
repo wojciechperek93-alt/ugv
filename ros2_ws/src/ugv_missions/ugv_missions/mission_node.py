@@ -21,6 +21,7 @@ Bezpieczeństwo (logika w mission_logic, testowana na hoście):
 Wymaga RC+operatora na etapie fizycznym (bramka ESP32 niezależna).
 """
 import json
+import math
 import time
 
 import rclpy
@@ -166,13 +167,39 @@ class MissionNode(Node):
         pub = getattr(self, "pub_safety_gate", None)
         if pub is None:
             return
+        now = time.monotonic()
         try:
-            ok, reason = self.gates.check(time.monotonic())
+            ok, reason = self.gates.check(now)
+            # Codex 05: zgoda kierunkowa strefy STOP (geometria skanu),
+            # egzekwowana w moście także na teleopie. Błąd oceny =
+            # wszystkie kierunki zamknięte (fail-closed).
+            clear = self.gates.clearance(now)
         except Exception:
             ok, reason = False, "blad_oceny_bramki"
+            clear = {"forward": False, "reverse": False, "rotate": False}
         pub.publish(String(data=json.dumps({
             "ok": bool(ok), "reason": reason, "source": "mission_gates",
+            "clear_forward": bool(clear["forward"]),
+            "clear_reverse": bool(clear["reverse"]),
+            "clear_rotate": bool(clear["rotate"]),
             "stamp": self.get_clock().now().nanoseconds / 1e9})))
+
+    def _scan_offset(self, frame_id):
+        """(x, y, yaw) ramki skanu w base_footprint z TF albo None
+        (brak TF = geometria nieznana = stop ruchu, Codex 05)."""
+        if not frame_id:
+            return None
+        if frame_id == "base_footprint":
+            return (0.0, 0.0, 0.0)
+        try:
+            tf = self._tf_buffer.lookup_transform(
+                "base_footprint", frame_id, rclpy.time.Time())
+            t = tf.transform.translation; q = tf.transform.rotation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                             1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            return (float(t.x), float(t.y), float(yaw))
+        except Exception:
+            return None
 
     def _on_scan(self, msg):
         # Pełny LaserScan + stempel pomiaru; walidacja w SafetyGates
@@ -184,7 +211,8 @@ class MissionNode(Node):
             "angle_increment": msg.angle_increment,
             "range_min": msg.range_min, "range_max": msg.range_max,
             "frame_id": msg.header.frame_id,
-        }, now, stamp=self._stamp_monotonic(msg.header.stamp))
+        }, now, stamp=self._stamp_monotonic(msg.header.stamp),
+            scan_offset=self._scan_offset(msg.header.frame_id))
         self._publish_safety_gate()
 
     def _on_battery(self, msg):
