@@ -57,6 +57,10 @@ STOP_POLYGON = ((0.5, 0.4), (0.5, -0.4), (-0.4, -0.4), (-0.4, 0.4))
 SLOW_POLYGON = ((0.8, 0.6), (0.8, -0.6), (-0.6, -0.6), (-0.6, 0.6))
 
 # Prostokaty: (xmin, ymin, xmax, ymax), uklad map.
+# timeout_s to cierpliwosc harnessu na wolnym runnerze (lokalnie
+# Jazzy/SHM przy malym CPU pojazd jedzie wolniej niz czas
+# rzeczywisty); kryteria PASS i bounded recovery bez zmian, a
+# wait_until wraca od razu po zakonczeniu misji.
 SCENARIOS = {
     "turn90": {
         "title": "Skręt 90°",
@@ -66,7 +70,7 @@ SCENARIOS = {
         "sudden_obstacle": None,
         "sudden_trigger_x": None,
         "dynamic_obstacles": [],
-        "timeout_s": 100.0,
+        "timeout_s": 180.0,
     },
     "static_obstacle": {
         "title": "Przeszkoda statyczna i objazd",
@@ -76,7 +80,7 @@ SCENARIOS = {
         "sudden_obstacle": None,
         "sudden_trigger_x": None,
         "dynamic_obstacles": [],
-        "timeout_s": 140.0,
+        "timeout_s": 240.0,
     },
     "sudden_obstacle": {
         "title": "Przeszkoda nagła i stop",
@@ -90,7 +94,7 @@ SCENARIOS = {
         "sudden_obstacle": (1.42, -0.65, 1.72, 0.65),
         "sudden_trigger_x": 1.0,
         "dynamic_obstacles": [],
-        "timeout_s": 100.0,
+        "timeout_s": 180.0,
     },
     "patrol": {
         "title": "Patrol wielopunktowy",
@@ -104,7 +108,7 @@ SCENARIOS = {
         "sudden_obstacle": None,
         "sudden_trigger_x": None,
         "dynamic_obstacles": [],
-        "timeout_s": 190.0,
+        "timeout_s": 300.0,
     },
     "recovery_reroute": {
         "title": "Recovery: objazd druga strona",
@@ -124,7 +128,7 @@ SCENARIOS = {
             "trigger_x": 0.6,
             "trigger_y": 0.72,
         }],
-        "timeout_s": 190.0,
+        "timeout_s": 300.0,
     },
     "recovery_blocked": {
         "title": "Recovery negatywny: brak bezpiecznego wyjscia",
@@ -143,10 +147,49 @@ SCENARIOS = {
             {"rect": (2.65, -2.4, 3.05, -0.50),
              "trigger_x": 0.6, "trigger_y": 0.72},
         ],
-        "timeout_s": 190.0,
+        "timeout_s": 300.0,
+    },
+    # G1.5: zanik i powrot danych w trakcie jazdy (PR #44
+    # docs/G1_FRESHNESS.md). Te same bramki produkcyjne co w
+    # scenariuszach Nav2: heartbeat operatora (Codex 10) i pokrycie
+    # detekcji (Codex 04/P0-B). Powrot danych NIE wznawia misji
+    # samoczynnie; wznowienie tylko jawna komenda operatora.
+    "g1_heartbeat_loss": {
+        "title": "G1: zanik i powrot heartbeat operatora",
+        "start": (0.0, 0.0, 0.0),
+        "waypoints": [(3.0, 0.0, 0.0)],
+        "static_obstacles": [],
+        "sudden_obstacle": None,
+        "sudden_trigger_x": None,
+        "dynamic_obstacles": [],
+        "timeout_s": 180.0,
+    },
+    "g1_turn_stop": {
+        "title": "STOP podczas obrotu i nowa misja",
+        "start": (1.0, 0.0, math.pi / 2),
+        "waypoints": [(3.0, 0.0, 0.0)],
+        "static_obstacles": [], "dynamic_obstacles": [],
+        "sudden_obstacle": None, "sudden_trigger_x": None,
+        "timeout_s": 120.0,
+    },
+    "g1_detection_loss": {
+        "title": "G1: utrata pokrycia detekcji, replay i restart",
+        "start": (0.0, 0.0, 0.0),
+        "waypoints": [(3.0, 0.0, 0.0)],
+        "static_obstacles": [],
+        "sudden_obstacle": None,
+        "sudden_trigger_x": None,
+        "dynamic_obstacles": [],
+        "timeout_s": 180.0,
     },
 }
-SCENARIO_ORDER = tuple(SCENARIOS)
+# G1.5: szesc scenariuszy Nav2 (bounded recovery + negatywny w srodku)
+# oraz dwa zaniki danych i STOP podczas obrotu. Podsumowanie raportuje
+# je osobno (6/6 Nav2 + 3/3 G1), PASS calosci wymaga wszystkich.
+NAV2_SCENARIO_ORDER = ("turn90", "static_obstacle", "sudden_obstacle",
+                       "patrol", "recovery_reroute", "recovery_blocked")
+G1_SCENARIO_ORDER = ("g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop")
+SCENARIO_ORDER = NAV2_SCENARIO_ORDER + G1_SCENARIO_ORDER
 
 
 def angle_diff(a, b):
@@ -365,16 +408,31 @@ def evaluate_scenario(scenario_id, facts):
     if scenario_obstacles(scenario_id):
         _require(reasons, obstacle is not None and obstacle > 0.0,
                  f"obrys przecina przeszkode (clearance={obstacle} m)")
+    # G1.5: kazdy scenariusz SIL jedzie na prawdziwych bramkach
+    # heartbeat + detekcji; brak telemetrii to FAIL, nie ciche
+    # ominiecie bramek (na bazie 7896cc1 bez niej bramka detekcji
+    # byla zamknieta i misja nie startowala).
+    _require(reasons, facts.get("heartbeat_seen"),
+             "brak heartbeat operatora /ugv/operator_heartbeat")
+    _require(reasons, facts.get("operator_link_ok_seen"),
+             "most/misja nie widzialy operator_link_ok=true")
+    _require(reasons, facts.get("detection_seen"),
+             "brak statusu detekcji /ugv/detection_status")
+    _require(reasons, facts.get("detection_contract_ok"),
+             "status detekcji bez kontraktu PR #44 (status_stamp_ns/"
+             "session_id/status_seq/trzy wieki/consecutive_errors)")
 
     if scenario_id in ("turn90", "static_obstacle", "patrol",
-                       "recovery_reroute"):
+                       "recovery_reroute",
+                       "g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop"):
         _require(reasons, facts.get("mission_state") == "completed",
                  f"misja nie zakonczona completed "
                  f"(state={facts.get('mission_state')})")
         _require(reasons, facts.get("final_cmd_zero"),
                  "brak zerowego cmd_vel/napedu po zakonczeniu")
     if scenario_id in ("turn90", "static_obstacle",
-                       "recovery_reroute"):
+                       "recovery_reroute",
+                       "g1_heartbeat_loss", "g1_detection_loss", "g1_turn_stop"):
         _require(reasons, facts.get("action_succeeded_count", 0) >= 1,
                  "brak NavigateToPose SUCCEEDED")
         dist = facts.get("final_distance_m")
@@ -416,7 +474,15 @@ def evaluate_scenario(scenario_id, facts):
                  "wykryto samoczynne wznowienie po obstacle_cleared")
         _require(reasons, facts.get("final_cmd_zero"),
                  "brak zerowego cmd_vel/napedu na koncu scenariusza")
+    elif scenario_id == "g1_turn_stop":
+        for key in ("turn_interrupted", "stop_confirmed", "held_after_stop",
+                    "fresh_ramp", "turn_after_restart"):
+            _require(reasons, facts.get(key) is True, "missing proof: " + key)
+        _require(reasons, facts.get("action_canceled_count", 0) >= 1,
+                 "missing canceled action before restart")
     elif scenario_id == "recovery_reroute":
+        _require(reasons, dist is not None and dist <= 0.20,
+                 f"reroute terminal error exceeds 0.20 m: {dist}")
         _require(reasons, facts.get("dynamic_inserted_count", 0) >= 1,
                  "blokada gornego korytarza nie zostala wstawiona")
         _require(reasons,
@@ -452,6 +518,49 @@ def evaluate_scenario(scenario_id, facts):
         _require(reasons, not facts.get("collision_stop_seen"),
                  "wariant negatywny doszedl do STOP collision_monitor "
                  "zamiast bounded abort przed strefa STOP")
+    elif scenario_id == "g1_heartbeat_loss":
+        _require(reasons, facts.get("drive_stop_observed") is True,
+                 "brak potwierdzenia postoju przed przywroceniem danych")
+        _require(reasons, facts.get("fault_injected_while_moving"),
+                 "zanik heartbeat nie zostal wstrzykniety w ruchu")
+        _require(reasons, facts.get("operator_link_lost_seen"),
+                 "most/misja nie zglosily operator_link_ok=false "
+                 "po zaniku heartbeat")
+        _require(reasons, facts.get("paused_after_heartbeat_loss"),
+                 "misja nie przeszla w paused "
+                 "(operator_link_lost) po zaniku heartbeat")
+        _require(reasons,
+                 facts.get("no_auto_resume_after_heartbeat_return"),
+                 "samoczynne wznowienie po powrocie heartbeat "
+                 "albo ruch w oknie obserwacji")
+        _require(reasons, facts.get("resumed_after_explicit_resume"),
+                 "misja nie wznowila sie po jawnej komendzie resume")
+    elif scenario_id == "g1_detection_loss":
+        _require(reasons, facts.get("replay_received", 0) > 0,
+                 "brak dowodu odbioru powtorzonej zdrowej ramki")
+        _require(reasons, facts.get("drive_stop_observed") is True,
+                 "brak potwierdzenia postoju przed przywroceniem danych")
+        _require(reasons, facts.get("fault_injected_while_moving"),
+                 "utrata detekcji nie zostala wstrzyknieta w ruchu")
+        _require(reasons, facts.get("detection_gate_closed_seen"),
+                 "bramka detekcji nie zamknela sie po bledach/"
+                 "braku inferencji")
+        _require(reasons, facts.get("stopped_after_detection_loss"),
+                 "misja nie zatrzymala sie (stopped) po utracie "
+                 "pokrycia detekcji")
+        _require(reasons, facts.get("replay_did_not_reopen_gate"),
+                 "zalegla (replay) wiadomosc detekcji ponownie "
+                 "otworzyla bramke")
+        _require(reasons,
+                 facts.get("gate_reopened_after_detection_restart"),
+                 "bramka nie otworzyla sie po restarcie detektora "
+                 "(nowa sesja)")
+        _require(reasons,
+                 facts.get("no_auto_resume_after_detection_return"),
+                 "samoczynne wznowienie po powrocie detekcji "
+                 "albo ruch w oknie obserwacji")
+        _require(reasons, facts.get("completed_after_explicit_start"),
+                 "misja nie ukonczyla sie po jawnym starcie operatora")
     elif scenario_id == "patrol":
         _require(reasons, facts.get("action_succeeded_count", 0) >= 3,
                  "mniej niz 3 NavigateToPose SUCCEEDED")
