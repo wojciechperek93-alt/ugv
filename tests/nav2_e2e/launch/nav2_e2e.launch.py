@@ -145,6 +145,7 @@ def _launch(context, *args, **kwargs):
             f"-p port:='{pty_link}' "
             "-p baud:=115200 -p wheel_radius:=0.0825 "
             "-p track_width:=0.55 -p max_speed:=5.5 "
+            "-p nav_spin_rise_rad_s2:=1.0 "
             "-p cmd_timeout:=0.4 -p teleop_timeout:=0.5 "
             # G1.5: timeout heartbeat 3 s zamiast produkcyjnych 10 s,
             # zeby zanik byl ograniczony czasowo w scenariuszu;
