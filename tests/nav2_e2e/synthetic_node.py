@@ -13,6 +13,17 @@ Tryby napedu:
 do mapy statycznej. Przeszkoda nagla jest wstawiana dopiero po
 przekroczeniu triggera w ruchu i moze zostac usunieta komenda
 /synthetic/obstacle_cmd="clear_sudden" (dowod braku auto-resume).
+
+G1.5 (tryb esp32_pty): syntetyczny panel operatora publikuje
+heartbeat /ugv/operator_heartbeat (Codex 10), a syntetyczny detektor
+status /ugv/detection_status wg kontraktu PR #44
+(docs/G1_FRESHNESS.md). Bez nich bramki produkcyjne misji/mostu sa
+zamkniete i SIL nie startuje — to zamierzone fail-closed, nie blad
+harnessu. Tryby awarii (zanik/powrot danych) ustawia runner komenda
+/synthetic/telemetry_cmd JSON {"heartbeat_mode": "on|off",
+"detection_mode": "healthy|silent|stale_capture|no_inference|
+errors|unavailable|replay|restart"}; biezacy stan zrodel publikuje
+/synthetic/telemetry_state do logow/faktow runnera.
 """
 import json
 import math
@@ -34,6 +45,7 @@ from sensor_msgs.msg import BatteryState, LaserScan  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 from tf2_ros import TransformBroadcaster  # noqa: E402
 
+from g1_telemetry import DetectionTelemetry, OperatorHeartbeat  # noqa: E402
 from scenarios import SCAN_BEAMS, SCAN_RANGE_MAX_M, raycast_ranges  # noqa: E402
 
 
@@ -65,6 +77,7 @@ class SyntheticVehicle(Node):
             if sudden_raw and sudden_raw != "[]" else None)
         self.sudden_trigger_x = float(
             self.get_parameter("sudden_trigger_x").value)
+        self.turn_obstacle = None
         self.sudden_inserted = False
         self.sudden_inserted_at = None
         self.dynamic_obstacles = []
@@ -103,6 +116,18 @@ class SyntheticVehicle(Node):
         self.create_subscription(Twist, "/cmd_vel", self._cmd, 10)
         self.create_subscription(
             String, "/synthetic/obstacle_cmd", self._obstacle_cmd, 10)
+        # G1.5: zrodla telemetrii panelu/detektora (tylko tor misji;
+        # historyczny test prosty direct zostaje bez zmian).
+        self.heartbeat = OperatorHeartbeat()
+        self.detection = DetectionTelemetry()
+        self.heartbeat_pub = self.create_publisher(
+            String, "/ugv/operator_heartbeat", 10)
+        self.detection_pub = self.create_publisher(
+            String, "/ugv/detection_status", 10)
+        self.telemetry_state_pub = self.create_publisher(
+            String, "/synthetic/telemetry_state", 10)
+        self.create_subscription(
+            String, "/synthetic/telemetry_cmd", self._telemetry_cmd, 10)
 
         if self.drive_mode == "esp32_pty":
             self._setup_esp32_pty()
@@ -110,9 +135,18 @@ class SyntheticVehicle(Node):
             raise ValueError(f"nieznany drive_mode={self.drive_mode!r}")
 
         self.create_timer(0.05, self._tick)    # 20 Hz TF/odom/naped
-        self.create_timer(0.1, self._scan)     # 10 Hz scan
+        self._scan_due = True  # 10 Hz, same pose and stamp as TF
+        self.drive_sample_monotonic_s = None
         self.create_timer(0.1, self._drive_state)
         self.create_timer(0.5, self._status)   # tylko tryb direct
+        if self.drive_mode == "esp32_pty":
+            # Panel ~1 Hz aktywnosci operatora; 0,5 s daje zapas
+            # wobec timeoutu SIL mostu (3 s, launch). Detektor
+            # produkcyjny publikuje status co 1,0 s.
+            self.create_timer(0.5, self._publish_heartbeat)
+            self.create_timer(1.0, self._publish_detection)
+            self._publish_heartbeat()
+            self._publish_detection()
         self.get_logger().info(
             f"SyntheticVehicle: start=({self.x:.2f},{self.y:.2f},"
             f"{self.yaw:.2f}) drive={self.drive_mode} "
@@ -196,10 +230,73 @@ class SyntheticVehicle(Node):
             self.wz = float(msg.angular.z)
 
     def _obstacle_cmd(self, msg):
+        if msg.data == "insert_turn_obstacle" and self.turn_obstacle is None:
+            # World-fixed reflector outside the footprint and PolygonStop.
+            x = self.x - 0.62 * math.cos(self.yaw)
+            y = self.y - 0.62 * math.sin(self.yaw)
+            self.turn_obstacle = (x - 0.045, y - 0.045, x + 0.045, y + 0.045)
+            self._publish_event("turn_obstacle_inserted", rect=self.turn_obstacle)
+        elif msg.data == "clear_turn_obstacle" and self.turn_obstacle is not None:
+            self.turn_obstacle = None
+            self._publish_event("turn_obstacle_cleared")
         if msg.data.strip() == "clear_sudden" and self.sudden_inserted:
             self.sudden_inserted = False
             self._publish_event("sudden_cleared")
             self.get_logger().info("Przeszkoda nagla usunieta ze skanu")
+
+    # --- telemetria G1.5: heartbeat + detekcja -------------------------
+    def _telemetry_cmd(self, msg):
+        try:
+            cmd = json.loads(msg.data)
+        except (ValueError, TypeError):
+            cmd = None
+        if not isinstance(cmd, dict):
+            self.get_logger().warn(
+                f"/synthetic/telemetry_cmd: odrzucona ramka {msg.data!r}")
+            return
+        try:
+            if "heartbeat_mode" in cmd:
+                self.heartbeat.set_mode(str(cmd["heartbeat_mode"]))
+            if "detection_mode" in cmd:
+                self.detection.set_mode(str(cmd["detection_mode"]))
+        except ValueError as exc:
+            self.get_logger().warn(f"/synthetic/telemetry_cmd: {exc}")
+            return
+        self.get_logger().warn(
+            "Telemetria SIL: heartbeat_mode="
+            f"{self.heartbeat.mode} detection_mode={self.detection.mode} "
+            f"detection_session={self.detection.session_id[:8]}")
+        # Natychmiastowa publikacja po zmianie trybu: powrot danych
+        # i bledy maja byc widoczne bez czekania na kolejny cykl.
+        self._publish_heartbeat()
+        self._publish_detection()
+        self._publish_telemetry_state()
+
+    def _publish_heartbeat(self):
+        payload = self.heartbeat.next_payload(time.time())
+        if payload is not None:
+            self.heartbeat_pub.publish(
+                String(data=json.dumps(payload)))
+        self._publish_telemetry_state()
+
+    def _publish_detection(self):
+        # status_stamp_ns: czas ROS przed publikacja (kontrakt PR #44).
+        stamp_ns = self.get_clock().now().nanoseconds
+        payload = self.detection.next_payload(stamp_ns)
+        if payload is not None:
+            self.detection_pub.publish(
+                String(data=json.dumps(payload)))
+        self._publish_telemetry_state()
+
+    def _publish_telemetry_state(self):
+        self.telemetry_state_pub.publish(String(data=json.dumps({
+            "heartbeat_mode": self.heartbeat.mode,
+            "heartbeat_session_id": self.heartbeat.session_id,
+            "heartbeat_seq": self.heartbeat.seq,
+            "detection_mode": self.detection.mode,
+            "detection_session_id": self.detection.session_id,
+            "detection_seq": self.detection.seq,
+        })))
 
     def _publish_event(self, kind, **extra):
         payload = {
@@ -213,6 +310,8 @@ class SyntheticVehicle(Node):
 
     def active_obstacles(self):
         obstacles = list(self.static_obstacles)
+        if self.turn_obstacle is not None:
+            obstacles.append(self.turn_obstacle)
         if self.sudden_inserted and self.sudden_obstacle:
             obstacles.append(self.sudden_obstacle)
         obstacles.extend(item["rect"] for item in self.dynamic_obstacles
@@ -224,6 +323,7 @@ class SyntheticVehicle(Node):
         now = time.monotonic()
         dt = min(0.1, max(0.0, now - self._last_tick))
         self._last_tick = now
+        self.drive_sample_monotonic_s = now
         if self.drive_mode == "esp32_pty":
             self._poll_bridge_frames(now)
             self.vx, self.wz = self.mock.step(now, dt)
@@ -286,9 +386,13 @@ class SyntheticVehicle(Node):
         odom.twist.twist.angular.z = self.wz
         self.odom_pub.publish(odom)
 
-    def _scan(self):
+        if self._scan_due:
+            self._scan(stamp)
+        self._scan_due = not self._scan_due
+
+    def _scan(self, stamp):
         scan = LaserScan()
-        scan.header.stamp = self.get_clock().now().to_msg()
+        scan.header.stamp = stamp
         scan.header.frame_id = "base_link"
         scan.angle_min = -math.pi
         scan.angle_max = math.pi
@@ -303,6 +407,7 @@ class SyntheticVehicle(Node):
 
     def _drive_state(self):
         state = {
+            "sample_monotonic_s": self.drive_sample_monotonic_s,
             "drive_mode": self.drive_mode,
             "x": self.x, "y": self.y, "yaw": self.yaw,
             "v": self.vx, "omega": self.wz,

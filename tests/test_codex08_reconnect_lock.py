@@ -109,6 +109,7 @@ def _make_node(ns, first_port, opener):
     node.teleop_stop = False
     node.stop_latches = ns["StopLatches"]()
     node.zero_gate = ns["ZeroAfterStopGate"]()
+    node.spin_rise_limit = None  # domyślny profil mostu
     # Jak po jawnym resecie operatora (D3: świeży most startuje
     # z zatrzaskiem zezwolenia) i dostarczonej zerowej ramce.
     node.zero_gate.operator_reset()

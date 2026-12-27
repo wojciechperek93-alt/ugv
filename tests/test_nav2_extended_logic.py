@@ -64,6 +64,23 @@ def base_facts(**overrides):
         "waypoint_order_ok": True,
         "waypoint_reached_times_s": [10.0, 25.0, 40.0],
         "mission_index_sequence": [0, 1, 2, 3],
+        # G1.5: telemetria heartbeat/detekcji wymagana w kazdym SIL.
+        "heartbeat_seen": True,
+        "operator_link_ok_seen": True,
+        "detection_seen": True,
+        "detection_contract_ok": True,
+        "drive_stop_observed": True, "replay_received": 1,
+        "fault_injected_while_moving": True,
+        "operator_link_lost_seen": True,
+        "paused_after_heartbeat_loss": True,
+        "no_auto_resume_after_heartbeat_return": True,
+        "resumed_after_explicit_resume": True,
+        "detection_gate_closed_seen": True,
+        "stopped_after_detection_loss": True,
+        "replay_did_not_reopen_gate": True,
+        "gate_reopened_after_detection_restart": True,
+        "no_auto_resume_after_detection_return": True,
+        "completed_after_explicit_start": True,
     }
     facts.update(overrides)
     return facts
@@ -108,8 +125,25 @@ def test_clearances():
 def test_evaluate_all_scenarios():
     for scenario_id in SCENARIOS:
         overrides = {}
+        if scenario_id == "g1_monitor_release":
+            overrides.update(monitor_slow_held=True, monitor_released=True,
+                             same_goal=True, fresh_release_ramp=True,
+                             release_channels_observed=True,
+                             collision_stop_seen=False)
+            for key in overrides:
+                bad = dict(overrides, **{key: not overrides[key]})
+                assert not evaluate_scenario(scenario_id, base_facts(**bad))[0]
+        if scenario_id == "g1_turn_stop":
+            overrides.update(turn_interrupted=True, stop_confirmed=True,
+                             held_after_stop=True, fresh_ramp=True, fresh_drive_ramp=True,
+                             turn_after_restart=True, action_canceled_count=1)
+            for key in overrides:
+                bad = dict(overrides, **{key: False})
+                assert not evaluate_scenario(scenario_id, base_facts(**bad))[0]
         if scenario_id == "recovery_reroute":
             overrides["collision_stop_seen"] = False
+            assert not evaluate_scenario(scenario_id, base_facts(
+                collision_stop_seen=False, final_distance_m=0.201))[0]
         if scenario_id == "recovery_blocked":
             overrides.update({
                 "mission_state": "fault",
@@ -263,7 +297,7 @@ def test_planning_margin_covers_stop_polygon():
             re.findall(r"inflation_radius:\s*([0-9.]+)", params)]
     radii = [float(v) for v in
              re.findall(r"robot_radius:\s*([0-9.]+)", params)]
-    assert infl == [PLANNING_INFLATION_M, PLANNING_INFLATION_M]
+    assert infl == [PLANNING_INFLATION_M, 1.10, PLANNING_INFLATION_M]
     assert radii == [VEHICLE_RADIUS_M, VEHICLE_RADIUS_M]
     launch = (ROOT / "tests" / "nav2_e2e" / "launch" /
               "nav2_e2e.launch.py").read_text(encoding="utf-8")
@@ -339,7 +373,20 @@ def test_keepout_mask_and_trigger_pose():
     assert "before_y.append(self.dynamic_inserted_pose[1])" in runner
 
 
+def test_restart_drive_ramp():
+    from run_extended import restart_drive_ramp
+    ramp = [(0.05, 0.06, 0., 0.), (0.15, 0.16, 0., -0.4),
+            (0.25, 0.26, 0., -0.5)]
+    assert restart_drive_ramp(ramp, 0.)
+    assert not restart_drive_ramp(ramp[:1] + [(0.15, 0.16, 0., -0.8)], 0.)
+    assert not restart_drive_ramp(ramp[:2], 0.)
+    assert not restart_drive_ramp(ramp[:1] + [(0.38, 0.39, 0., -0.5)], 0.)
+    assert not restart_drive_ramp(ramp[:1] + [(0.15, 0.45, 0., -0.5)], 0.)
+    assert not restart_drive_ramp(ramp[:1] + [(0.15, 0.16, 0.2, -0.5)], 0.)
+
+
 if __name__ == "__main__":
+    test_restart_drive_ramp()
     test_lifecycle_ready_requires_complete_set()
     test_raycast_matches_static_geometry()
     test_clearances()

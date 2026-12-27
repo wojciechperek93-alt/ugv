@@ -169,6 +169,31 @@ def twist_to_cmd(linear_x, angular_z, max_speed, track_width,
     return (shape(throttle), shape(steer))
 
 
+class NavSpinRiseLimit:
+    """Limit pure Nav2 rotation after arbitration, in normalized steer units."""
+
+    def __init__(self, steer_per_second):
+        self.rate = steer_per_second
+        self.reset()
+
+    def reset(self):
+        self.last = 0.0
+        self.stamp = None
+
+    def apply(self, now, throttle, steer, stop, source):
+        if stop or source != "nav" or throttle != 0.0 or steer == 0.0:
+            self.reset()
+            return steer
+
+        # No accumulated time credit after missed cycles or source changes.
+        dt = 0.0 if self.stamp is None else min(0.05, max(0.0, now - self.stamp))
+        self.stamp = now
+        previous = abs(self.last) if steer * self.last > 0 else 0.0
+        self.last = math.copysign(min(abs(steer), previous + self.rate * dt), steer)
+        # Keep the existing deadband on the output; never boost a small request.
+        return self.last if abs(self.last) >= SBC_DEADBAND else 0.0
+
+
 def _fresh(now, t, timeout):
     return t is not None and 0.0 <= now - t <= timeout
 
@@ -903,6 +928,7 @@ class UgvBridge(Node):
         self.declare_parameter("wheel_radius", 0.0825)  # koło 6,5"
         self.declare_parameter("track_width", 0.55)     # ZMIERZ
         self.declare_parameter("max_speed", 5.5)        # m/s ~20 km/h
+        self.declare_parameter("nav_spin_rise_rad_s2", 0.0)
         self.declare_parameter("cmd_timeout", 0.4)
         self.declare_parameter("teleop_timeout", 0.5)
         # Profil pakietu: "10S" (obecne hoverboard), "12S" (docelowy)
@@ -929,6 +955,12 @@ class UgvBridge(Node):
         if not all(math.isfinite(v) and v > 0
                    for v in (self.max_speed, self.track, self.wheel_r)):
             raise ValueError("max_speed/track_width/wheel_radius muszą być > 0")
+        spin_rise = self.get_parameter("nav_spin_rise_rad_s2").value
+        if not math.isfinite(spin_rise) or spin_rise < 0:
+            raise ValueError("nav_spin_rise_rad_s2 must be finite and nonnegative")
+        self.spin_rise_limit = (
+            NavSpinRiseLimit(spin_rise * self.track / (2 * self.max_speed * PATROL_LIMIT))
+            if spin_rise else None)
         # Port należy do SerialLink: reconnect (backoff poza zamkiem
         # zapisu) robi wątek odczytu, zapis przy awarii fail-fast.
         port = self.get_parameter("port").value
@@ -1182,9 +1214,13 @@ class UgvBridge(Node):
         # przy aktywnym strumieniu ruchu nie wznawia napędu.
         (throttle, steer), stop, self.source = self.zero_gate.apply(
             (throttle, steer), stop, self.source, auto_gate_ok=gate_ok)
+        if self.spin_rise_limit is not None:
+            steer = self.spin_rise_limit.apply(now, throttle, steer, stop, self.source)
         line = json.dumps({"throttle": throttle, "steer": steer,
                            "stop": stop}, separators=(",", ":")) + "\n"
         if not self.link.write(line.encode()):
+            if self.spin_rise_limit is not None:
+                self.spin_rise_limit.reset()
             # Port zniknął (restart ESP32) albo reconnect w toku: ramka
             # porzucona, cykl nie czeka na backoff (Codex 08). Jeden
             # właściciel portu (wątek odczytu) reconnectuje; brak
