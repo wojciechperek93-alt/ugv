@@ -1,8 +1,17 @@
 ugv_detection:
   ros__parameters:
-    image_topic: /camera/image_raw   # TBD wg kamery (Tapo C530WS RTSP -> most)
-    detector_mode: auto              # auto|yolo|mock|off; mock tylko sym/testy
-    model_path: ""                   # TBD: ścieżka wag YOLO na SBC
+    # Źródło klatek: ros | rtsp | usb
+    source_mode: ros
+    image_topic: /camera/image_raw   # source_mode=ros
+    camera_url: ""                   # source_mode=rtsp: rtsp://... (tylko config SBC, nie repo)
+    camera_index: -1                 # source_mode=usb: numer /dev/videoN
+    frame_timeout_s: 2.0             # brak nowej klatki dłużej = bramka zamknięta
+    # Backend: auto|onnx|rknn|yolo|mock|off; auto = po rozszerzeniu modelu
+    detector_mode: auto
+    model_path: ""                   # .onnx (CPU) / .rknn (RK3588 NPU) / .pt (ultralytics)
+    input_size: 640
+    iou_threshold: 0.45
+    onnx_providers: CPUExecutionProvider  # CPU fallback zawsze dokładany
     min_confidence: 0.5
     event_min_interval_s: 2.0        # throttling zdarzeń per typ
     mock_label: person               # tylko detector_mode=mock
