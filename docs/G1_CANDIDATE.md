@@ -1,6 +1,6 @@
 # G1 Supervised Patrol — przegląd kandydata
 
-Zakres obejmuje wspólny kod #44 i #45–49 oraz dodatkowy test obrotu.
+Zakres obejmuje kod z #44, wspólne testy #45–50, test kamery z #51 oraz ogranicznik obrotu w moście ROS.
 Ta gałąź służy do odbioru programistycznego. Nie daje zgody na jazdę.
 
 ## Decyzje o przeniesieniu zmian
@@ -22,9 +22,17 @@ Ta gałąź służy do odbioru programistycznego. Nie daje zgody na jazdę.
   transformacji w chwili skanu i bramki działającej dla każdego źródła
   startu i wznowienia. Nie kopiować wspólnego stempla symulatora do
   niezależnych sensorów. Brak danych musi nadal blokować ruch.
-- Test restartu sprawdza anulowanie akcji i nową misję. Nie potwierdza
-  zachowania po zwolnieniu fizycznego E-STOP ani po chwilowym ograniczeniu
-  przez monitor kolizji w tej samej akcji.
+- Test restartu sprawdza anulowanie akcji i nową misję. Osobny test
+  g1_monitor_release potwierdza w SIL powrót obrotu po PolygonSlow
+  w tej samej akcji Nav2. Sprzętowy E-STOP pozostaje poza tym dowodem.
+- **Przed jazdą autonomiczną** właściciel musi zatwierdzić i zweryfikować
+  profil ogranicznika obrotu. Parametr nav_spin_rise_rad_s2 domyślnie
+  wynosi 0 (wyłączony). W SIL wynosi 1 rad/s². Konfiguracja wdrożona
+  z wartością 0 pozostawia zidentyfikowany skok po zwolnieniu monitora.
+- Ogranicznik obejmuje obrót Nav2 w miejscu. W ruchu z jednoczesną
+  komendą jazdy i skrętu pozostaje ryzyko skoku prędkości kątowej
+  po zwolnieniu monitora. Rozliczenie tego ryzyka należy do oceny
+  profilu przed jazdą. SIL nie sprawdza tej kombinacji.
 
 ## Odtworzenie
 
@@ -58,8 +66,13 @@ bash tests/nav2_e2e/run_nav2_e2e.sh
 - G1.4 — test_bridge_logic.py, test_operator.py, test_codex05_teleop_collision.py,
   test_codex10_operator_link.py i test_codex_17_18_bridge_sros2.py.
   Kontrakt SROS2 nie potwierdza konfiguracji wdrożonej sieci.
-- G1.5 — sześć scenariuszy Nav2, dwa zaniki danych i STOP podczas obrotu.
-  Wynik 8/8 sprzed zaostrzenia kryteriów nie wystarcza do zaliczenia.
+- G1.5 — 10/10 w SIL na migawce 4427aa8, w tym STOP podczas obrotu
+  i zwolnienie PolygonSlow w tej samej akcji. Kod wykonawczy zgodny
+  z 53bfcbe, który dodatkowo uzupełnia atrapę w teście reconnect.
+  Śliwka sprawdziła kod i przeliczyła komplet próbek. Dostęp Śliwki do
+  surowych artefaktów Actions pozostaje otwarty.
+  [Jazzy](https://github.com/wojciechperek93-alt/ugv/actions/runs/52022235637)
+  · [CI 53bfcbe](https://github.com/wojciechperek93-alt/ugv/actions/runs/52022568413)
 - G1.6 — wymagany niezależny przegląd zmian i rozliczenie P0/P1 w #26.
 
 ## Powiązanie z rejestrem #26
