@@ -53,6 +53,7 @@ EVENT_LABELS_PL = {
     "critical_battery": "Krytyczny poziom baterii", "fault": "Awaria (FAULT)",
     "estop": "E-stop", "mission_done": "Patrol zakończony",
     "mission_started": "Patrol rozpoczęty", "mission_stop": "STOP misji",
+    "drive_state": "Stan napędu", "stop_reset": "Reset STOP panelu",
     "system": "Zdarzenie systemowe",
 }
 

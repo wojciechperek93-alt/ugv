@@ -449,13 +449,20 @@ def test_ui_xss_and_session(tmp):
                     if l.startswith("const esc="))
     num_line = next(l for l in html.splitlines()
                     if l.startswith("const num="))
+    drive = html.split("function driveTelemetry(s){")[1].split(
+        "\nfunction telemetryHtml")[0]
     telemetry = html.split("function telemetryHtml(){")[1] \
         .split("\nfunction updateDynamic")[0]
     mission = html.split("function missionText(){")[1] \
         .split("\nfunction camCard")[0]
     harness = esc_line + "\n" + num_line + """
 const STATE_PL={},MODE_PL={};
+let statusFreshAt=Date.now();
+function driveTelemetry(s){""" + drive + """
 let ST={state:'<script>alert(1)</script>',mode:'x',rc_ok:true,armed:true,
+ telemetry_valid:true,rearm_blocked:true,
+ boards:{front:{voltage_v:'<img src=x>',temperature_c:30}},
+ wheel_rpm:{fl:24,fr:'<svg onload=alert(1)>'},
  battery_pct:'<img src=x onerror=alert(1)>',speed_ms:'1;evil',
  x:'<svg onload=alert(1)>',y:2,yaw:0,stop_reason:'<b>blokada</b>',
  mission:{state:'<script>evil</script>',idx:'<i>1</i>',
@@ -468,6 +475,13 @@ assert(!out.includes("<script>"),out);
 assert(!out.includes("<img"),out);
 assert(!out.includes("<svg"),out);
 assert(out.includes("&lt;script&gt;"),out);
+assert(out.includes("24 RPM") && out.includes("30 °C"),out);
+assert(out.includes("Ponowne uzbrojenie zablokowane"),out);
+ST.telemetry_valid=false;
+assert(!telemetryHtml().includes("24 RPM"));
+ST.telemetry_valid=true;
+statusFreshAt=Date.now()-3000;
+assert.strictEqual(telemetryHtml(),"Brak aktualnych danych");
 console.log("cyber2 UI JS XSS: OK");
 """
     path = Path(tmp) / "xss_test.js"

@@ -1,4 +1,5 @@
 """Generate per-run SIL inputs from the installed Jazzy BT, preserving recoveries."""
+import os
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -13,6 +14,19 @@ def prepare(params, share, output):
             or float(rates[0].get('hz', '0')) != 1.0):
         raise ValueError('Unexpected Nav2 replanning tree')
     config = yaml.safe_load(Path(params).read_text())
+    if os.environ.get("NAV2_E2E_V5") == "1":
+        # Parametry geometryczne dokładnie z V5. Kontroler, mapa,
+        # geofence, cele, timeouty i kryteria pozostają jak w SIL G1.
+        path = Path(__file__).resolve().parents[2] / "ros2_ws/src/ugv_navigation/config/nav2_params.yaml"
+        v5 = yaml.safe_load(path.read_text())
+        for name in ("local_costmap", "global_costmap"):
+            grid = config[name][name]["ros__parameters"]
+            ref = v5[name][name]["ros__parameters"]
+            grid["robot_radius"] = ref["robot_radius"]
+            grid["inflation_layer"]["inflation_radius"] = ref["inflation_layer"]["inflation_radius"]
+        for name in ("PolygonStop", "PolygonSlow"):
+            config["collision_monitor"]["ros__parameters"][name]["points"] = (
+                v5["collision_monitor"]["ros__parameters"][name]["points"])
     navigator = config['bt_navigator']['ros__parameters']
     if 'default_nav_to_pose_bt_xml' in navigator:
         raise ValueError('Refusing to replace custom behavior tree')

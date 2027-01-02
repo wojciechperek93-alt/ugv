@@ -10,12 +10,12 @@ from launch_ros.substitutions import FindPackageShare
 
 # Nazwa argumentu -> domyślna wartość (zgodna z ugv.urdf.xacro / bridge.yaml).
 XACRO_ARGS = {
-    "wheel_radius": "0.0825", "track_width": "0.55", "wheelbase": "0.45",
-    "lidar_x": "0.30", "lidar_y": "0.0", "lidar_z": "0.35",
+    "wheel_radius": "0.0825", "track_width": "0.52", "wheelbase": "0.48",
+    "lidar_x": "0.30", "lidar_y": "0.0", "lidar_z": "0.635",
     "imu_x": "0.0", "imu_y": "0.0", "imu_z": "0.10",
     "gps_x": "-0.25", "gps_y": "0.0", "gps_z": "0.35",
-    "camera_x": "0.32", "camera_y": "0.0", "camera_z": "0.30",
-    "radar_x": "0.33", "radar_y": "0.0", "radar_z": "0.15",
+    "camera_x": "0.32", "camera_y": "0.0", "camera_z": "0.535",
+    "radar_x": "0.33", "radar_y": "0.0", "radar_z": "0.135",
     "thermal_x": "0.32", "thermal_y": "0.10", "thermal_z": "0.30",
 }
 

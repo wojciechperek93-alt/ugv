@@ -3,7 +3,7 @@ ugv_bridge:
     port: /dev/ugv-esp32        # kanoniczny symlink udev (config/ugv.yaml), patrz ugv_bringup/systemd
     baud: 115200
     wheel_radius: 0.0825        # TBD pomiar pod obciążeniem
-    track_width: 0.55           # TBD pomiar
+    track_width: 0.52           # TBD pomiar
     max_speed: 5.5              # TBD weryfikacja RPM
     sign_fl: 1
     sign_fr: 1

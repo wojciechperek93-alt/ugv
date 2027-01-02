@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 from scenarios import (GEOFENCE, GEOFENCE_MARGIN_M, SCENARIOS,
-                       VEHICLE_RADIUS_M)  # noqa: E402
+                       TRACK_M, VEHICLE_RADIUS_M)  # noqa: E402
 
 
 def _launch(context, *args, **kwargs):
@@ -144,7 +144,7 @@ def _launch(context, *args, **kwargs):
             "-p use_sim_time:=false "
             f"-p port:='{pty_link}' "
             "-p baud:=115200 -p wheel_radius:=0.0825 "
-            "-p track_width:=0.55 -p max_speed:=5.5 "
+            f"-p track_width:={TRACK_M} -p max_speed:=5.5 "
             "-p nav_spin_rise_rad_s2:=1.0 "
             "-p cmd_timeout:=0.4 -p teleop_timeout:=0.5 "
             # G1.5: timeout heartbeat 3 s zamiast produkcyjnych 10 s,

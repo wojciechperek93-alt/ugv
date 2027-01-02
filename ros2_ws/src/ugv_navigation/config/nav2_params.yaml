@@ -51,7 +51,9 @@ local_costmap:
       width: 6
       height: 6
       resolution: 0.05
-      robot_radius: 0.45             # TBD pomiar obrysu
+      # v5 bez ładunku, środek osi. Połowa przekątnej 0.449 m
+      # + jedna komórka zapasu. Potwierdzić pomiarem przed ruchem.
+      robot_radius: 0.50
       plugins: [obstacle_layer, inflation_layer]
       obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
@@ -59,19 +61,18 @@ local_costmap:
         scan: {topic: /scan, max_obstacle_height: 1.0, clearing: true, marking: true}
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        # TBD po pomiarach obrysu/stref: margines planowania
-        # (inflation_radius) ma przekraczac zasieg naroznika
-        # PolygonStop (obecnie hypot(0.65,0.55)=0.85 m przy
-        # inflation 0.6 m — niespojne, do kalibracji na sprzecie;
-        # dowod E2E #8: za maly margines = zakleszczenie w STOP).
-        inflation_radius: 0.6
+        # Koszt miękki dalej niż narożnik STOP (0.852 m) + komórka.
+        # To nie jest gwarancja odstępu ani zmierzona droga hamowania.
+        inflation_radius: 0.95
 global_costmap:
   global_costmap:
     ros__parameters:
       update_frequency: 1.0
       global_frame: map
       robot_base_frame: base_footprint
-      robot_radius: 0.45
+      # v5 bez ładunku, środek osi. Połowa przekątnej 0.449 m
+      # + jedna komórka zapasu. Potwierdzić pomiarem przed ruchem.
+      robot_radius: 0.50
       resolution: 0.05
       track_unknown_space: true
       plugins: [static_layer, keepout_layer, obstacle_layer, inflation_layer]
@@ -86,12 +87,9 @@ global_costmap:
         scan: {topic: /scan, clearing: true, marking: true}
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
-        # TBD po pomiarach obrysu/stref: margines planowania
-        # (inflation_radius) ma przekraczac zasieg naroznika
-        # PolygonStop (obecnie hypot(0.65,0.55)=0.85 m przy
-        # inflation 0.6 m — niespojne, do kalibracji na sprzecie;
-        # dowod E2E #8: za maly margines = zakleszczenie w STOP).
-        inflation_radius: 0.6
+        # Koszt miękki dalej niż narożnik STOP (0.852 m) + komórka.
+        # To nie jest gwarancja odstępu ani zmierzona droga hamowania.
+        inflation_radius: 0.95
 planner_server:
   ros__parameters:
     planner_plugins: ["GridBased"]

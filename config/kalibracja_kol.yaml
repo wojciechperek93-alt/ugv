@@ -2,7 +2,7 @@
 ugv_bridge:
   ros__parameters:
     wheel_radius: 0.0825        # 6.5" koło; zmierzyć pod obciążeniem TBD
-    track_width: 0.55           # rozstaw stron; zmierzyć TBD
+    track_width: 0.52           # rozstaw stron; zmierzyć TBD
     max_speed: 5.5              # m/s przy komendzie 1.0 PRZED PATROL_LIMIT;
                               # efektywne maksimum AUTO = 5.5*0.40 = 2.2 m/s,
                               # min. AUTO (martwa strefa 0.05) ~0.11 m/s; TBD RPM

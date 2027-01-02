@@ -56,13 +56,13 @@ pojazdu bez nadzoru — RC i failsafe działają zawsze.
 - UART 115200 do obu płyt EFeru (protokół SerialCommand 0xABCD +
   checksum XOR; odbiór SerialFeedback: RPM kół, napięcie, temperatura).
 - **Failsafe:** utrata RC > 300 ms = stop; w AUTO brak komend z SBC
-  > 500 ms = stop; napęd tylko po uzbrojeniu CH5; grzybek E-stop na GPIO.
+  > 500 ms = stop; napęd tylko po uzbrojeniu CH5; grzybek na GPIO i wymagany osobny tor awaryjny.
 - **ALC (propozycja algorytmu, do strojenia):** różnica prędkości stron
   ograniczana tym mocniej, im szybciej jedziesz (przy pełnej prędkości
   zostaje 55% skrętu) + rampa komendy 1,6/s. To usuwa szarpanie i
   większość poślizgu na kostce, a w miejscu nadal skręcasz pełną mocą.
   Parametry `ALC_STEER_AT_SPEED` i `RAMP_PER_S` w kodzie.
-- Limit patrolowy w AUTO: 40% (~8 km/h), niezależnie od Nav2.
+- Limit w ESP dotyczy komendy. Prędkość rzeczywista wymaga pomiaru.
 - Telemetria JSON 10 Hz po USB do SBC.
 
 Most ROS 2 ↔ ESP32 (RK3588) to wyłącznie pakiet
@@ -162,11 +162,11 @@ algorytm ALC (tu: propozycja) · model LiDAR-a · zakup SBC · router ·
 kamery · akumulator i ładowarka (patrz pkt 4) · hamowanie ·
 masa, udźwig i rzeczywisty zasięg (do zmierzenia).
 
-## 9. Pierwsze testy kodu (etap 3–4)
+## 9. Pierwsze testy v5
 
-1. ESP32 na USB, bez płyt: telemetria JSON leci, RC zmienia kanały.
-2. Jedna płyta EFeru, koła w powietrzu: gaz/skręt, kierunki, `INV_*`.
-3. Druga płyta: wszystkie koła zgodnie, skręt w miejscu.
-4. Failsafe: wyłącz nadajnik w trakcie jazdy na klockach — stop < 0,5 s.
-5. CH5 rozbrojony = napęd martwy mimo gazu. Przycisk CH3 = stop natychmiastowy (zatrzask).
-6. Dopiero potem ziemia, pokrętło CH6 (limit) na minimum, pusty plac.
+[Schemat połączeń](hardware/UGV-v5.pdf) · [Konfiguracja EFeru](hardware/eferu/README.md) · [Karta stanowiskowa](KARTA_PIERWSZEGO_URUCHOMIENIA.md)
+
+Przy odłączonej trakcji sprawdź każdy kanał, utratę i powrót RF oraz STOP.
+Z jednym sterownikiem uzbrojenie jest zabronione przez firmware. Neutral
+gazu nie dowodzi utraty RF. Szczegóły blokady CH5 po starcie i po STOP
+opisuje karta. Próby ruchowe wymagają odrębnej decyzji właściciela.

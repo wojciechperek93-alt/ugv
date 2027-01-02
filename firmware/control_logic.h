@@ -156,6 +156,8 @@ struct SmState {
   bool armReady = false, armed = false, fault = false;
   bool swEstop = false, mushLatch = false, autoReady = false;
   bool prevCh5High = false, fbSeenF = false, fbSeenR = false;
+  // Po wykrytym zaniku/failsafe pierwsze HIGH nie jest zgodą na ruch.
+  bool rearmBlocked = false;
   bool autoReqActive = false;
   uint32_t autoReqSeq = 0;
 };
@@ -168,19 +170,28 @@ static inline void smStep(SmState &st, const SmInputs &in) {
   if (st.armed && in.fsGuard) st.fault = true;
   if (st.armed && !in.ch3Fresh) st.fault = true;
   if (st.armed && st.autoReady && in.ch4High && !in.sbcFresh) st.fault = true;
-  if (st.armed && st.autoReady && !in.ch4Fresh) st.fault = true;
-  if (!in.rcOk || st.swEstop || st.mushLatch || st.fault || !in.wdtOk)
+  if (st.armed && !in.ch4Fresh) st.fault = true;
+  const bool inhibit = !in.rcOk || !in.ch3Fresh || !in.ch4Fresh ||
+      in.ch3High || in.mushroom || in.fsGuard || !in.wdtOk;
+  if (inhibit) st.rearmBlocked = true;
+  if (inhibit || st.swEstop || st.mushLatch || st.fault || st.rearmBlocked)
     st.armed = false;
-  if (in.ch5Down) {
-    if (!in.ch3High) st.swEstop = false;
-    if (!in.mushroom) st.mushLatch = false;
-    st.fault = false;
-    if (in.rcOk && in.neutral) st.armReady = true;
+
+  // CH5 LOW może pochodzić z F/S. Nie kasuj zatrzasków takim LOW,
+  // nawet jeśli STOP już zniknął. Najpierw pochłoń HIGH w MANUAL,
+  // potem wymagaj osobnego LOW i nowego zbocza. Bez timera.
+  if (st.rearmBlocked) {
+    st.armReady = false;
+    if (!inhibit && in.ch5High && !in.ch4High && in.neutral)
+      st.rearmBlocked = false;
+  } else if (in.ch5Down && !inhibit && in.neutral) {
+    st.swEstop = st.mushLatch = st.fault = false;
+    st.armReady = true;
   }
-  if (!in.rcOk || st.swEstop || st.mushLatch || st.fault || !in.wdtOk)
+  if (inhibit || st.swEstop || st.mushLatch || st.fault || !in.neutral)
     st.armReady = false;
   if (armEdge(st.prevCh5High, in.ch5High)) {
-    if (in.rcOk && in.wdtOk && st.armReady && in.neutral && in.fbF &&
+    if (!inhibit && !st.rearmBlocked && st.armReady && in.neutral && in.fbF &&
         in.fbR && in.ch3Fresh && !st.swEstop && !st.mushLatch && !st.fault)
       st.armed = true;
     st.armReady = false;

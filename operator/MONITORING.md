@@ -44,3 +44,14 @@ ponowny start wymaga decyzji operatora. Każdy termin odpala raz.
 - Retencja: `UGV_EVENTS_RETENTION_DAYS` (domyślnie 90, 0 = bez limitu
   czasu) + rotacja liczby wpisów; niepotwierdzone alert/critical nie
   znikają z wiekiem. Pliki bazy (db/WAL/SHM) mają uprawnienia 0600.
+
+## Zdarzenia napędu v5
+
+W REAL monitor co ok. sekundę zapisuje do events.db zmiany stanu napędu,
+łączności, blokady uzbrojenia i potwierdzeń STOP jako drive_state.
+Krótka zmiana pomiędzy próbkami może umknąć. Nie ma ciągłego zapisu UART.
+Identyfikator stop_id wiąże zgłoszenie STOP, stan zatrzasku i reset
+z wpisami security.jsonl. Potwierdzenie komendy i postój według odometrii
+są osobne. Odometrii nie traktuj jako niezależnego pomiaru ruchu podwozia.
+Pola boards.front i boards.rear pokazują napięcie i temperaturę po sprawdzeniu
+świeżości. Brak pomiaru prądu pozostaje brakiem danych.
