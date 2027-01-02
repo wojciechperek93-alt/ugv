@@ -11,7 +11,7 @@ name: Nav2 E2E (syntetyczny)
 on:
   workflow_dispatch:
   push:
-    branches: [nav2-e2e-workflow]
+    branches: [codex/drive-diag-sil]
 permissions:
   contents: read
 jobs:
