@@ -11,7 +11,7 @@ name: Nav2 E2E (syntetyczny)
 on:
   workflow_dispatch:
   push:
-    branches: [nav2-e2e-workflow]
+    branches: [nav2-e2e-workflow, codex/v5-sil-8bf6564]
 permissions:
   contents: read
 jobs:
@@ -39,6 +39,14 @@ jobs:
           cd ros2_ws && colcon build --symlink-install
       - name: Test Nav2 NavigateToPose (dane syntetyczne)
         id: nav2_test
+        run: bash tests/nav2_e2e/run_nav2_e2e.sh
+      - name: Dodatkowy skręt v5 (osobny obrys i raport)
+        if: always() && steps.nav2_test.outcome != 'skipped'
+        env:
+          NAV2_E2E_V5: "1"
+          NAV2_E2E_SCENARIOS: turn90
+          NAV2_E2E_ARTIFACTS: ${{ github.workspace }}/ros2_ws/log/v5
+          NAV2_E2E_LOG: /tmp/nav2_v5.log
         run: bash tests/nav2_e2e/run_nav2_e2e.sh
       - name: Artefakty logów
         if: always()
