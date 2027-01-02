@@ -59,6 +59,22 @@ def valid_telemetry(tel):
         v = tel.get(key)
         if isinstance(v, bool) or not isinstance(v, int) or v not in (0, 1):
             return False
+    if any(k in tel for k in ("drive_v", "drive_f", "drive_r")):
+        if type(tel.get("drive_v")) is not int or tel["drive_v"] != 1:
+            return False
+        for suffix in ("f", "r"):
+            a = tel.get("drive_" + suffix)
+            if type(a) is not list or len(a) != 13:
+                return False
+            if any(type(x) is not int or not -32768 <= x <= 32767 for x in a[:4]):
+                return False
+            if any(type(x) is not int or not 0 <= x <= 65535 for x in a[4:]):
+                return False
+            if max(a[8:10]) > 255 or a[10] > 4095 or a[12] > 16383:
+                return False
+            if tel["armed"] and (not tel["fb_" + suffix] or a[8] or a[9]
+                                 or (a[10] & 0xF3F) != 7 or a[12]):
+                return False
     if "rearm_blocked" in tel:
         flag = tel["rearm_blocked"]
         if type(flag) is not int or flag not in (0, 1) or (flag and tel["armed"]):
@@ -113,18 +129,29 @@ def status_telemetry_fields(tel, fresh_valid):
 
     Firmware nadaje rpm_fl/fr/rl/rr, ale RPM płyty bez świeżego
     feedbacku (fb_f/fb_r=0) to stara wartość — pokazujemy null, nie
-    liczbę. Prądu firmware NIE nadaje i nie ma czujnika prądu szyny:
+    liczbę. Prądy DC i Iq kanałów v1 są osobno. Brak pomiaru całego pakietu:
     current_a=None, current_available=False (jawnie niedostępny,
     nigdy zgadywany z napięcia/RPM). Bilans Wh wymaga czujnika.
     """
     rpm = {"fl": None, "fr": None, "rl": None, "rr": None}
     boards = {side: {"voltage_v": None, "temperature_c": None}
               for side in ("front", "rear")}
+    drive = {}
     blocked = None
     if fresh_valid and isinstance(tel, dict) and valid_telemetry(tel):
         if "rearm_blocked" in tel:
             blocked = bool(tel["rearm_blocked"])
         for side, suffix in (("front", "f"), ("rear", "r")):
+            if tel.get("drive_v") == 1:
+                a = tel["drive_" + suffix]
+                # Latched reasons belong to ESP, live measurements to EFeru.
+                d = drive[side] = {"trip": a[12], "fresh": bool(tel["fb_" + suffix])}
+                if d["fresh"]:
+                    d.update(flags=a[10], faults=a[11])
+                    for i, wheel in enumerate(("left", "right")):
+                        d[wheel] = {"dc_a": a[i] / 100, "iq_a": a[i+2] / 100,
+                                    "cuts": a[i+4], "limits": a[i+6],
+                                    "error": a[i+8]}
             if not tel["fb_" + suffix]:
                 continue
             boards[side]["voltage_v"] = tel["vbat_" + suffix]
@@ -139,6 +166,7 @@ def status_telemetry_fields(tel, fresh_valid):
             if tel.get(fb):
                 rpm[wheel] = tel[key]
     return {"wheel_rpm": rpm, "boards": boards, "rearm_blocked": blocked,
+            "drive": drive,
             "current_a": None,
             "current_available": False,
             "current_source": "unavailable_no_sensor"}

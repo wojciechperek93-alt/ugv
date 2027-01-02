@@ -2,6 +2,11 @@
 
 [Schemat PDF](../UGV-v5.pdf) • [Karta bez napędu](../../KARTA_PIERWSZEGO_URUCHOMIENIA.md) • [Źródła EFeru](https://github.com/EFeru/hoverboard-firmware-hack-FOC/tree/4f141cbc97b297e194fd58e56444bd0322f902ac)
 
+**Wariant próbny DriveFrame v1, bez dopuszczenia do ruchu.** Ten ESP32 wymaga
+rozszerzenia na obu sterownikach. Przy powrocie do wersji standardowej
+przywróć zgodny komplet obu płyt i ESP32 przy odłączonej trakcji.
+Nie mieszaj wersji. Przewody i format poleceń pozostają te same.
+
 Wersja odniesienia to `4f141cbc97b297e194fd58e56444bd0322f902ac`.
 Wgrana wersja, zgodność sprzętu i mapowanie przewodów pozostają **TBD**.
 Nie wgrywaj gotowego obrazu przed identyfikacją. Protokół jest taki sam dla obu osi.
@@ -46,9 +51,9 @@ edytuj istniejące definicje według jednego szablonu. Nie wklejaj całego szabl
   i włącz odpowiedniki USART3. Wartość 0 oznacza priorytet podstawowy.
 - Oba PRI_INPUT1/2 mają `3, -1000, 0, 1000, 0`. UART 115200 8N1.
   Wyłącz DUAL_INPUTS, TANK_STEERING, ENABLE_ODOMETRY i użycie tego portu
-  przez debug oraz sideboard. Odometry zmienia 18 B na niezgodne 22 B.
-- Punktem odniesienia są CTRL_TYP_SEL = FOC_CTRL i CTRL_MOD_REQ = VLT_MODE.
-  SPD_MODE zmienia znaczenie komendy i wymaga osobnego strojenia.
+  przez debug oraz sideboard. Generator blokuje ENABLE_ODOMETRY.
+- Wymagane są CTRL_TYP_SEL = FOC_CTRL i CTRL_MOD_REQ = VLT_MODE, oba silniki
+  i DIAG_ENA. Nie wybieraj SPD_MODE w tym wariancie.
   [Mikser](https://github.com/EFeru/hoverboard-firmware-hack-FOC/blob/4f141cbc97b297e194fd58e56444bd0322f902ac/Src/util.c#L1706-L1722)
   domyślnie liczy R ≈ speed − 0,5 × steer oraz L ≈ speed + 0,5 × steer
   przed nasyceniem i inwersjami. Sprawdź mapę kół, znaki RPM i skrętu
@@ -65,7 +70,20 @@ edytuj istniejące definicje według jednego szablonu. Nie wklejaj całego szabl
 
 ## 3. Budowa i diagnostyka
 
-W EFeru wykonaj `pio run -e VARIANT_USART`. W UGV wykonaj `pio run -e esp32-c3`
+Z katalogu UGV przygotuj osobne drzewo robocze z czystego checkoutu EFeru
+o powyższym SHA. Zweryfikuj także zgodność nagłówków i narzędzi. Generator
+sprawdza sumy czterech kluczowych plików C. Nie nadpisuje źródeł.
+
+```sh
+git -C ../EFeru rev-parse HEAD
+python3 hardware/eferu/prepare.py ../EFeru ../EFeru-UGV-front
+# Po kontroli Inc/config.h w nowym katalogu
+pio run -d ../EFeru-UGV-front -e VARIANT_USART
+```
+
+Powtórz dla osobnego katalogu tylnej płyty. Zachowaj źródła odpowiednie
+dla każdego binarium i licencję EFeru GPL-3.0-or-later.
+W UGV wykonaj `pio run -e esp32-c3`
 lub `pio run -e esp32-s3`. To budowanie bez zapisu. Dla zgodnego sterownika
 przewidziano SWD przez ST-Link, z potwierdzonymi SWDIO, SWCLK, GND i odniesieniem
 napięciowym zgodnym z adapterem. Nie zasilaj zwrotnie płyt z programatora.
@@ -73,11 +91,83 @@ Przed zapisem odłącz trakcję i ustal bezpieczny sposób zasilania logiki.
 Po osobnym dopuszczeniu programowania zachowaj konfigurację każdej osi,
 sumę SHA256 jej obrazu i potwierdzenie weryfikacji zapisu.
 
-ESP wysyła co 20 ms 8 B (start 0xABCD, steer, speed, XOR). Każda płyta
-[odsyła](https://github.com/EFeru/hoverboard-firmware-hack-FOC/blob/4f141cbc97b297e194fd58e56444bd0322f902ac/Src/main.c#L520-L557)
-nominalnie co 10 ms dziewięć słów 16-bit little-endian. Kolejno start, cmd1,
-cmd2, RPM prawe, RPM lewe, napięcie ×100, temperatura ×10, LED i XOR.
-ESP przekazuje do SBC JSON 10 Hz. Kontroluj fb_f/fb_r (okno 500 ms) oraz
-świeżość USB. RPM pochodzą ze sterownika, temperatura dotyczy układu
-na płycie, a nie silnika. Brak prądu w tej ramce. Dwa pomiary na wspólnej
-szynie nie oznaczają dwóch niezależnych akumulatorów. Nie sumuj napięć.
+## 4. Jak rozpoznać odcięcie
+
+ESP nadal wysyła co 20 ms 8 B (0xABCD, steer, speed, XOR). W drugą stronę
+nominalnie co 10 ms płynie 38 B. Kod w `firmware/drive_wire.h` definiuje
+układ little-endian i CRC-16/CCITT-FALSE pierwszych 36 B. CRC wykrywa
+uszkodzenia transmisji. Nie zapewnia uwierzytelnienia.
+
+| Bajty | Znaczenie |
+|---|---|
+| 0–5 | 0xD65A, wersja 1, długość 38, sekwencja uint16 |
+| 6–13 | RPM L/P, napięcie ×100, temperatura płytki ×10 |
+| 14–21 | DC L/P i Iq L/P ze znakiem w 0,01 A |
+| 22–29 | Liczniki odcięć L/P i ograniczeń L/P, uint16 |
+| 30–31 | Bieżące z_errCode L/P |
+| 32–37 | Flagi, licznik błędów lub zaniku enable, CRC |
+
+Flagi od bitu 0 kolejno MOE lewy/prawy, enableFin, timeout wejścia,
+odcięcie PWM L/P, ograniczenie Iq L/P, wyłączenie termiczne, niskie napięcie,
+bezczynność i przycisk. MOE i enableFin opisują elektronikę sterownika,
+nie potwierdzają momentu ani fizycznego postoju. Przy wciśnięciu przycisku
+wariant UGV ustawia enable=0 przed blokującym oczekiwaniem EFeru.
+Powód kontrolowanego wyłączenia jest wysyłany bez czekania na UART podczas
+istniejącej sekwencji wyłączenia. Nagły zanik napięcia, odcięcie przez BMS
+lub uszkodzenie UART mogą zostawić wyłącznie dowód utraty danych.
+
+- Prąd kanału DC ma znak jak w Src/main.c:497–498. Iq jest filtrowaną składową
+  momentotwórczą FOC, w kodzie ze skalą A2BIT_CONV × 16
+  (Src/BLDC_controller.c:1271, 1635, 3178). Nie jest to RMS faz ani prąd pakietu.
+  Skalę i znaki trzeba potwierdzić pomiarem. Odczyty są próbkami, nie maksimami.
+- Ograniczenie Iq to obserwacja wewnętrznego limitu napięcia VLT_MODE
+  (Switch2_a < Abs1 przy aktywnym trybie, Src/BLDC_controller.c:2484).
+  To ostrzeżenie. Licznik zlicza zbocza, nie czas ani liczbę uszkodzeń.
+  Obserwacja może pokryć się z działaniem ogranicznika obrotów.
+- Przekroczenie I_DC_MAX w przerwaniu (Src/bldc.c:136–148) wyłącza PWM danego
+  kanału. Licznik rejestruje też epizody między ramkami. Przy zmianie stanu
+  licznika ESP zatrzaskuje FAULT, rozbraja obie osie i wysyła komendy zerowe
+  bez rampy w cyklu wysyłki. Wymaga później MANUAL, neutralnych drążków,
+  sprawnych płyt oraz procedury CH5 z karty. Pojedynczy impuls może zatrzymać
+  pojazd również w czasie normalnego manewru. Wymaga oceny na stanowisku.
+- Podobnie działają błąd silnika, brak zezwolenia, wyjście wyłączone,
+  timeout wejścia oraz brak postępu danych przy uzbrojeniu przez 150 ms.
+  Duplikat sekwencji nie odświeża czasu. Nie jest to gwarancja drogi hamowania.
+  Zerowy rozkaz nie zastępuje niezależnego sprzętowego zatrzymania.
+- Wykrywanie braku obrotów jest eksperymentalne. Warunek to przynajmniej
+  1 s z |RPM| ≤ 2 i |gaz| ≥ 0,10 przy |skręt| ≤ 0,03 na komendzie po rampie.
+  Działa na kolejnych pomiarach. Nie rozpoznaje przyczyny ani poślizgu.
+  Progi są hipotezą do pomiaru, nie parametrami pojazdu.
+- ESP wysyła JSON 10 Hz. drive_f i drive_r zawierają kolejno DC L/P, Iq L/P
+  w setnych A, liczniki odcięć L/P, ograniczeń L/P, błędy L/P, flagi, licznik
+  błędów i zatrzaśniętą maskę przyczyn (DriveReason, bity wyłączenia przesunięte
+  o 2). Stare liczby ignoruj po utracie fb_f/fb_r. Liczniki są modulo 65536
+  i zerują się po restarcie płyt. Maska jest w RAM ESP. Po restarcie ESP
+  można stracić informację sprzed zaniku. Zmiana licznika po restarcie może
+  wywołać ostrożnościową blokadę. Stare ramki USB w SIL nie mają tych pól.
+
+## 5. Próby bez napędu i granice weryfikacji
+
+Polecenia do wykonania w katalogu UGV
+
+```sh
+g++ -std=c++17 -fsanitize=address,undefined -no-pie tests/test_control_logic.cpp -o /tmp/drive-control
+/tmp/drive-control
+python3 tests/test_drive_diag.py
+python3 tests/test_v5_drive_log.py
+python3 tests/test_ux_v3_browser.py
+pio run -e esp32-c3 -e esp32-s3
+```
+
+Testy hosta obejmują krótkie odcięcie między ramkami, CRC, brak postępu,
+przepełnienie licznika, szum, powrót danych, blokadę RC oraz kod C → parser
+ESP → most → atrapę ROS → panel i dziennik. Symulator Nav2 używa dotychczasowej
+telemetrii USB. Nie testuje przerwania STM32 ani UART.
+
+Przed dopuszczeniem potrzebne są pomiary HIL na obu rewizjach PCB. Zmierz
+budżet przerwania przy 16 kHz, czas maskowania przerwań przy kopiowaniu próbki,
+obciążenie DMA i USB, potwierdź kalibrację, typ płyty, L/P, znaki Iq/DC,
+czas i następstwa odcięcia, fałszywe alarmy oraz pełną sekwencję powrotu.
+Sprawdź też jednostronne przerwanie każdego UART, przycisk zasilania,
+zasilanie SBC i niezależny tor awaryjny. Nie podnoś progów zabezpieczeń
+dla zaliczenia próby. Bez tych pomiarów nie dopuszczaj pojazdu do jazdy.

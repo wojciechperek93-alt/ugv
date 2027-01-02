@@ -54,4 +54,9 @@ Identyfikator stop_id wiąże zgłoszenie STOP, stan zatrzasku i reset
 z wpisami security.jsonl. Potwierdzenie komendy i postój według odometrii
 są osobne. Odometrii nie traktuj jako niezależnego pomiaru ruchu podwozia.
 Pola boards.front i boards.rear pokazują napięcie i temperaturę po sprawdzeniu
-świeżości. Brak pomiaru prądu pozostaje brakiem danych.
+świeżości. W DriveFrame v1 pole drive zawiera Iq oraz DC na kanał, stan wyjść,
+kody i liczniki. Licznik odcięć pomaga wychwycić krótkie zdarzenie, także
+gdy kolejna próbka pokazuje już normalny prąd. Prąd pakietu nadal jest
+niedostępny. Zapis reaguje na zmiany flag i liczników, bez próbkowania
+każdej zmiany prądu. Przy ciągłym ograniczaniu może szybciej rotować historię.
+Brak łączności z SBC lub utrata zasilania może uniemożliwić zapis.

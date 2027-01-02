@@ -35,15 +35,10 @@
 // w przypiętej rewizji (nie definiuj drugi raz).
 //
 // W pozostałych sekcjach Inc/config.h EDYTUJ istniejące linie:
-// - ENABLE_ODOMETRY: MUSI zostać zakomentowane (ramka feedbacku
-//   18 B; z odometrią 22 B i parser ESP32 jej nie rozumie).
-//   // #define ENABLE_ODOMETRY
-// - Tryb regulacji: edytuj istniejącą linię CTRL_MOD_REQ
-//   (domyślnie VLT_MODE). SPD_MODE to stała o wartości 2, NIE
-//   flaga do odkomentowania — "#define SPD_MODE" redefiniuje ją.
-//   Wybór VLT_MODE/SPD_MODE i skalowanie komendy: TBD, zweryfikować
-//   na klockach. Docelowo ma być np.: #define CTRL_MOD_REQ SPD_MODE
-//   (jako edycja istniejącej linii, nie dodatkowy #define).
+// - ENABLE_ODOMETRY musi pozostać wyłączone. DriveFrame v1 ma 38 B.
+// - CTRL_MOD_REQ = VLT_MODE, CTRL_TYP_SEL = FOC_CTRL, DIAG_ENA = 1.
+//   SPD_MODE nie jest obsługiwany w tym wariancie.
+// - Wymagany generator prepare.py z bieżącej wersji UGV.
 // - Timeout UART: istniejąca linia SERIAL_TIMEOUT w sekcji
 //   UART SETTINGS (upstream 160, tj. ok. 0,8 s przy kroku 5 ms —
 //   w wymaganym zakresie 0,5-1 s; zmiana wartości: TBD po teście

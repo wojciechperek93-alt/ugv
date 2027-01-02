@@ -1,10 +1,12 @@
 // g++ -std=c++17 -I firmware tests/test_control_logic.cpp -o /tmp/t && /tmp/t
 #include "../firmware/control_logic.h"
+#include "drive_cases.h"
 #include <cassert>
 #include <initializer_list>
 #include <cmath>
 #include <cstdio>
 int main() {
+  driveCases();
   // neutral = deadband
   assert(rcNeutralPulse(1500, 1500));
   assert(rcNeutralPulse(1539, 1461));

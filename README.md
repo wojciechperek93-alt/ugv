@@ -54,7 +54,9 @@ pojazdu bez nadzoru — RC i failsafe działają zawsze.
   programowego (zatrzask), CH4 przycisk trybu AUTO, CH5 pokrętło arm,
   CH6 pokrętło limitu prędkości. Szczegóły w karcie uruchomienia.
 - UART 115200 do obu płyt EFeru (protokół SerialCommand 0xABCD +
-  checksum XOR; odbiór SerialFeedback: RPM kół, napięcie, temperatura).
+  XOR). Ta gałąź wymaga [DriveFrame v1](hardware/eferu/README.md) na obu
+  płytach. Zwrot 38 B z CRC zawiera m.in. RPM, DC, Iq, kody i liczniki obu kanałów.
+  Standardowe ramki EFeru 18 B nie pozwolą uzbroić tego ESP32.
 - **Failsafe:** utrata RC > 300 ms = stop; w AUTO brak komend z SBC
   > 500 ms = stop; napęd tylko po uzbrojeniu CH5; grzybek na GPIO i wymagany osobny tor awaryjny.
 - **ALC (propozycja algorytmu, do strojenia):** różnica prędkości stron
@@ -114,7 +116,7 @@ Do dobrania: BMS 12S, ładowarka 50,4 V, mocowanie pakietu (masa pryzmatyków
 robi za balast nisko w ramie — dobrze dla stabilności skid-steer).
 
 Przebieg 500 km/mies. przy patrolu 6 km/h to ~83 h jazdy miesięcznie.
-Zużycie zmierzysz z telemetrii (prąd w EFeru da się włączyć); wstępnie
+Pomiar Wh całego pojazdu wymaga osobnego pomiaru na pakiecie. Szacunkowo
 licz 60–120 Wh/km w terenie zabudowanym → 30–60 kWh/mies. z gniazdka.
 
 ## 5. Percepcja i komputery (kandydaci z założeń)
