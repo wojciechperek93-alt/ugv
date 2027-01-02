@@ -3,7 +3,7 @@
  *
  * Sprzęt:
  *  - 2x płyta hoverboarda z firmware EFeru hoverboard-firmware-hack-FOC
- *    (wariant USART, protokół SerialCommand/SerialFeedback, 115200 8N1)
+ *    (wariant USART, protokół SerialCommand/DriveFrame v1, 115200 8N1)
  *    Płyta PRZEDNIA = koła FL+FR, płyta TYLNA = koła RL+RR.
  *  - Odbiornik RC HOTRC F-06A, wyjścia PWM 1000-2000 us. Mapowanie
  *    dopasowane do fizycznych kontrolek CT-6A (v3.3, 2026-12-19):
@@ -44,6 +44,7 @@
 #include <esp_task_wdt.h>
 #include <math.h>
 #include "control_logic.h"
+#include "drive_monitor.h"
 
 // ---------------- Konfiguracja ----------------
 // Piny zależą od płytki — NIE używaj zestawu C3 na S3:
@@ -77,22 +78,11 @@ struct __attribute__((packed)) SerialCommand {
   int16_t  speed;   // -1000..1000
   uint16_t checksum;
 };
-struct __attribute__((packed)) SerialFeedback {
-  uint16_t start;
-  int16_t  cmd1;
-  int16_t  cmd2;
-  int16_t  speedR_meas;  // RPM
-  int16_t  speedL_meas;  // RPM
-  int16_t  batVoltage;   // V * 100
-  int16_t  boardTemp;    // degC * 10
-  uint16_t cmdLed;
-  uint16_t checksum;
-};
-
 HardwareSerial BoardFront(1);
 HardwareSerial BoardRear(0);
-SerialFeedback fbFront{}, fbRear{};
-Freshness fbFrontFresh, fbRearFresh;  // ostatnia poprawna ramka (Codex 14)
+DriveLink frontLink, rearLink;
+AxleWatch frontWatch, rearWatch;
+const DriveFrame &fbFront=frontLink.last, &fbRear=rearLink.last;
 
 void sendBoard(HardwareSerial &port, float speedNorm, float steerNorm) {
   SerialCommand cmd;
@@ -103,29 +93,13 @@ void sendBoard(HardwareSerial &port, float speedNorm, float steerNorm) {
   port.write((uint8_t *)&cmd, sizeof(cmd));
 }
 
-bool readFeedback(HardwareSerial &port, SerialFeedback &fb) {
-  static uint8_t buf[2][sizeof(SerialFeedback)];
-  static size_t idx[2] = {0, 0};
-  int slot = (&port == &BoardFront) ? 0 : 1;
-  bool got = false;
-  int budget = 256;  // szum na UART nie może zagłodzić pętli (failsafe!)
+void readFeedback(HardwareSerial &port, DriveLink &link, uint32_t now) {
+  int budget=256;
   while (port.available() && budget-- > 0) {
-    uint8_t b = port.read();
-    if (idx[slot] == 0 && b != 0xCD) continue;       // start 0xABCD little-endian
-    if (idx[slot] == 1 && b != 0xAB) { idx[slot] = 0; continue; }
-    buf[slot][idx[slot]++] = b;
-    if (idx[slot] == sizeof(SerialFeedback)) {
-      idx[slot] = 0;
-      SerialFeedback tmp;
-      memcpy(&tmp, buf[slot], sizeof(tmp));
-      uint16_t chk = tmp.start ^ tmp.cmd1 ^ tmp.cmd2 ^ tmp.speedR_meas ^
-                     tmp.speedL_meas ^ tmp.batVoltage ^ tmp.boardTemp ^ tmp.cmdLed;
-      // Kopiuj DOPIERO po zgodnej sumie — inaczej jedna uszkodzona ramka
-      // nadpisuje telemetrię śmieciami (vbat/RPM), mimo fb_* = 0.
-      if (chk == tmp.checksum) { fb = tmp; got = true; }
-    }
+    int b=port.read();
+    if (b<0) break;
+    link.push((uint8_t)b,now);
   }
-  return got;
 }
 
 // ---------------- RC PWM ----------------
@@ -268,14 +242,11 @@ void loop() {
   if (wdtOk) esp_task_wdt_reset();
   parseSbc();
   uint32_t nowFb = millis();
-  if (readFeedback(BoardFront, fbFront)) fbFrontFresh.mark(nowFb);
-  if (readFeedback(BoardRear, fbRear)) fbRearFresh.mark(nowFb);
+  readFeedback(BoardFront,frontLink,nowFb);
+  readFeedback(BoardRear,rearLink,nowFb);
   snapshotRc();
   uint32_t now = millis();
-  // Świeżość feedbacku: bez tego telemetria po odpięciu płyty pokazuje
-  // stare vbat/RPM i wygląda, jakby UART nadal gadał.
-  bool fbF = fbFrontFresh.fresh(now, 500);
-  bool fbR = fbRearFresh.fresh(now, 500);
+  bool fbF=frontLink.fresh(now), fbR=rearLink.fresh(now);
 
   // Kanały krytyczne muszą być świeże osobno — jeden żywy kanał nie
   // maskuje martwego gazu/arm. CH3/CH4/CH6 bez sygnału = pozycja bezpieczna.
@@ -298,7 +269,18 @@ void loop() {
   in.sbcFresh = sbcFresh; in.sbcStop = (sbcStop && sbcFresh) || stopEvent;
   in.sbcZero = fabsf(sbcThrottle) < 0.05f && fabsf(sbcSteer) < 0.05f;
   in.sbcSeq = sbcSeq; in.wdtOk = wdtOk;
+  uint16_t fIssue=frontLink.check(now,sm.armed);
+  uint16_t rIssue=rearLink.check(now,sm.armed);
+  const bool straight=sm.armed && fbF && fbR &&
+      fabsf(cmdThrottle)>=0.10f && fabsf(cmdSteer)<=0.03f;
+  fIssue |= frontWatch.check(straight,frontLink);
+  rIssue |= rearWatch.check(straight,rearLink);
+  const bool tripped=frontLink.latched || rearLink.latched;
+  in.driveTrip=fIssue || rIssue || (tripped && (!fbF || !fbR));
   smStep(sm, in);
+  if (!sm.fault && tripped && sm.armReady && !sm.armed) {
+    frontLink.latched=rearLink.latched=0;  // po świadomym re-arm HIGH → LOW
+  }
   bool armedLatch = sm.armed, faultLatch = sm.fault;
   bool swEstop = sm.swEstop, mushLatch = sm.mushLatch, autoReady = sm.autoReady;
 
@@ -380,11 +362,14 @@ void loop() {
   static uint32_t lastTel = 0;
   if ((int32_t)(now - lastTel) >= 100 && Serial) {  // bez hosta USB nie blokuj pętli
     lastTel = now;
+    char frontJson[112], rearJson[112];
+    frontLink.json(frontJson,sizeof frontJson);
+    rearLink.json(rearJson,sizeof rearJson);
     Serial.printf(
       "{\"state\":\"%s\",\"armed\":%d,\"auto\":%d,\"estop\":%d,\"fault\":%d,\"rc_ok\":%d,\"wdt_ok\":%d,\"fs_guard\":%d,\"fb_f\":%d,\"fb_r\":%d,\"auto_ready\":%d,\"mode_hold\":%d,\"rearm_blocked\":%d,"
       "\"rc\":[%d,%d,%d,%d,%d,%d],\"cmd_t\":%.2f,\"cmd_s\":%.2f,"
       "\"rpm_fl\":%d,\"rpm_fr\":%d,\"rpm_rl\":%d,\"rpm_rr\":%d,"
-      "\"vbat_f\":%.2f,\"vbat_r\":%.2f,\"temp_f\":%.1f,\"temp_r\":%.1f}\n",
+      "\"vbat_f\":%.2f,\"vbat_r\":%.2f,\"temp_f\":%.1f,\"temp_r\":%.1f,\"drive_v\":1,\"drive_f\":%s,\"drive_r\":%s}\n",
       estop ? "ESTOP" : faultLatch ? "FAULT" : armed ? "ARMED" : "DISARMED",
       armed, autoMode, estop, faultLatch, rcOk, wdtOk, fsGuard,
       fbF, fbR, autoReady, modeHold, sm.rearmBlocked,
@@ -393,6 +378,6 @@ void loop() {
       fbFront.speedL_meas, fbFront.speedR_meas,
       fbRear.speedL_meas, fbRear.speedR_meas,
       fbFront.batVoltage / 100.0f, fbRear.batVoltage / 100.0f,
-      fbFront.boardTemp / 10.0f, fbRear.boardTemp / 10.0f);
+      fbFront.boardTemp / 10.0f, fbRear.boardTemp / 10.0f,frontJson,rearJson);
   }
 }

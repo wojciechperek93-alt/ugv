@@ -150,6 +150,7 @@ struct SmInputs {
   bool ch3High, ch3Fresh, ch4High, ch4Fresh, ch5High, ch5Down;
   bool sbcFresh, sbcZero, sbcStop;
   bool wdtOk = false;  // W1: watchdog pętli sprawny; brak = fail-closed
+  bool driveTrip = false;  // hard fault reported by either controller
   uint32_t sbcSeq;  // rośnie przy każdej ważnej ramce SBC
 };
 struct SmState {
@@ -162,6 +163,7 @@ struct SmState {
   uint32_t autoReqSeq = 0;
 };
 static inline void smStep(SmState &st, const SmInputs &in) {
+  if (in.driveTrip) st.fault = true;
   if (in.fbF) st.fbSeenF = true;
   if (in.fbR) st.fbSeenR = true;
   if (in.ch3High) st.swEstop = true;
@@ -171,7 +173,7 @@ static inline void smStep(SmState &st, const SmInputs &in) {
   if (st.armed && !in.ch3Fresh) st.fault = true;
   if (st.armed && st.autoReady && in.ch4High && !in.sbcFresh) st.fault = true;
   if (st.armed && !in.ch4Fresh) st.fault = true;
-  const bool inhibit = !in.rcOk || !in.ch3Fresh || !in.ch4Fresh ||
+  const bool inhibit = in.driveTrip || !in.rcOk || !in.ch3Fresh || !in.ch4Fresh ||
       in.ch3High || in.mushroom || in.fsGuard || !in.wdtOk;
   if (inhibit) st.rearmBlocked = true;
   if (inhibit || st.swEstop || st.mushLatch || st.fault || st.rearmBlocked)
