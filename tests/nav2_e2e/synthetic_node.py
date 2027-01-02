@@ -46,7 +46,7 @@ from std_msgs.msg import String  # noqa: E402
 from tf2_ros import TransformBroadcaster  # noqa: E402
 
 from g1_telemetry import DetectionTelemetry, OperatorHeartbeat  # noqa: E402
-from scenarios import SCAN_BEAMS, SCAN_RANGE_MAX_M, raycast_ranges  # noqa: E402
+from scenarios import TRACK_M, SCAN_BEAMS, SCAN_RANGE_MAX_M, raycast_ranges  # noqa: E402
 
 
 class SyntheticVehicle(Node):
@@ -159,7 +159,7 @@ class SyntheticVehicle(Node):
         import tty
         from mock_esp32 import MockEsp32
 
-        self.mock = MockEsp32(max_speed=5.5, track=0.55)
+        self.mock = MockEsp32(max_speed=5.5, track=TRACK_M)
         self.mock.x, self.mock.y, self.mock.yaw = self.x, self.y, self.yaw
         self.mock.arm()
         self.mock.set_auto(True, time.monotonic())
@@ -202,7 +202,7 @@ class SyntheticVehicle(Node):
             return
         self._last_telemetry = now
         wheel_radius = 0.0825
-        track = 0.55
+        track = TRACK_M
         v_left = self.vx - self.wz * track / 2.0
         v_right = self.vx + self.wz * track / 2.0
 

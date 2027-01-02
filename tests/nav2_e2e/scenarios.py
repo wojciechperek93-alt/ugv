@@ -21,12 +21,17 @@ pojazdu ani obnizenie produkcyjnych parametrow bezpieczenstwa.
 """
 import html
 import math
+import os
+
+# Oddzielna próba obrysu v5. Domyślna regresja G1 zachowuje swój model.
+V5 = os.environ.get("NAV2_E2E_V5") == "1"
+TRACK_M = 0.52 if V5 else 0.55
 
 GEOFENCE = (-1.0, -2.4, 7.0, 2.4)  # xmin, ymin, xmax, ymax
-VEHICLE_RADIUS_M = 0.3
+VEHICLE_RADIUS_M = 0.50 if V5 else 0.3
 FOOTPRINT_RADIUS_M = VEHICLE_RADIUS_M
 GEOFENCE_MARGIN_M = 0.5
-PLANNING_INFLATION_M = 0.70
+PLANNING_INFLATION_M = 0.95 if V5 else 0.70
 ALLOWED_CENTER_BOUNDS = (
     GEOFENCE[0] + VEHICLE_RADIUS_M + GEOFENCE_MARGIN_M,
     GEOFENCE[1] + VEHICLE_RADIUS_M + GEOFENCE_MARGIN_M,
@@ -55,6 +60,10 @@ SCAN_RANGE_MAX_M = 5.0
 SCAN_BEAMS = 720
 STOP_POLYGON = ((0.5, 0.4), (0.5, -0.4), (-0.4, -0.4), (-0.4, 0.4))
 SLOW_POLYGON = ((0.8, 0.6), (0.8, -0.6), (-0.6, -0.6), (-0.6, 0.6))
+
+if V5:
+    STOP_POLYGON = ((0.65, 0.55), (0.65, -0.55), (-0.55, -0.55), (-0.55, 0.55))
+    SLOW_POLYGON = ((1., 0.75), (1., -0.75), (-0.75, -0.75), (-0.75, 0.75))
 
 # Prostokaty: (xmin, ymin, xmax, ymax), uklad map.
 # timeout_s to cierpliwosc harnessu na wolnym runnerze (lokalnie
