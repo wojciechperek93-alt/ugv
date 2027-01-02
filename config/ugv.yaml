@@ -6,7 +6,7 @@ vehicle:
   max_speed_ms: 5.5          # ~20 km/h
   patrol_limit: 0.4          # komenda AUTO (nie gwarancja prędkości)
   wheel_radius_m: 0.0825     # koło 6,5" — TBD pomiar z obciążeniem
-  track_width_m: 0.55        # TBD pomiar
+  track_width_m: 0.52        # TBD pomiar
 esp32:
   port: "/dev/ugv-esp32"     # udev; alternatywnie /dev/ttyACM0
   baud: 115200

@@ -2,15 +2,18 @@
 <!-- UGV 4WD skid steer. Wymiary TBD: zmierzyć na pojeździe (kalibracja_kol.yaml). -->
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="ugv">
   <xacro:arg name="wheel_radius" default="0.0825"/>
-  <xacro:arg name="track_width" default="0.55"/>
-  <xacro:arg name="wheelbase" default="0.45"/>
-  <!-- Pozycje czujników względem base_link [m], TBD pomiar po montażu.
+  <xacro:arg name="track_width" default="0.52"/>
+  <xacro:arg name="wheelbase" default="0.48"/>
+  <!-- V5 bez ładunku. Obrys XY to obwiednia całego pojazdu.
+       Przy wr=82,5 mm base_link jest 165 mm nad ziemią, stąd
+       wysokości skanu/kamery/radaru 800/700/300 mm nad gruntem.
+       Pozycje czujników względem base_link [m], TBD pomiar po montażu.
        Przekazywane z launch (ugv.launch.py -> description.launch.py). -->
-  <xacro:arg name="lidar_x" default="0.30"/><xacro:arg name="lidar_y" default="0.0"/><xacro:arg name="lidar_z" default="0.35"/>
+  <xacro:arg name="lidar_x" default="0.30"/><xacro:arg name="lidar_y" default="0.0"/><xacro:arg name="lidar_z" default="0.635"/>
   <xacro:arg name="imu_x" default="0.0"/><xacro:arg name="imu_y" default="0.0"/><xacro:arg name="imu_z" default="0.10"/>
   <xacro:arg name="gps_x" default="-0.25"/><xacro:arg name="gps_y" default="0.0"/><xacro:arg name="gps_z" default="0.35"/>
-  <xacro:arg name="camera_x" default="0.32"/><xacro:arg name="camera_y" default="0.0"/><xacro:arg name="camera_z" default="0.30"/>
-  <xacro:arg name="radar_x" default="0.33"/><xacro:arg name="radar_y" default="0.0"/><xacro:arg name="radar_z" default="0.15"/>
+  <xacro:arg name="camera_x" default="0.32"/><xacro:arg name="camera_y" default="0.0"/><xacro:arg name="camera_z" default="0.535"/>
+  <xacro:arg name="radar_x" default="0.33"/><xacro:arg name="radar_y" default="0.0"/><xacro:arg name="radar_z" default="0.135"/>
   <xacro:arg name="thermal_x" default="0.32"/><xacro:arg name="thermal_y" default="0.10"/><xacro:arg name="thermal_z" default="0.30"/>
   <xacro:property name="wr" value="$(arg wheel_radius)"/>
   <xacro:property name="tw" value="$(arg track_width)"/>
@@ -26,16 +29,16 @@
     <origin xyz="0 0 ${2*wr}" rpy="0 0 0"/>
   </joint>
   <link name="base_link">
-    <visual><geometry><box size="0.65 0.50 0.25"/></geometry></visual>
-    <collision><geometry><box size="0.65 0.50 0.25"/></geometry></collision>
+    <visual><geometry><box size="0.685 0.580 0.25"/></geometry></visual>
+    <collision><geometry><box size="0.685 0.580 0.25"/></geometry></collision>
     <inertial><mass value="25.0"/>
       <inertia ixx="1.0" ixy="0" ixz="0" iyy="1.0" iyz="0" izz="1.5"/></inertial>
   </link>
   <xacro:macro name="wheel" params="name x y">
     <link name="${name}">
-      <visual><geometry><cylinder radius="${wr}" length="0.06"/></geometry>
+      <visual><geometry><cylinder radius="${wr}" length="0.058"/></geometry>
         <origin xyz="0 0 0" rpy="1.5708 0 0"/></visual>
-      <collision><geometry><cylinder radius="${wr}" length="0.06"/></geometry>
+      <collision><geometry><cylinder radius="${wr}" length="0.058"/></geometry>
         <origin xyz="0 0 0" rpy="1.5708 0 0"/></collision>
     </link>
     <joint name="${name}_joint" type="continuous">

@@ -1,6 +1,7 @@
 // g++ -std=c++17 -I firmware tests/test_control_logic.cpp -o /tmp/t && /tmp/t
 #include "../firmware/control_logic.h"
 #include <cassert>
+#include <initializer_list>
 #include <cmath>
 #include <cstdio>
 int main() {
@@ -111,6 +112,55 @@ int main() {
     in.ch5Down = false; in.ch5High = true; smStep(sm, in); assert(sm.armed);
     in.ch3High = true; smStep(sm, in); assert(sm.swEstop && !sm.armed);
     in.ch3High = false; smStep(sm, in); assert(sm.swEstop);
+  }
+
+  // #26. F/S: CH3 STOP + CH5 DISARM. Wszystkie kolejności powrotu
+  // z pozostawionym ARM, także przy dowolnie długim syntetycznym LOW.
+  for (int order = 0; order < 3; ++order) {
+    for (bool autoMode : {false, true}) {
+      SmState s; auto i = base();
+      auto step = [&](bool stop, bool arm) {
+        i.ch3High = stop; i.ch5High = arm; i.ch5Down = !arm;
+        ++i.sbcSeq; smStep(s, i);
+      };
+      step(false, false); step(false, true); assert(s.armed);
+      i.ch4High = autoMode; i.sbcFresh = i.sbcZero = true;
+      step(false, true); step(false, true); assert(s.autoReady == autoMode);
+      step(true, false);
+      assert(!s.armed && !s.autoReady && s.rearmBlocked && s.swEstop);
+      for (int n=0; n<500 && order!=0; ++n) {
+        step(order==2, order==2);
+        assert(!s.armed && !s.armReady && !s.autoReady && s.swEstop);
+      }
+      step(false, true); step(false, true);
+      assert(!s.armed && !s.autoReady && !s.armReady && s.swEstop);
+      if (autoMode) {
+        step(false, false); step(false, true);
+        assert(s.rearmBlocked && !s.armed);
+      }
+      i.ch4High = false; step(false, true); assert(!s.armed);
+      step(false, false); assert(!s.armed && s.armReady && !s.swEstop);
+      step(false, true); assert(s.armed && !s.autoReady);
+    }
+  }
+  for (int cause=0; cause<6; ++cause) {
+    SmState s; auto i = base();
+    i.ch5Down = true; smStep(s,i);
+    i.ch5Down = false; i.ch5High = true; smStep(s,i); assert(s.armed);
+    if (cause==0) i.rcOk = false;
+    if (cause==1) i.ch3Fresh = false;
+    if (cause==2) i.ch4Fresh = false;
+    if (cause==3) i.mushroom = true;
+    if (cause==4) i.fsGuard = true;
+    if (cause==5) i.wdtOk = false;
+    smStep(s,i); assert(!s.armed && s.rearmBlocked && !s.armReady);
+    i = base(); i.ch5Down = true; smStep(s,i);
+    assert(!s.armReady && s.rearmBlocked);
+    i.ch5Down = false; i.ch5High = true; i.neutral = false; smStep(s,i);
+    assert(!s.armed && s.rearmBlocked);
+    i.neutral = true; smStep(s,i); assert(!s.armed && !s.rearmBlocked);
+    i.ch5High = false; i.ch5Down = true; smStep(s,i);
+    i.ch5Down = false; i.ch5High = true; smStep(s,i); assert(s.armed);
   }
 
   // --- W1: wynik inicjalizacji watchdoga (esp_err_t jako int, ESP_OK=0) ---

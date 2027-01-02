@@ -3,6 +3,7 @@ ugv_mission:
     # Waypointy patrolu (x, y, yaw) w układzie map; przykład do zastąpienia
     # po zmapowaniu terenu ~3000 m2. TBD: rzeczywiste punkty.
     waypoints: [0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 10.0, 1.57, 0.0, 10.0, 3.14]
+    vehicle_radius_m: 0.50              # v5, zgodny z obiema costmapami
     nav_action_name: /navigate_to_pose   # akcja Nav2 NavigateToPose
     frame_id: map
     stop_topic: /cmd_vel                 # zerowy Twist przy cancel/STOP

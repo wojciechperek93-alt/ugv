@@ -88,7 +88,7 @@ class MissionNode(Node):
         self.declare_parameter("scan_frame_id", "")  # pusty = dowolny niepusty
         self.declare_parameter("geofence_polygon", [0.0])  # płaska x,y,x,y...
         self.declare_parameter("geofence_margin_m", 0.5)
-        self.declare_parameter("vehicle_radius_m", 0.45)
+        self.declare_parameter("vehicle_radius_m", 0.50)
         self.declare_parameter("energy_reserve_pct", 30.0)
         self.declare_parameter("scan_topic", "/scan")
         try:

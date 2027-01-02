@@ -59,6 +59,10 @@ def valid_telemetry(tel):
         v = tel.get(key)
         if isinstance(v, bool) or not isinstance(v, int) or v not in (0, 1):
             return False
+    if "rearm_blocked" in tel:
+        flag = tel["rearm_blocked"]
+        if type(flag) is not int or flag not in (0, 1) or (flag and tel["armed"]):
+            return False
     for key in ("rpm_fl", "rpm_fr", "rpm_rl", "rpm_rr"):
         v = tel.get(key)
         if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -114,14 +118,28 @@ def status_telemetry_fields(tel, fresh_valid):
     nigdy zgadywany z napięcia/RPM). Bilans Wh wymaga czujnika.
     """
     rpm = {"fl": None, "fr": None, "rl": None, "rr": None}
+    boards = {side: {"voltage_v": None, "temperature_c": None}
+              for side in ("front", "rear")}
+    blocked = None
     if fresh_valid and isinstance(tel, dict) and valid_telemetry(tel):
+        if "rearm_blocked" in tel:
+            blocked = bool(tel["rearm_blocked"])
+        for side, suffix in (("front", "f"), ("rear", "r")):
+            if not tel["fb_" + suffix]:
+                continue
+            boards[side]["voltage_v"] = tel["vbat_" + suffix]
+            temp = tel.get("temp_" + suffix)
+            # Opcjonalne pole EFeru (int16 / 10). Bez zgadywania przy braku.
+            if type(temp) in (float, int) and -3276.8 <= temp <= 3276.7:
+                boards[side]["temperature_c"] = temp
         for wheel, key, fb in (("fl", "rpm_fl", "fb_f"),
                                ("fr", "rpm_fr", "fb_f"),
                                ("rl", "rpm_rl", "fb_r"),
                                ("rr", "rpm_rr", "fb_r")):
             if tel.get(fb):
                 rpm[wheel] = tel[key]
-    return {"wheel_rpm": rpm, "current_a": None,
+    return {"wheel_rpm": rpm, "boards": boards, "rearm_blocked": blocked,
+            "current_a": None,
             "current_available": False,
             "current_source": "unavailable_no_sensor"}
 
@@ -926,7 +944,7 @@ class UgvBridge(Node):
         self.declare_parameter("port", "/dev/ttyACM0")
         self.declare_parameter("baud", 115200)
         self.declare_parameter("wheel_radius", 0.0825)  # koło 6,5"
-        self.declare_parameter("track_width", 0.55)     # ZMIERZ
+        self.declare_parameter("track_width", 0.52)     # ZMIERZ
         self.declare_parameter("max_speed", 5.5)        # m/s ~20 km/h
         self.declare_parameter("nav_spin_rise_rad_s2", 0.0)
         self.declare_parameter("cmd_timeout", 0.4)

@@ -124,7 +124,7 @@ def effective_require_detection_coverage(require_detection, use_sim_time):
 class Geofence:
     """Wielokąt obszaru pracy w układzie mapy + margines i promień pojazdu."""
 
-    def __init__(self, polygon=None, margin_m=0.5, vehicle_radius_m=0.45):
+    def __init__(self, polygon=None, margin_m=0.5, vehicle_radius_m=0.50):
         self.polygon = []
         if polygon:
             pts = [(float(x), float(y)) for x, y in polygon]
