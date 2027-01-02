@@ -135,7 +135,7 @@ przód pojazdu, E-STOP przy grzybku, napięcie i chemia pakietu przy złączu
 | CH2 | gaz (pełne pchnięcie spustu = stop z fs_guard, wsteczny łagodniejszym pchnięciem) |
 | CH3 przycisk | stop programowy zatrzaskowy |
 | CH4 przycisk | tryb AUTO (wymaga świeżej zerowej komendy SBC i żywego RC) |
-| CH5 pokrętło | arm: najpierw dół przy neutralnych drążkach, potem góra (zbocze) |
+| CH5 pokrętło | uzbrojenie zależy od rearm_blocked, patrz karta v5 |
 | CH6 pokrętło | limit prędkości |
 
 Zasady, które trzeba znać bez instrukcji technicznej:
@@ -143,8 +143,8 @@ Zasady, które trzeba znać bez instrukcji technicznej:
 - Pojazd rusza tylko po uzbrojeniu CH5 przy neutralnych drążkach
   i z obiema płytami napędowymi sprawnymi.
 - Zwolnienie grzybka, powrót zasięgu RC ani powrót zasilania **nie**
-  ruszają pojazdu same — zawsze pełna sekwencja re-arm (CH5 dół → góra).
-- Wyłączenie nadajnika zatrzymuje pojazd także w AUTO.
+  mogą same wznowić ruchu. Przy aktywnej blokadzie wymagane MANUAL, neutral i CH5 góra → dół → góra. Zobacz [kartę v5](../KARTA_PIERWSZEGO_URUCHOMIENIA.md).
+- Wyłączenie nadajnika musi zatrzymać pojazd także w AUTO. Wymaga to pomiaru failsafe odbiornika.
 - CH3 to stop programowy, grzybek to stop awaryjny — w sytuacji
   zagrożenia używaj grzybka (E5).
 
@@ -178,7 +178,7 @@ w symulacji; fizycznie pojazd jeździ pod RC i nadzorem operatora
 
 | Objaw / alert | Znaczenie | Postępowanie operatora |
 |---|---|---|
-| Brak uzbrojenia (DISARMED mimo CH5 góra) | brak jednej z płyt, aktywny CH3, drążki nie w neutrali albo brak sekwencji dół→góra | CH5 dół, drążki w neutral, sprawdź CH3 i telemetrię płyt; nie wymuszaj |
+| Brak uzbrojenia (DISARMED mimo CH5 góra) | brak jednej z płyt, aktywny CH3, drążki nie w neutrali albo brak sekwencji z karty v5 | CH5 dół, drążki w neutral, sprawdź CH3 i telemetrię płyt; nie wymuszaj |
 | FAULT | utrata płyty EFeru, fs_guard (CH2 ≤ 1080 µs), utrata CH3 albo SBC w AUTO | zatrzymaj się, CH5 dół, usuń przyczynę, dopiero re-arm; zapisz zdarzenie |
 | ESTOP | grzybek wciśnięty albo stop CH3 | usuń zagrożenie, zwolnij grzybek, pełna sekwencja re-arm |
 | Niska bateria / rezerwa | SOC zbliża się do rezerwy misji | zakończ misję kontrolowanie (powrót albo postój w bezpiecznym miejscu), naładuj ręcznie |
@@ -194,7 +194,7 @@ w symulacji; fizycznie pojazd jeździ pod RC i nadzorem operatora
 - **Pojazd skręca odwrotnie / koło wstecz:** popraw flagi `INV_*`
   w firmware po teście A7, nie przekładaj przewodów silników.
 - **ESP32 nie wstaje z podpiętym odbiornikiem (C3):** CH3 na pinie
-  strapping GPIO2 — odłącz CH3 na czas resetu/flashowania; docelowo S3.
+  strapping GPIO2 — wstrzymaj odbiór, zweryfikuj układ rozruchu bez obchodzenia STOP.
 - **Bezpiecznik przepalony:** wymień tylko na taki sam typ i wartość
   z doboru C2; powtarzalne przepalanie = usterka, nie większy bezpiecznik.
 - **Po każdej zmianie okablowania, konfiguracji EFeru lub firmware:**

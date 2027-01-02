@@ -365,13 +365,13 @@ void loop() {
     cmdSteer = ramp(cmdSteer, wantS);
   }
 
-  // Miksowanie: EFeru speed = średnia stron, steer = połowa różnicy.
-  // speedL = speed - steer, speedR = speed + steer (wariant USART) —
-  // ZWERYFIKUJ kierunki na podniesionych kołach, popraw INV_*.
+  // EFeru 4f141cb VARIANT_USART, domyślne wagi przed ograniczeniem
+  // i inwersjami wyjść: R = speed - 0.5*steer, L = speed + 0.5*steer.
+  // Zweryfikuj mapę L/R i znaki komend oraz RPM dla obu osi.
   static uint32_t lastSend = 0;
   if ((int32_t)(now - lastSend) >= 20) {  // 50 Hz do płyt
     lastSend = now;
-    // Płyta obrócona o 180 st. potrzebuje odwrócenia OBU: speed i steer.
+    // INV_* osi mnoży oba kanały. Nie zamienia stron L/R w telemetrii.
     sendBoard(BoardFront, cmdThrottle * INV_FRONT, cmdSteer * INV_FRONT);
     sendBoard(BoardRear,  cmdThrottle * INV_REAR,  cmdSteer * INV_REAR);
   }

@@ -398,6 +398,7 @@ class App:
         self._bg_thread = None
         self._monitor_sig = None
         self._monitor_sig_t = 0.0
+        self._drive_sig = None
 
     def save(self):
         parent_existed = self.data_path.parent.exists()
@@ -786,7 +787,11 @@ class App:
             return 200, {"ok": True, "stop_latch": True,
                          "published": True, "confirmed": True}
         result = self.adapter.stop()
-        self.monitor.emit("estop", "STOP operatora (zatrzask, real)")
+        # Dziennik dopiero po wysłaniu STOP. Awaria zapisu nie zmienia
+        # odpowiedzi o publikacji ani nie tworzy potwierdzenia postoju.
+        self._drive_event("estop", "STOP panelu (REAL)", {
+            k: result.get(k) for k in ("stop_id", "published",
+                                       "command_confirmed", "physically_confirmed")})
         if not result["published"]:
             return 503, {"ok": False, **result,
                          "error": "STOP nieopublikowany (ROS 2 niedostępne); "
@@ -806,6 +811,10 @@ class App:
                 v.event("stop", "Reset STOP przez operatora")
             return 200, {"ok": True, "stop_latch": False}
         result = self.adapter.reset_stop()
+        self._drive_event("stop_reset", "Reset STOP panelu " +
+                          ("przyjęty" if result["ok"] else "odrzucony"),
+                          {k: result.get(k) for k in
+                           ("stop_id", "ok", "published", "stop_latch")})
         if not result["ok"]:
             code = 409 if "neutralnego" in result.get("error", "") else 503
             return code, {"ok": False, **result}
@@ -912,12 +921,54 @@ class App:
         return {"ok": True, **result}
 
     # -- monitoring / harmonogramy: demo i real ---------------------------
+    def _drive_event(self, kind, message, payload):
+        try:
+            self.monitor.emit(kind, message, payload=payload)
+            return True
+        except Exception:
+            # Nie loguj wyjątku z bazy ani surowych danych z sieci.
+            print(f"Nie zapisano zdarzenia {kind}", file=sys.stderr)
+            return False
+
+    def _record_drive_change(self, st):
+        # Tylko REAL. Porównujemy stany, nie każdą zmianę RPM.
+        flags = ("available", "telemetry_valid", "state", "mode", "armed",
+                 "rc_ok", "rearm_blocked", "esp_link_ok", "operator_link_ok",
+                 "stop_id", "stop_latch", "stop_command_confirmed",
+                 "stop_physically_confirmed")
+        board_data = st.get("boards") or {}
+        sig = tuple(st.get(k) for k in flags) + tuple(
+            (board_data.get(side) or {}).get("voltage_v") is not None
+            for side in ("front", "rear"))
+        if sig == self._drive_sig:
+            return
+        payload = {k: st.get(k) for k in flags + (
+            "wheel_rpm", "boards", "speed_ms", "yaw_rate_rads",
+            "current_available", "current_a", "status_age_s", "telemetry_age_s")}
+        if st.get("stop_latch"):
+            if st.get("stop_physically_confirmed"):
+                msg = "STOP panelu · postój według odometrii"
+            elif st.get("stop_command_confirmed"):
+                msg = "STOP panelu · potwierdzone polecenie, postój niepotwierdzony"
+            else:
+                msg = "STOP panelu · brak bieżącego potwierdzenia"
+        else:
+            msg = "Napęd · " + str(st.get("state") or "brak danych")
+        if st.get("rearm_blocked"):
+            msg += " · blokada ponownego uzbrojenia"
+        if not st.get("telemetry_valid"):
+            msg += " · brak aktualnej telemetrii"
+        if self._drive_event("drive_state", msg, payload):
+            self._drive_sig = sig
+
     def monitoring_tick(self, now=None):
         """Jeden cykl M5 (~1 s): reguły statusu + due harmonogramy.
         Start z harmonogramu: demo lokalnie, real przez adapter; nigdy
         przy zatrzasku STOP / niedostępnym pojeździe / braku RC."""
         now = now or datetime.now()
         st = self.status()
+        if self.real:
+            self._record_drive_change(st)
         # check_status emituje przy każdym wywołaniu — wołaj przy zmianie
         # sygnatury (stan/przyczyna/dostępność/próg baterii) lub co 60 s,
         # inaczej historia zalałaby się tym samym zdarzeniem co sekundę.
@@ -1434,7 +1485,8 @@ def make_handler(app):
                 app.sec_log("command", ip=self.client_ip,
                             role=auth["role"] or "unauthenticated",
                             method=auth["method"], command="stop",
-                            result=code)
+                            stop_id=body.get("stop_id"), published=body.get("published"),
+                            confirmed=body.get("confirmed"), result=code)
                 return self.send_json(body, code)
             if path in ("/api/teleop", "/api/mission"):
                 data = self._read_json_body(path)
@@ -1477,7 +1529,7 @@ def make_handler(app):
                     code, body = app.reset_stop()
                     app.sec_log("command", ip=self.client_ip,
                                 role=auth["role"], command="stop_reset",
-                                result=code)
+                                stop_id=body.get("stop_id"), result=code)
                     return self.send_json(body, code)
                 if path == "/api/teleop":
                     app.check_freshness(data)

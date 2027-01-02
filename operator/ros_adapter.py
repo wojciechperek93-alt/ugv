@@ -199,6 +199,7 @@ class RosAdapter:
         self.stop_latch = False
         self.stop_confirmed = False            # fizyczne zatrzymanie
         self.stop_command_confirmed = False    # most przyjął zatrzask STOP
+        self.stop_id = None
         self.stop_requested_t = 0.0
         self._stop_wall_time = 0.0
         self._odom_stamp = None
@@ -609,7 +610,22 @@ class RosAdapter:
         with self.lock:
             now = self.clock()
             fresh = self._status_fresh_locked()
-            raw = self.last or {}
+            raw = (self.last or {}) if fresh else {}
+            # Nie przywracaj zapisanych odczytów po utracie ESP/mostu.
+            valid = fresh and raw.get("telemetry_valid") is True
+            boards = raw.get("boards") if valid else None
+            rpm = raw.get("wheel_rpm")
+            if not isinstance(rpm, dict) or raw.get("telemetry_valid", True) is not True:
+                rpm = {}
+
+            def board(side):
+                values = boards.get(side) if isinstance(boards, dict) else None
+                def measurement(key, low, high):
+                    v = values.get(key) if isinstance(values, dict) else None
+                    return v if type(v) in (float, int) and low <= v <= high else None
+                return {"voltage_v": measurement("voltage_v", 0, 60),
+                        "temperature_c": measurement("temperature_c", -3276.8, 3276.7)}
+
             if self.node is None:
                 available, reason = False, "ROS 2 niedostępne na tym komputerze"
             elif not fresh:
@@ -644,7 +660,7 @@ class RosAdapter:
             return {
                 "available": available, "demo": False,
                 "state": str(raw.get("state") or
-                             ("ARMED" if available else "UNAVAILABLE")),
+                             ("UNKNOWN" if available else "UNAVAILABLE")),
                 "mode": ("AUTO" if _as_bool(raw.get("auto")) else "MANUAL")
                         if "auto" in raw else str(raw.get("mode") or ""),
                 "source": raw.get("source"),
@@ -660,7 +676,12 @@ class RosAdapter:
                     raw.get("operator_heartbeat_age_s") if fresh else None),
                 "armed": bool(fresh and _as_bool(raw.get("armed", False))),
                 "stop_reason": reason,
+                "stop_id": self.stop_id,
                 "stop_latch": self.stop_latch,
+                "telemetry_valid": bool(valid),
+                "boards": {side: board(side) for side in ("front", "rear")},
+                "rearm_blocked": (raw["rearm_blocked"] if valid and
+                                  type(raw.get("rearm_blocked")) is bool else None),
                 "stop_confirmed": bool(self.stop_latch and self.stop_confirmed),
                 "stop_command_confirmed": bool(
                     self.stop_latch and self.stop_command_confirmed),
@@ -671,15 +692,10 @@ class RosAdapter:
                 # 4 RPM z mostu tylko ze świeżego statusu; zła/brak
                 # wartości = None per koło, nigdy zero (Codex 12).
                 "wheel_rpm": {
-                    w: (float(v) if fresh and isinstance(v, (int, float))
-                        and not isinstance(v, bool)
-                        and math.isfinite(v) else None)
-                    for w, v in ((raw.get("wheel_rpm") or {}).items()
-                                 if isinstance(raw.get("wheel_rpm"), dict)
-                                 else [])
-                } | {w: None for w in ("fl", "fr", "rl", "rr")
-                     if not isinstance(raw.get("wheel_rpm"), dict)
-                     or w not in raw["wheel_rpm"]},
+                    w: (float(rpm[w]) if type(rpm.get(w)) in (int, float)
+                        and -32768 <= rpm[w] <= 32767 else None)
+                    for w in ("fl", "fr", "rl", "rr")
+                },
                 # Brak czujnika prądu: jawnie niedostępny (Codex 12).
                 "current_a": None, "current_available": False,
                 "current_source": "unavailable_no_sensor",
@@ -834,8 +850,14 @@ class RosAdapter:
     def stop(self):
         """Jawny STOP: zatrzask lokalny + zero teleop + /ugv/stop_cmd +
         pauza misji. Zwraca {published, confirmed, stop_latch}."""
+        return self._issue_stop(repeat=False)
+
+    def _issue_stop(self, repeat):
         with self.lock:
             self.stop_latch = True
+            if not repeat or self.stop_id is None:
+                self.stop_id = uuid.uuid4().hex
+            request_id = self.stop_id
             self.stop_confirmed = False
             self.stop_command_confirmed = False
             self.stop_requested_t = self.clock()
@@ -862,10 +884,12 @@ class RosAdapter:
             self.stop_command_confirmed = \
                 self._command_confirmed_locked()
             self.stop_confirmed = self._confirms_stop_locked()
+            own = self.stop_id == request_id
             return {"published": bool(published) and all(published),
-                    "confirmed": self.stop_confirmed,
-                    "command_confirmed": self.stop_command_confirmed,
-                    "physically_confirmed": self.stop_confirmed,
+                    "stop_id": request_id,
+                    "confirmed": own and self.stop_confirmed,
+                    "command_confirmed": own and self.stop_command_confirmed,
+                    "physically_confirmed": own and self.stop_confirmed,
                     "stop_latch": True}
 
     def reset_stop(self):
@@ -876,8 +900,10 @@ class RosAdapter:
         with self.lock:
             if not self.stop_latch:
                 return {"ok": True, "stop_latch": False, "published": False}
+            request_id = self.stop_id
             if not self._is_neutral_locked():
-                return {"ok": False, "stop_latch": True, "published": False,
+                return {"ok": False, "stop_id": request_id,
+                        "stop_latch": True, "published": False,
                         "error": "brak potwierdzenia neutralnego stanu "
                                  "(świeży /ugv/status: source=stop/ESTOP/"
                                  "stop_reason, prędkość ~0, misja nie-running)"}
@@ -888,11 +914,20 @@ class RosAdapter:
         except Exception:
             published = False
         if not published:
-            return {"ok": False, "stop_latch": True, "published": False,
+            return {"ok": False, "stop_id": request_id,
+                    "stop_latch": True, "published": False,
                     "error": "nie udało się opublikować resetu STOP "
                              "(/ugv/stop_cmd) — zatrzask zostaje"}
         with self.lock:
-            self.stop_latch = False
-            self.stop_confirmed = False
-            self.stop_command_confirmed = False
-        return {"ok": True, "stop_latch": False, "published": True}
+            if self.stop_id == request_id:
+                self.stop_latch = False
+                self.stop_id = None
+                self.stop_confirmed = False
+                self.stop_command_confirmed = False
+                return {"ok": True, "stop_id": request_id,
+                        "stop_latch": False, "published": True}
+        # Nowszy STOP w trakcie resetu ma pierwszeństwo. Ponów STOP,
+        # bo transport mógł wysłać starszy reset po nowszym STOP.
+        self._issue_stop(repeat=True)
+        return {"ok": False, "stop_id": request_id, "stop_latch": True,
+                "published": True, "error": "reset przerwany przez nowszy STOP"}
