@@ -159,6 +159,53 @@ def _get(obj, *names, default=None):
     return cur
 
 
+def _drive_status(raw):
+    """Whitelist fields from the ROS bridge. Never accept stale currents."""
+    out, alerts = {}, []
+    if not isinstance(raw, dict):
+        return out, alerts
+    for axle, label in (("front", "Przód"), ("rear", "Tył")):
+        d = raw.get(axle)
+        if not isinstance(d, dict) or type(d.get("trip")) is not int or not 0 <= d["trip"] <= 16383:
+            continue
+        trip = d["trip"]
+        for bit, reason in enumerate(("odcięcie PWM L", "odcięcie PWM P",
+                                      "błąd silnika L", "błąd silnika P",
+                                      "wyjścia wyłączone", "timeout wejścia płyty",
+                                      "utrata lub przerwa danych",
+                                      "brak obrotów L", "brak obrotów P",
+                                      "zmiana stanu błędu płyty",
+                                      "wyłączenie termiczne", "wyłączenie przy niskim napięciu",
+                                      "wyłączenie po bezczynności", "przycisk zasilania")):
+            if trip & (1 << bit):
+                alerts.append(label + " · " + reason)
+        entry = out[axle] = {"trip": trip, "fresh": False}
+        if d.get("fresh") is not True:
+            alerts.append(label + " · brak danych EFeru")
+            continue
+        if not (type(d.get("flags")) is int and 0 <= d["flags"] < 4096 and
+                type(d.get("faults")) is int and 0 <= d["faults"] <= 65535):
+            continue
+        wheels = {}
+        for side in ("left", "right"):
+            w = d.get(side)
+            if not isinstance(w, dict):
+                break
+            if not all(type(w.get(k)) in (int, float) and -327.68 <= w[k] <= 327.67
+                       for k in ("dc_a", "iq_a")):
+                break
+            if not all(type(w.get(k)) is int and 0 <= w[k] <= hi
+                       for k, hi in (("cuts", 65535), ("limits", 65535), ("error", 255))):
+                break
+            wheels[side] = {k: w[k] for k in ("dc_a", "iq_a", "cuts", "limits", "error")}
+        if len(wheels) == 2:
+            entry.update(wheels, fresh=True, flags=d["flags"], faults=d["faults"])
+            for bit, side in ((64, "L"), (128, "P")):
+                if d["flags"] & bit:
+                    alerts.append(label + " · ograniczenie Iq " + side)
+    return out, alerts
+
+
 class RosAdapter:
     def __init__(self, node=None, clock=time.monotonic,
                  map_msg_type=None, diag_msg_type=None, tf_lookup=None,
@@ -614,6 +661,7 @@ class RosAdapter:
             # Nie przywracaj zapisanych odczytów po utracie ESP/mostu.
             valid = fresh and raw.get("telemetry_valid") is True
             boards = raw.get("boards") if valid else None
+            drive, drive_alerts = _drive_status(raw.get("drive") if valid else None)
             rpm = raw.get("wheel_rpm")
             if not isinstance(rpm, dict) or raw.get("telemetry_valid", True) is not True:
                 rpm = {}
@@ -680,6 +728,7 @@ class RosAdapter:
                 "stop_latch": self.stop_latch,
                 "telemetry_valid": bool(valid),
                 "boards": {side: board(side) for side in ("front", "rear")},
+                "drive": drive, "drive_alerts": drive_alerts,
                 "rearm_blocked": (raw["rearm_blocked"] if valid and
                                   type(raw.get("rearm_blocked")) is bool else None),
                 "stop_confirmed": bool(self.stop_latch and self.stop_confirmed),

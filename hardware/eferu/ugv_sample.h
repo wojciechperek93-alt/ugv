@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Only the fast ISR writes these counters. No I/O, allocation or division there.
 #pragma once
+#ifndef UGV_DRIVE_WIRE_INCLUDED
 #include "drive_wire.h"
+#endif
 typedef struct {
   uint16_t flags, cutsL, cutsR, limitsL, limitsR, faults;
   uint8_t errL, errR;

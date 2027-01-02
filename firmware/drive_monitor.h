@@ -12,7 +12,7 @@ enum DriveReason {
 };
 
 static inline uint16_t driveReason(const DriveFrame &p) {
-  return ((p.flags & CHOP_L) ? CUT_LEFT : 0) |
+  return ((p.flags & 0x0f00u) << 2) | ((p.flags & CHOP_L) ? CUT_LEFT : 0) |
          ((p.flags & CHOP_R) ? CUT_RIGHT : 0) |
          (p.errL ? ERROR_LEFT : 0) | (p.errR ? ERROR_RIGHT : 0) |
          ((p.flags & 7) != 7 ? OUTPUT_OFF : 0) |
@@ -40,7 +40,7 @@ struct DriveLink {
         if (used<sizeof(DriveFrame)) return;
         DriveFrame p;
         memcpy(&p,bytes,sizeof p);
-        if (p.crc==driveCRC(&p) && p.flags<=255 &&
+        if (p.crc==driveCRC(&p) && p.flags<=4095 &&
             p.batVoltage>=0 && p.batVoltage<=6000) {
           used=0;
           if (timer.seen) {

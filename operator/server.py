@@ -940,10 +940,15 @@ class App:
         sig = tuple(st.get(k) for k in flags) + tuple(
             (board_data.get(side) or {}).get("voltage_v") is not None
             for side in ("front", "rear"))
+        for axle in ("front", "rear"):
+            d = (st.get("drive") or {}).get(axle) or {}
+            sig += (d.get("fresh"), d.get("trip"), d.get("flags"), d.get("faults"))
+            for wheel in ("left", "right"):
+                sig += tuple((d.get(wheel) or {}).get(k) for k in ("cuts", "limits", "error"))
         if sig == self._drive_sig:
             return
         payload = {k: st.get(k) for k in flags + (
-            "wheel_rpm", "boards", "speed_ms", "yaw_rate_rads",
+            "wheel_rpm", "boards", "drive", "drive_alerts", "speed_ms", "yaw_rate_rads",
             "current_available", "current_a", "status_age_s", "telemetry_age_s")}
         if st.get("stop_latch"):
             if st.get("stop_physically_confirmed"):
@@ -954,6 +959,8 @@ class App:
                 msg = "STOP panelu · brak bieżącego potwierdzenia"
         else:
             msg = "Napęd · " + str(st.get("state") or "brak danych")
+        if st.get("drive_alerts"):
+            msg += " · " + " / ".join(st["drive_alerts"])
         if st.get("rearm_blocked"):
             msg += " · blokada ponownego uzbrojenia"
         if not st.get("telemetry_valid"):

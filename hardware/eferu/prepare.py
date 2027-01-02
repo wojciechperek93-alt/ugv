@@ -6,6 +6,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 EXPECTED = {
+    "util.c": "e0f38cd366c107977664ea070dec8c6b74cdb5ffe7c3da3a1f853080d3a692c4",
     "bldc.c": "5ce632ca850e8d8ff1a7fd23044329e875ad22759ad580c47d47a12e516581e9",
     "main.c": "0ec7d4caed415d98ce03569c99f386e6d806dff8aad9b0adb245ea0902937f85",
     "BLDC_controller.c": "ebd54ec96cd844a069656bf7eeb7cf5ec63019d0d5a3351400c3fc4988cd55a8",
@@ -37,6 +38,21 @@ GUARD = """
 #endif
 static DriveFrame driveTx;
 static uint16_t driveSeq;
+static uint16_t shutdownReason;
+static void driveSend(void) {
+    if (DRIVE_PORT.gState != HAL_UART_STATE_READY ||
+        __HAL_DMA_GET_COUNTER(DRIVE_PORT.hdmatx) != 0) return;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    DriveSample sample = ugvSample;
+    __set_PRIMASK(mask);
+    sample.flags |= shutdownReason;
+    drivePack(&driveTx, sample, A2BIT_CONV, timeoutFlgSerial || timeoutFlgADC || timeoutFlgGen,
+              batVoltageCalib, board_temp_deg_c, ++driveSeq);
+    HAL_UART_Transmit_DMA(&DRIVE_PORT, (uint8_t *)&driveTx, sizeof(driveTx));
+}
+// Best effort during existing buzzer delays. Never wait for UART or delay shutdown.
+void driveNotice(void) { driveSend(); }
 """
 SAMPLE = """
   // Observe the completed FOC step. Do not write to the controller or timers.
@@ -59,17 +75,7 @@ SAMPLE = """
   ugvSample.rpmR = rtY_Right.n_mot;
 """
 SEND = """
-    // Snapshot once. The DMA buffer is immutable until HAL completes transmission.
-    if (main_loop_counter % 2 == 0 && DRIVE_PORT.gState == HAL_UART_STATE_READY &&
-        __HAL_DMA_GET_COUNTER(DRIVE_PORT.hdmatx) == 0) {
-      uint32_t mask = __get_PRIMASK();
-      __disable_irq();
-      DriveSample sample = ugvSample;
-      __set_PRIMASK(mask);
-      drivePack(&driveTx, sample, A2BIT_CONV, timeoutFlgSerial || timeoutFlgADC || timeoutFlgGen,
-                batVoltageCalib, board_temp_deg_c, ++driveSeq);
-      HAL_UART_Transmit_DMA(&DRIVE_PORT, (uint8_t *)&driveTx, sizeof(driveTx));
-    }
+    if (main_loop_counter % 2 == 0) driveSend();
 
 """
 
@@ -94,7 +100,24 @@ def prepare(src, dest):
     s = s[:i] + GUARD + s[j + len("#endif"):]
     i = s.index("    #if", s.index("FEEDBACK SERIAL OUT"))
     j = s.index("    // ####### POWEROFF BY POWER-BUTTON", i)
-    p.write_text(s[:i] + SEND + s[j:])
+    s = s[:i] + SEND + s[j:]
+    for marker, reason in (("if (TEMP_POWEROFF_ENABLE", "OFF_TEMP"),
+                           ("else if ( BAT_DEAD_ENABLE", "OFF_BATTERY"),
+                           ("if (inactivity_timeout_counter >", "OFF_IDLE")):
+        i = s.index("poweroff();", s.index(marker))
+        s = s[:i] + "shutdownReason = " + reason + ";\n      " + s[i:]
+    # Button handling blocks in upstream. Revoke enable before waiting.
+    s = s.replace("    poweroffPressCheck();",
+                  "    shutdownReason = OFF_BUTTON;\n    poweroffPressCheck();\n    shutdownReason = 0;")
+    p.write_text(s)
+    p = dest / "Src/util.c"
+    s = p.read_text().replace("void poweroff(void) {",
+                               "extern void driveNotice(void);\nvoid poweroff(void) {")
+    i = s.index("    HAL_Delay(100);", s.index("void poweroff(void)"))
+    s = s[:i] + "    driveNotice();\n" + s[i:]
+    i = s.index("      uint16_t cnt_press", s.index("void poweroffPressCheck(void)"))
+    s = s[:i] + "      enable = 0;\n      driveNotice();\n" + s[i:]
+    p.write_text(s)
 
 
 if __name__ == "__main__":

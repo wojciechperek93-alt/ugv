@@ -520,12 +520,16 @@ async function refresh(){
   if(!motionAllowed())deadman.stop()} // utrata bramki = koniec sesji ruchu
  catch(e){if(seq!==statusSeq)return false;statusFreshAt=0;deadman.stop();
   staleTripDemo(); // brak połączenia: nie pokazuj starej prędkości
-  updateResetBtn();showError(e,"Utracono połączenie: ");
+  updateResetBtn();
+  // Nie zasłaniaj błędu STOP kolejnym błędem cyklicznego odczytu.
+  if(!($("#msg").className==="err"&&lastMsg.startsWith("⛔ STOP panelu")))
+   showError(e,"Utracono połączenie: ");
   $("#state").textContent="BRAK POŁĄCZENIA";
   $("#mode").textContent="";$("#batt").textContent="Bateria —";
   for(const id of ["#wall-telemetry","#status-body","#drive-speed"]){
    const el=$(id);if(el)el.textContent="Brak aktualnych danych"}
-  if(ST.stop_latch)$("#reason").textContent="STOP panelu · brak bieżącego potwierdzenia";
+  $("#reason").hidden=false;
+  $("#reason").textContent=ST.stop_latch?"STOP panelu · brak bieżącego potwierdzenia":"Brak aktualnych danych";
   const sb=$("#source-badge");sb.textContent="NIEZNANY";sb.className="badge unknown";
   return false}
  if($("#msg").className==="err"&&lastMsg.startsWith("Utracono"))
@@ -537,10 +541,12 @@ async function refresh(){
  $("#mode").textContent=MODE_PL[ST.mode]||ST.mode||"";
  $("#batt").textContent="Bateria "+(ST.battery_pct??"brak danych")+
   (ST.battery_pct!=null?"%":"");
- $("#reason").hidden=!(ST.stop_latch||ST.stop_reason);
+ const alerts=Array.isArray(ST.drive_alerts)?ST.drive_alerts.join(" / "):"";
+ $("#reason").hidden=!(ST.stop_latch||ST.stop_reason||alerts);
  $("#reason").textContent=ST.stop_latch
   ?("STOP panelu"+(ST.stop_physically_confirmed?" (fizycznie potwierdzony)":ST.stop_command_confirmed?" (polecenie potwierdzone, czekam na fizyczny stop)":" (oczekiwanie na potwierdzenie)"))
   :(ST.stop_reason||"");
+ if(alerts)$("#reason").textContent+=($("#reason").textContent?" · ":"")+alerts;
  flushQueue();
  if(!userNav&&innerWidth<=700&&(ST.demo||ST.source_label==="DEMO")
     &&tab==="Pulpit")tab="Sterowanie"; // mobilne DEMO: domyślnie Jazda
@@ -588,12 +594,22 @@ function driveTelemetry(s){
  if(s.telemetry_valid!==true)return "Napęd · brak aktualnej telemetrii<br>";
  const fmt=(v,u)=>Number.isFinite(v)?v+" "+u:"—";
  const axle=(name,side,left,right)=>{
-  const b=s.boards?.[side],rpm=s.wheel_rpm;
+  const b=s.boards?.[side],rpm=s.wheel_rpm,d=s.drive?.[side];
+  const channel=(key,label)=>{
+   const w=d?.[key];
+   if(!w||d.fresh!==true)return "";
+   return label+" · DC "+fmt(w.dc_a,"A")+" · Iq "+fmt(w.iq_a,"A")+
+    " · odcięcia "+fmt(w.cuts,"")+" · ograniczenia "+fmt(w.limits,"")+
+    " · kod "+fmt(w.error,"")+"<br>"};
+  const outputs=d?.fresh===true&&Number.isInteger(d.flags)
+   ?"Zezwolenie "+(d.flags&4?"tak":"nie")+" · PWM L/P "+(d.flags&1?"tak":"nie")+
+     " / "+(d.flags&2?"tak":"nie")+"<br>":"Brak diagnostyki prądowej<br>";
   return name+" L/P · "+fmt(rpm?.[left],"RPM")+" / "+fmt(rpm?.[right],"RPM")+
-   " · "+fmt(b?.voltage_v,"V")+" · "+fmt(b?.temperature_c,"°C")+"<br>"};
+   " · "+fmt(b?.voltage_v,"V")+" · "+fmt(b?.temperature_c,"°C")+"<br>"+
+   outputs+channel("left","L")+channel("right","P")};
  return (s.rearm_blocked===true?'<b class="warn">Ponowne uzbrojenie zablokowane</b><br>':"")+
   axle("Przód","front","fl","fr")+axle("Tył","rear","rl","rr")+
-  "Prąd · brak pomiaru<br>"}
+  "Prąd całego pakietu · brak pomiaru<br>"}
 function telemetryHtml(){
  if(!statusFreshAt||Date.now()-statusFreshAt>2500)return "Brak aktualnych danych";
  return `Stan: <b>${esc(STATE_PL[ST.state]||ST.state||"—")}</b> · `+

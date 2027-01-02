@@ -70,10 +70,10 @@ def valid_telemetry(tel):
                 return False
             if any(type(x) is not int or not 0 <= x <= 65535 for x in a[4:]):
                 return False
-            if max(a[8:11]) > 255 or a[12] > 1023:
+            if max(a[8:10]) > 255 or a[10] > 4095 or a[12] > 16383:
                 return False
             if tel["armed"] and (not tel["fb_" + suffix] or a[8] or a[9]
-                                 or (a[10] & 63) != 7 or a[12]):
+                                 or (a[10] & 0xF3F) != 7 or a[12]):
                 return False
     if "rearm_blocked" in tel:
         flag = tel["rearm_blocked"]

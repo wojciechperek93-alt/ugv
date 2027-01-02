@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // EFeru -> ESP32. Both targets little endian. Do not change the command stream.
 #pragma once
+#define UGV_DRIVE_WIRE_INCLUDED 1
 #include <stdint.h>
 #include <stddef.h>
 
 enum {
   DRIVE_MAGIC = 0xD65A, DRIVE_VERSION = 1,
   PWM_L = 1, PWM_R = 2, MOTOR_ENABLE = 4, INPUT_LOST = 8,
-  CHOP_L = 16, CHOP_R = 32, LIMIT_L = 64, LIMIT_R = 128
+  CHOP_L = 16, CHOP_R = 32, LIMIT_L = 64, LIMIT_R = 128,
+  OFF_TEMP = 256, OFF_BATTERY = 512, OFF_IDLE = 1024, OFF_BUTTON = 2048
 };
 typedef struct {
   uint16_t start;
